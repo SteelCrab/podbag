@@ -160,9 +160,9 @@ class Motion:
 
 # The languages of the pictures, as on podbag.dev. English has the plain names (intro.svg);
 # the others add theirs (intro-ko.svg).
-LANGS = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi"]
+LANGS = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi", "ru"]
 # Thousands and decimal separators where they are not "," and ".", as on podbag.dev.
-SEPARATORS = {"es": (".", ","), "vi": (".", ",")}
+SEPARATORS = {"es": (".", ","), "vi": (".", ","), "ru": ("\u00a0", ",")}
 
 
 def named(stem, lang):

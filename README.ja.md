@@ -12,7 +12,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · **日本語** · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+[English](README.md) · [한국어](README.ko.md) · **日本語** · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
 <img src="docs/images/intro-ja.svg" alt="podbag の紹介動画。ほかのエンジンはデーモンが動き続けますが、podbag はコンテナが動いている間だけ動き、休んでいるときは何も動きません。ほかのエンジンはレイヤーで、podbag はファイルで保存し、ファイルを1回だけ保存します: Spring サービス8個・2リリースで、ディスク 903 MiB（2,970 MiB の代わりに）、ページキャッシュ 342 MiB（983 MiB の代わりに）。コンテナは 5.9 ms で起動し、Docker（73.7 ms）より12倍速いです。Podbag Desktop やターミナルのダッシュボード（podbag tui）で使い、27 個のトレーニングモジュールで学べます。Linux、macOS、Windows。podbag.dev。" width="800">
 

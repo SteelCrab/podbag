@@ -175,6 +175,26 @@ WORDS = {
         "docker_was": "Docker: {v}",
         "aria": "kind trên podbag: với cụm kind một node, các tiến trình của công cụ giữ {mem} MiB (Docker {mem_docker} MiB); khi khởi động dùng {cache} MiB page cache (Docker {cache_docker} MiB); kho chiếm {disk} MiB (Docker {disk_docker} MiB).",
     },
+    "ru": {
+        "title": "kind на podbag",
+        "sub": "Кластер kind с одним узлом (Kubernetes 1.35) на одной Linux VM. Меньше — лучше.",
+        "term_t": "kind использует Docker API podbag",
+        "mem_t": "Память движка при работающем кластере",
+        "mem_s": "MiB его собственных процессов (PSS); сам узел одинаков у всех",
+        "mem_call": "Примерно {x}× меньше памяти движка, чем у Docker",
+        "cache_t": "Кеш страниц при запуске кластера",
+        "cache_s": "MiB, прочитанные в память до готовности узла",
+        "cache_call": "−{pct} кеша страниц по сравнению с Docker",
+        "disk_t": "Диск при работающем кластере",
+        "disk_s": "MiB хранилища инструмента: образ узла и сам узел",
+        "disk_call": "−{pct} диска по сравнению с Docker",
+        "summary": "kind на podbag в цифрах",
+        "card_mem": "память движка",
+        "card_cache": "кеш страниц при запуске",
+        "card_disk": "диск с кластером",
+        "docker_was": "Docker: {v}",
+        "aria": "kind на podbag: с кластером kind из одного узла процессы движка занимают {mem} MiB (Docker {mem_docker} MiB); при запуске кеш страниц занимает {cache} MiB (Docker {cache_docker} MiB); хранилище занимает {disk} MiB (Docker {disk_docker} MiB).",
+    },
 }
 
 

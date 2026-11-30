@@ -133,12 +133,12 @@ mod tests {
     }
 
     #[test]
-    fn every_label_has_seven_languages() {
+    fn every_label_has_eight_languages() {
         let table: serde_json::Map<String, Value> =
             serde_json::from_str(include_str!("labels.json")).unwrap();
         for (key, words) in &table {
             let words = words.as_array().unwrap();
-            assert_eq!(words.len(), 7, "{key}");
+            assert_eq!(words.len(), LANGS.len(), "{key}");
             let en = placeholders(words[0].as_str().unwrap());
             for w in words {
                 let w = w.as_str().unwrap();

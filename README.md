@@ -12,7 +12,7 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-**English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+**English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
 <img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 903 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 342 MiB of page cache instead of 983 MiB. A container starts in 5.9 ms, 12 times faster than Docker&#x27;s 73.7 ms. Use it in Podbag Desktop or in the terminal dashboard (podbag tui), and learn it in 27 Training modules. Linux, macOS and Windows; podbag.dev." width="800">
 

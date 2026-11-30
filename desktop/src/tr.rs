@@ -1,4 +1,4 @@
-//! The app's words, from the core's string tables (7 languages).
+//! The app's words, from the core's string tables (8 languages).
 
 use podbag_desktop_core::strings::{self, LANGUAGES};
 
@@ -52,7 +52,8 @@ mod tests {
         );
         assert_eq!(Tr::new("ko").t("nav.containers"), "컨테이너");
         let names = language_names();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
+        assert_eq!(names[7], ("ru", "Русский".to_string()));
         assert_eq!(names[0], ("en", "English".to_string()));
     }
 }

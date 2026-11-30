@@ -12,7 +12,7 @@ Bạn có thể dùng dòng lệnh hoặc [Podbag Desktop](#podbag-desktop).
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · **Tiếng Việt**
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · **Tiếng Việt** · [Русский](README.ru.md)
 
 <img src="docs/images/intro-vi.svg" alt="Video giới thiệu podbag. Các công cụ khác luôn chạy daemon; podbag chỉ chạy khi có container, và không chạy gì khi nghỉ. Các công cụ khác lưu theo lớp; podbag lưu theo tệp, mỗi tệp một lần: 903 MiB đĩa thay vì 2.970 MiB cho 8 dịch vụ Spring ở 2 bản phát hành, và 342 MiB page cache thay vì 983 MiB. Container khởi động trong 5,9 ms, nhanh hơn 12 lần so với 73,7 ms của Docker. Dùng trong Podbag Desktop hoặc bảng điều khiển terminal (podbag tui), và học với 27 mô-đun Thực hành. Linux, macOS và Windows; podbag.dev." width="800">
 

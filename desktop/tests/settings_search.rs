@@ -198,7 +198,7 @@ fn other_languages_search_their_own_words() {
     );
     assert!(es.shows("Motor"));
 
-    for lang in ["ja", "zh-CN", "vi", "fil"] {
+    for lang in ["ja", "zh-CN", "vi", "fil", "ru"] {
         let mut h = window(MockOptions {
             language: Some(lang.into()),
             ..MockOptions::default()

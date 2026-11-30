@@ -12,7 +12,7 @@ Puwede mong gamitin ang command line o ang [Podbag Desktop](#podbag-desktop).
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **Filipino** · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **Filipino** · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
 <img src="docs/images/intro-fil.svg" alt="Intro video ng podbag. Laging tumatakbo ang mga daemon ng ibang engine; tumatakbo lang ang podbag habang may container, at walang tumatakbo kapag nakapahinga. Mga layer ang iniimbak ng iba; mga file ang iniimbak ng podbag, bawat isa nang isang beses: 903 MiB na disk sa halip na 2,970 MiB para sa 8 Spring service sa 2 release, at 342 MiB na page cache sa halip na 983 MiB. Nagsisimula ang container sa 5.9 ms, 12 beses na mas mabilis kaysa sa 73.7 ms ng Docker. Gamitin ito sa Podbag Desktop o sa dashboard sa terminal (podbag tui), at matuto sa 27 module ng Pagsasanay. Linux, macOS at Windows; podbag.dev." width="800">
 

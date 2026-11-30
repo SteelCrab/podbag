@@ -1563,8 +1563,8 @@ podbag lab remove container-network
 - Open shell opens a terminal window: Terminal on macOS, the first terminal found on
   Linux, a console window on Windows.
 - Light and dark themes follow the system. Settings can change the theme.
-- Languages: English, 한국어, 日本語, 简体中文, Filipino, Español and Tiếng Việt. The app
-  follows the system language. Settings can change it.
+- Languages: English, 한국어, 日本語, 简体中文, Filipino, Español, Tiếng Việt and Русский.
+  The app follows the system language. Settings can change it.
 
 #### Local development cluster
 

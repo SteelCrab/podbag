@@ -1,13 +1,13 @@
-//! The app's words in its 7 languages, from the string tables in
+//! The app's words in its 8 languages, from the string tables in
 //! `desktop-core/i18n/<language>.json`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// The languages, as their tables are named.
-pub const LANGUAGES: [&str; 7] = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi"];
+pub const LANGUAGES: [&str; 8] = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi", "ru"];
 
-const TABLES: [(&str, &str); 7] = [
+const TABLES: [(&str, &str); 8] = [
     ("en", include_str!("../i18n/en.json")),
     ("ko", include_str!("../i18n/ko.json")),
     ("ja", include_str!("../i18n/ja.json")),
@@ -15,6 +15,7 @@ const TABLES: [(&str, &str); 7] = [
     ("fil", include_str!("../i18n/fil.json")),
     ("es", include_str!("../i18n/es.json")),
     ("vi", include_str!("../i18n/vi.json")),
+    ("ru", include_str!("../i18n/ru.json")),
 ];
 
 type Table = HashMap<String, String>;
@@ -120,10 +121,13 @@ mod tests {
         assert_eq!(match_locale("fil"), Some("fil"));
         assert_eq!(match_locale("es-419"), Some("es"));
         assert_eq!(match_locale("vi-VN"), Some("vi"));
+        assert_eq!(match_locale("ru-RU"), Some("ru"));
+        assert_eq!(match_locale("ru_UA"), Some("ru"));
         assert_eq!(match_locale("de-DE"), None);
         assert_eq!(resolve("system", Some("de-DE".into())), "en");
         assert_eq!(resolve("system", Some("ko-KR".into())), "ko");
         assert_eq!(resolve("ja", Some("ko-KR".into())), "ja");
+        assert_eq!(resolve("system", Some("ru-RU".into())), "ru");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Localized numbers, sizes and times, as JavaScript's `Intl` writes them
-//! (RelativeTimeFormat numeric "auto", NumberFormat units, percent), for the 7 languages.
+//! (RelativeTimeFormat numeric "auto", NumberFormat units, percent), for the 8 languages.
 //! Close to what a browser prints, not a full CLDR implementation.
 
 #[derive(Clone, Copy)]
@@ -37,16 +37,42 @@ pub fn number(x: f64, digits: u32, lang: &str) -> String {
     if s == "-0" {
         s = "0".into();
     }
-    if matches!(lang, "es" | "vi") {
+    if matches!(lang, "es" | "vi" | "ru") {
         s.replace('.', ",")
     } else {
         s
     }
 }
 
+/// Russian plural forms: 0 for 1, 21, 31…; 1 for 2–4, 22–24…; 2 for the rest.
+fn ru_form(n: u64) -> usize {
+    match (n % 10, n % 100) {
+        (1, r) if r != 11 => 0,
+        (2..=4, r) if !(12..=14).contains(&r) => 1,
+        _ => 2,
+    }
+}
+
+/// The Russian word of `unit` for `n`, from its three plural forms.
+fn ru_word(n: u64, forms: [&'static str; 3]) -> &'static str {
+    forms[ru_form(n)]
+}
+
 fn unit_word(unit: Unit, n: i64, lang: &str) -> &'static str {
     let one = n.abs() == 1;
     match (lang, unit) {
+        // Accusative, as in "2 часа назад" and "через 1 минуту".
+        ("ru", u) => ru_word(
+            n.unsigned_abs(),
+            match u {
+                Unit::Year => ["год", "года", "лет"],
+                Unit::Month => ["месяц", "месяца", "месяцев"],
+                Unit::Week => ["неделю", "недели", "недель"],
+                Unit::Day => ["день", "дня", "дней"],
+                Unit::Hour => ["час", "часа", "часов"],
+                Unit::Minute => ["минуту", "минуты", "минут"],
+            },
+        ),
         ("ko", Unit::Year) => "년",
         ("ko", Unit::Month) => "개월",
         ("ko", Unit::Week) => "주",
@@ -178,6 +204,12 @@ fn last(unit: Unit, lang: &str) -> Option<&'static str> {
             "kahapon",
         ],
         "vi" => ["năm ngoái", "tháng trước", "tuần trước", "Hôm qua"],
+        "ru" => [
+            "в прошлом году",
+            "в прошлом месяце",
+            "на прошлой неделе",
+            "вчера",
+        ],
         _ => ["last year", "last month", "last week", "yesterday"],
     };
     match unit {
@@ -211,6 +243,8 @@ fn relative(n: i64, unit: Unit, lang: &str) -> String {
         ("fil", false) => format!("sa loob ng {a} {w}"),
         ("vi", true) => format!("{a} {w} trước"),
         ("vi", false) => format!("sau {a} {w} nữa"),
+        ("ru", true) => format!("{a} {w} назад"),
+        ("ru", false) => format!("через {a} {w}"),
         (_, true) => format!("{a} {w} ago"),
         (_, false) => format!("in {a} {w}"),
     }
@@ -234,6 +268,7 @@ pub fn ago(when: i64, now: i64, lang: &str) -> String {
         "es" => "ahora",
         "fil" => "ngayon",
         "vi" => "bây giờ",
+        "ru" => "сейчас",
         _ => "now",
     }
     .to_string()
@@ -309,7 +344,7 @@ pub fn size(bytes: u64, lang: &str) -> String {
     let unit = match lang {
         "ko" => "바이트",
         "zh-CN" => "字节",
-        "es" => "B",
+        "es" | "ru" => "B",
         _ => "byte",
     };
     with_unit(bytes.to_string(), unit, lang)
@@ -329,6 +364,7 @@ pub fn percent(p: f64, lang: &str) -> String {
     let v = number(p, 1, lang);
     match lang {
         "es" => format!("{v} %"),
+        "ru" => format!("{v}\u{a0}%"),
         _ => format!("{v}%"),
     }
 }
@@ -353,6 +389,9 @@ fn short_unit(unit: Unit, n: i64, lang: &str) -> String {
         ("vi", Unit::Day) => "ngày",
         ("vi", Unit::Hour) => "giờ",
         ("vi", _) => "phút",
+        ("ru", Unit::Day) => "дн.",
+        ("ru", Unit::Hour) => "ч",
+        ("ru", _) => "мин",
         (_, Unit::Day) => {
             if n == 1 {
                 "day"
@@ -417,6 +456,17 @@ fn long_unit(unit: Unit, n: u64, lang: &str) -> String {
         ("vi", Unit::Day) => ("ngày", false),
         ("vi", Unit::Hour) => ("tiếng", false),
         ("vi", _) => ("phút", false),
+        ("ru", u) => (
+            ru_word(
+                n,
+                match u {
+                    Unit::Day => ["день", "дня", "дней"],
+                    Unit::Hour => ["час", "часа", "часов"],
+                    _ => ["минута", "минуты", "минут"],
+                },
+            ),
+            false,
+        ),
         (_, Unit::Day) => (if one { "day" } else { "days" }, false),
         (_, Unit::Hour) => (if one { "hour" } else { "hours" }, false),
         (_, _) => (if one { "minute" } else { "minutes" }, false),
@@ -459,6 +509,12 @@ mod tests {
         assert_eq!(age(129_600, "fil"), "36 na oras");
         assert_eq!(age(604_800, "fil"), "7 araw");
         assert_eq!(age(3600, "vi"), "1 tiếng");
+        assert_eq!(age(604_800, "ru"), "7 дней");
+        assert_eq!(age(86_400, "ru"), "1 день");
+        assert_eq!(age(129_600, "ru"), "36 часов");
+        assert_eq!(age(90, "ru"), "2 минуты");
+        assert_eq!(age(21 * 60, "ru"), "21 минута");
+        assert_eq!(age(11 * 60, "ru"), "11 минут");
     }
 
     #[test]
@@ -469,6 +525,12 @@ mod tests {
         assert_eq!(ago(now - 30, now, "en"), "now");
         assert_eq!(ago(now - 7200, now, "ko"), "2시간 전");
         assert_eq!(ago(0, now, "en"), "");
+        assert_eq!(ago(now - 7200, now, "ru"), "2 часа назад");
+        assert_eq!(ago(now - 5 * 3600, now, "ru"), "5 часов назад");
+        assert_eq!(ago(now - 60, now, "ru"), "1 минуту назад");
+        assert_eq!(ago(now + 22 * 86_400, now, "ru"), "через 3 недели");
+        assert_eq!(ago(now - 86_400, now, "ru"), "вчера");
+        assert_eq!(ago(now - 30, now, "ru"), "сейчас");
     }
 
     #[test]
@@ -481,6 +543,11 @@ mod tests {
         assert_eq!(mib(None, "en"), "—");
         assert_eq!(percent(12.5, "en"), "12.5%");
         assert_eq!(duration(Some(7560), "en"), "2 hr 6 min");
+        assert_eq!(size(52_400_000, "ru"), "52,4 MB");
+        assert_eq!(size(512, "ru"), "512 B");
+        assert_eq!(percent(12.5, "ru"), "12,5\u{a0}%");
+        assert_eq!(duration(Some(7560), "ru"), "2 ч 6 мин");
+        assert_eq!(duration(Some(2 * 86_400), "ru"), "2 дн.");
     }
 
     #[test]
