@@ -442,6 +442,111 @@ fn a_kept_terminal_can_be_resized() {
     op(&sb, &["rm", "-f", "term"]);
 }
 
+/// Attach to the terminal of container `id`: the connection that carries its output, and
+/// the copy of its master that came beside the answer.
+fn attach(sb: &Sandbox, id: &str) -> (std::os::unix::net::UnixStream, std::fs::File) {
+    let socket = sb.runtime().join("containers").join(id).join("shim.sock");
+    let mut conn = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    conn.write_all(b"{\"op\":\"attach\"}\n").unwrap();
+    let (body, fds) = podbag::keeper::proto::recv_with_fds(&conn, 1).unwrap();
+    let answer: podbag::shim::control::Response = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer, podbag::shim::control::Response::Ok { ok: true });
+    assert_eq!(fds.len(), 1);
+    let master = std::fs::File::from(fds.into_iter().next().unwrap());
+    (conn, master)
+}
+
+/// Read `conn` until its text has `needle`; the text so far.
+fn read_until(conn: &mut std::os::unix::net::UnixStream, needle: &str, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains(needle) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "no {needle:?} in {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        conn.set_read_timeout(Some(left)).unwrap();
+        match conn.read(&mut buf) {
+            Ok(0) => panic!(
+                "the end before {needle:?}: {:?}",
+                String::from_utf8_lossy(&seen)
+            ),
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("{e}: no {needle:?} in {:?}", String::from_utf8_lossy(&seen)),
+        }
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+#[test]
+fn attach_reaches_a_detached_terminal() {
+    if root_mode() {
+        return; // the test user cannot reach root's control socket; the code is the same
+    }
+    for sb in [kept(300), Sandbox::with_env("PODBAG_KEEPER", "0")] {
+        let id = op(
+            &sb,
+            &[
+                "run",
+                "-d",
+                "-i",
+                "-t",
+                "--name",
+                "term",
+                "--rootfs",
+                &rootfs(),
+                "sh",
+            ],
+        );
+        let id = id.trim();
+        // Two clients at once: both see the output, either can type.
+        let (mut first, mut first_master) = attach(&sb, id);
+        let (mut second, mut second_master) = attach(&sb, id);
+        first_master.write_all(b"echo hi-$((6*7))\n").unwrap();
+        read_until(&mut first, "hi-42", Duration::from_secs(5));
+        read_until(&mut second, "hi-42", Duration::from_secs(5));
+        // One leaves: the other stays, and the container runs on.
+        drop((first, first_master));
+        second_master.write_all(b"echo again\n").unwrap();
+        read_until(&mut second, "again", Duration::from_secs(5));
+        assert!(
+            op(&sb, &["ps", "-q"]).contains(&id[..12]),
+            "the container ended"
+        );
+        // A burst while a client does not read: the log gets all of it, and the others
+        // are served.
+        second_master.write_all(b"seq 1 300000\n").unwrap();
+        assert!(
+            wait_for(Duration::from_secs(10), || logs(&sb, "term")
+                .0
+                .contains("300000")),
+            "the log stopped short"
+        );
+        let asked = Instant::now();
+        op(&sb, &["ps"]);
+        assert!(asked.elapsed() < Duration::from_secs(2), "ps waited");
+        // A new client ends the container; its connection ends with it.
+        let (mut last, mut last_master) = attach(&sb, id);
+        last_master.write_all(b"exit\n").unwrap();
+        last.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut rest = Vec::new();
+        last.read_to_end(&mut rest).unwrap();
+        assert!(
+            wait_for(Duration::from_secs(10), || status_of(&sb, "term")
+                == "exited"),
+            "{}",
+            status_of(&sb, "term")
+        );
+        drop((second, second_master));
+        op(&sb, &["rm", "-f", "term"]);
+    }
+}
+
 #[test]
 fn restart_of_a_kept_container() {
     let sb = kept(300);

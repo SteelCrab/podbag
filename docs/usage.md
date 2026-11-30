@@ -2141,6 +2141,12 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 
 - Pods and containers: create, start, stop, remove, status and lists, with filters.
 - `kubectl logs`, `exec`, `attach` and `port-forward` (over SPDY, as the kubelet sends them).
+- `kubectl attach -it` and `kubectl run -it` reach a container's terminal (`tty: true`):
+  the input, size changes, and the output as it comes.
+- Leaving an attach keeps the container running. A new attach reaches the same terminal.
+- With a terminal, `stdinOnce` does not end the container's input. A terminal has no end
+  of input. containerd does the same.
+- Output written before the attach does not show. `kubectl logs` has it.
 - Probes: exec probes (ExecSync, with a timeout), and HTTP and TCP probes.
 - Resources: CPU, memory, swap, cpusets, huge pages, and live updates of them.
 - The reason `OOMKilled` when a container ran out of memory.
@@ -2157,8 +2163,6 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - SELinux labels, AppArmor profiles, and seccomp profiles from files (`Localhost`).
 - Mounts that propagate from the container back to the host (`Bidirectional`).
 - Image volumes, checkpoints, runtime classes other than the default one.
-- Input to a container that has a terminal, through `kubectl attach`. Input works without
-  a terminal (`stdin: true`, `tty: false`).
 
 ## macOS
 

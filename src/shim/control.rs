@@ -4,7 +4,7 @@ use crate::paths::Dirs;
 use crate::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,6 +18,11 @@ pub enum Request {
     Wait,
     /// Set the size of the container's terminal (no terminal: nothing to do).
     Resize { rows: u16, cols: u16 },
+    /// Hand out the container's terminal: the answer comes framed as the keeper's
+    /// messages (`proto::send_with_fds`), with a copy of the terminal's master beside an
+    /// ok answer; then the connection carries the terminal's output, raw, until the
+    /// container ends.
+    Attach,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -117,17 +122,63 @@ pub fn send(
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) =>
         {
-            Err(Error::new(
-                ErrorKind::Runtime,
-                format!(
-                    "container {} did not answer in time",
-                    crate::id::short_id(id)
-                ),
-                "the request timed out",
-                "try again",
-            ))
+            Err(no_answer(id))
         }
         Err(_) => Err(not_running(id)),
+    }
+}
+
+fn no_answer(id: &str) -> Error {
+    Error::new(
+        ErrorKind::Runtime,
+        format!(
+            "container {} did not answer in time",
+            crate::id::short_id(id)
+        ),
+        "the request timed out",
+        "try again",
+    )
+}
+
+/// Attach to the terminal of container `id`: the connection that carries its output
+/// (blocking, no read timeout) and a copy of the terminal's master, for input and size.
+pub fn attach(dirs: &Dirs, id: &str) -> Result<(UnixStream, OwnedFd)> {
+    let mut stream = with_socket_path(&socket_dir(dirs, id), |p| UnixStream::connect(p))
+        .map_err(|_| not_running(id))?;
+    let mut line = serde_json::to_string(&Request::Attach).unwrap_or_default();
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|_| not_running(id))?;
+    let talk = |e: std::io::Error| Error::io("cannot talk to the container", &e, "report this bug");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(talk)?;
+    let (body, fds) =
+        crate::keeper::proto::recv_with_fds(&stream, 1).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => no_answer(id),
+            _ => not_running(id),
+        })?;
+    let unreadable = |why: String| {
+        Error::new(
+            ErrorKind::Internal,
+            "the container's shim sent an unreadable answer",
+            why,
+            "report this bug",
+        )
+    };
+    match serde_json::from_slice::<Response>(&body) {
+        Ok(Response::Ok { .. }) if fds.len() == 1 => {
+            stream.set_read_timeout(None).map_err(talk)?;
+            let master = fds
+                .into_iter()
+                .next()
+                .ok_or_else(|| unreadable("no terminal came".into()))?;
+            Ok((stream, master))
+        }
+        Ok(Response::Failed { error }) => Err(error),
+        Ok(other) => Err(unreadable(format!("{other:?}"))),
+        Err(e) => Err(unreadable(e.to_string())),
     }
 }
 
@@ -219,6 +270,10 @@ mod tests {
             })
             .unwrap(),
             r#"{"op":"resize","rows":30,"cols":100}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Attach).unwrap(),
+            r#"{"op":"attach"}"#
         );
         assert_eq!(
             serde_json::from_str::<Response>(r#"{"exit_code":3}"#).unwrap(),

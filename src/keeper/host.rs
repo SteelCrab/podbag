@@ -10,6 +10,7 @@ use super::handover::KEEPER_FD;
 use super::proto::{self, Handover, Incoming, Progress, Reply, Request};
 use crate::helper::{ShimMode, StatusChannel, StatusMessage};
 use crate::paths::Dirs;
+use crate::shim::Watchers;
 use crate::shim::control;
 use crate::shim::logbook::{LOG_FILE_LIMIT, LogWriter, Stream};
 use crate::{Error, ErrorKind};
@@ -73,6 +74,8 @@ struct Kept {
     /// None when the log cannot be written: the output is dropped, the container runs on.
     log: Option<LogWriter>,
     waiters: Vec<UnixStream>,
+    /// Clients attached to its terminal: each gets the terminal's output as it comes.
+    watchers: Watchers,
     /// Connections whose request was on its way when the container ended: the finisher
     /// answers them (a connection closed before the state says "exited" would tell its
     /// client that the container vanished).
@@ -654,7 +657,7 @@ impl Keeper {
                         &c.id,
                         c.pid,
                         c.exit,
-                        master,
+                        master.map(|m| (m, &mut c.watchers)),
                         &mut c.waiters,
                     );
                 }
@@ -841,6 +844,7 @@ impl Keeper {
             lock,
             log,
             waiters: Vec::new(),
+            watchers: Watchers::default(),
             late: Vec::new(),
             exit,
             drain_until: exit.map(|_| now + crate::shim::DRAIN),
@@ -966,9 +970,13 @@ impl Keeper {
         } else {
             Stream::Stderr
         };
-        if let (Some(log), Some(data)) = (c.log.as_mut(), self.buf.get(..got as usize)) {
+        let data = self.buf.get(..got as usize).unwrap_or_default();
+        if let Some(log) = c.log.as_mut() {
             // A full disk loses output, not the container or the keeper.
             let _ = log.write(stream, data);
+        }
+        if c.tty && n == 0 {
+            c.watchers.send(data);
         }
     }
 
@@ -982,6 +990,8 @@ impl Keeper {
         if let Some(log) = kept.log.as_mut() {
             let _ = log.flush_partial();
         }
+        // Attached clients see the end now; the finisher holds no copy of them.
+        drop(std::mem::take(&mut kept.watchers));
         // Requests for it that have not come in full go along to the finisher.
         let late = self.late_requests(slot, kept.pid);
         kept.late.extend(late);
@@ -1361,6 +1371,7 @@ mod tests {
                 .into(),
             log: None,
             waiters: Vec::new(),
+            watchers: Watchers::default(),
             late: Vec::new(),
             exit: None,
             drain_until: None,
@@ -1489,5 +1500,38 @@ mod tests {
         k.accept();
         assert_eq!(k.pending.iter().flatten().count(), MAX_PENDING);
         drop(many);
+    }
+
+    #[test]
+    fn a_terminals_output_reaches_an_attached_client() {
+        for tty in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut k = keeper(dir.path());
+            let (mut kept, [mut out_w, _err_w]) = container(dir.path(), "c.sock");
+            kept.tty = tty;
+            assert!(k.take_in(kept));
+            let client = UnixStream::connect(dir.path().join("c.sock")).unwrap();
+            (&client).write_all(b"{\"op\":\"attach\"}\n").unwrap();
+            k.control(0);
+            let index = k.pending.iter().position(Option::is_some).unwrap();
+            k.request(index);
+            let (body, fds) = proto::recv_with_fds(&client, 1).unwrap();
+            let answer: control::Response = serde_json::from_slice(&body).unwrap();
+            if !tty {
+                assert!(
+                    matches!(answer, control::Response::Failed { .. }),
+                    "{answer:?}"
+                );
+                assert!(fds.is_empty());
+                continue;
+            }
+            assert_eq!(answer, control::Response::Ok { ok: true });
+            assert_eq!(fds.len(), 1);
+            out_w.write_all(b"prompt$ ").unwrap();
+            k.output(0, 0);
+            let mut got = [0u8; 8];
+            std::io::Read::read_exact(&mut &client, &mut got).unwrap();
+            assert_eq!(&got, b"prompt$ ");
+        }
     }
 }

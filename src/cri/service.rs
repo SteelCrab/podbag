@@ -84,6 +84,8 @@ impl Cri {
             .url(Request::Attach {
                 stdin: self.runtime.stdin_of(&container),
                 stdin_once: config.stdin_once,
+                terminal: config.tty,
+                stdin_open: config.stdin,
                 container,
                 log,
                 io,

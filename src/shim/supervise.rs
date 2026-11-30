@@ -8,6 +8,7 @@
 
 use super::control::{self, Request, Response};
 use super::logbook::{LogWriter, Stream};
+use super::watchers::{MAX_WATCHERS, Watchers};
 use crate::helper::{StatusChannel, StatusMessage};
 use crate::paths::Dirs;
 use crate::spec::ContainerSpec;
@@ -17,7 +18,7 @@ use rustix::pipe::{PipeFlags, pipe_with};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -883,6 +884,8 @@ fn serve(
     let mut exit: Option<i32> = None;
     let mut drain_until: Option<Instant> = None;
     let mut waiters: Vec<UnixStream> = Vec::new();
+    // Clients attached to the terminal; they see the end when the loop returns.
+    let mut watchers = Watchers::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut schedule = health.map(|c| crate::health::Schedule::new(c, Instant::now()));
     // The running probe's pidfd: its end wakes the loop.
@@ -981,7 +984,8 @@ fn serve(
                 }
                 Source::Control => {
                     let master = io.master.as_ref().map(|m| m.as_raw_fd());
-                    accept_requests(listener, id, pid, exit, master, &mut waiters)
+                    let terminal = master.map(|m| (m, &mut watchers));
+                    accept_requests(listener, id, pid, exit, terminal, &mut waiters)
                 }
                 Source::Probe => probe_fd = None,
                 Source::Output(i) => {
@@ -998,6 +1002,10 @@ fn serve(
                     let _ = log.write(o.stream, data);
                     if let (Some(fd), Some(echo)) = (o.echo, echo) {
                         echo.push(fd, data);
+                    }
+                    // With a terminal, the one output is the master's reader.
+                    if io.master.is_some() {
+                        watchers.send(data);
                     }
                 }
             }
@@ -1054,32 +1062,37 @@ fn try_reap(pid: u32) -> Option<i32> {
     })
 }
 
+/// Answer the requests waiting on `listener`. `terminal`: the container's terminal master
+/// and the clients attached to it, when it has one.
 pub(crate) fn accept_requests(
     listener: &UnixListener,
     id: &str,
     pid: u32,
     exit: Option<i32>,
-    master: Option<i32>,
+    mut terminal: Option<(RawFd, &mut Watchers)>,
     waiters: &mut Vec<UnixStream>,
 ) {
     while let Ok((stream, _)) = listener.accept() {
         let _ = stream.set_nonblocking(false);
         let request = control::read_request(&stream);
-        handle_request(stream, request, id, pid, exit, master, waiters);
+        let terminal = terminal.as_mut().map(|(m, w)| (*m, &mut **w));
+        handle_request(stream, request, id, pid, exit, terminal, waiters);
     }
 }
 
 /// Answer one request that came on `stream`. A `wait` is answered when the container has
-/// ended: its stream joins `waiters`.
+/// ended: its stream joins `waiters`. An `attach` that succeeds joins the terminal's
+/// watchers.
 pub(crate) fn handle_request(
     stream: UnixStream,
     request: Option<Request>,
     id: &str,
     pid: u32,
     exit: Option<i32>,
-    master: Option<i32>,
+    terminal: Option<(RawFd, &mut Watchers)>,
     waiters: &mut Vec<UnixStream>,
 ) {
+    let master = terminal.as_ref().map(|(m, _)| *m);
     match request {
         Some(Request::Kill { signal }) => {
             let response = match exit {
@@ -1115,8 +1128,46 @@ pub(crate) fn handle_request(
             };
             control::reply(&stream, &response);
         }
+        Some(Request::Attach) => attach(stream, id, exit, terminal),
         None => {}
     }
+}
+
+/// Hand out the terminal of a running container: a copy of its master beside an ok
+/// answer, and `stream` joins the watchers. Every answer is framed (`send_with_fds`).
+fn attach(
+    stream: UnixStream,
+    id: &str,
+    exit: Option<i32>,
+    mut terminal: Option<(RawFd, &mut Watchers)>,
+) {
+    if let Some((_, watchers)) = terminal.as_mut() {
+        watchers.prune();
+    }
+    let refused = match (exit, terminal) {
+        (Some(_), _) => control::not_running(id),
+        (None, None) => Error::new(
+            ErrorKind::InvalidInput,
+            format!("container {} has no terminal", crate::id::short_id(id)),
+            "it was created without tty",
+            "attach reads its output from the log",
+        ),
+        (None, Some((_, watchers))) if watchers.len() >= MAX_WATCHERS => Error::new(
+            ErrorKind::Conflict,
+            "too many clients are attached",
+            format!("a terminal serves at most {MAX_WATCHERS} at a time"),
+            "detach another client, then try again",
+        ),
+        (None, Some((master, watchers))) => {
+            let ok = serde_json::to_vec(&Response::Ok { ok: true }).unwrap_or_default();
+            if crate::keeper::proto::send_with_fds(&stream, &ok, &[master]).is_ok() {
+                watchers.add(stream);
+            }
+            return;
+        }
+    };
+    let answer = serde_json::to_vec(&Response::Failed { error: refused }).unwrap_or_default();
+    let _ = crate::keeper::proto::send_with_fds(&stream, &answer, &[]);
 }
 
 /// Signal the container's main process. The shim created the container's user
@@ -1159,6 +1210,123 @@ mod tests {
             matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "answered early: {early:?}"
         );
+    }
+
+    /// The framed answer to an attach, and the descriptors that came with it.
+    fn attach_answer(theirs: &UnixStream) -> (Response, Vec<OwnedFd>) {
+        let (body, fds) = crate::keeper::proto::recv_with_fds(theirs, 1).unwrap();
+        (serde_json::from_slice(&body).unwrap(), fds)
+    }
+
+    #[test]
+    fn attach_hands_out_the_terminal_and_keeps_the_connection() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (r, w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let mut watchers = crate::shim::Watchers::default();
+        let mut waiters = Vec::new();
+        handle_request(
+            ours,
+            Some(Request::Attach),
+            "x",
+            1,
+            None,
+            Some((w.as_raw_fd(), &mut watchers)),
+            &mut waiters,
+        );
+        let (response, fds) = attach_answer(&theirs);
+        assert_eq!(response, Response::Ok { ok: true });
+        assert_eq!(fds.len(), 1);
+        let mut master = File::from(fds.into_iter().next().unwrap());
+        master.write_all(b"in").unwrap();
+        drop(master);
+        drop(w);
+        let mut got = Vec::new();
+        File::from(r).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"in");
+        assert_eq!(watchers.len(), 1);
+    }
+
+    // Clients that attach and leave while the container writes nothing do not use up the
+    // places: each attach drops the ones that left.
+    #[test]
+    fn clients_that_left_do_not_count() {
+        let (_r, w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let mut watchers = crate::shim::Watchers::default();
+        let mut waiters = Vec::new();
+        for _ in 0..=MAX_WATCHERS {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let terminal = Some((w.as_raw_fd(), &mut watchers));
+            handle_request(
+                ours,
+                Some(Request::Attach),
+                "x",
+                1,
+                None,
+                terminal,
+                &mut waiters,
+            );
+            let (response, _fds) = attach_answer(&theirs);
+            assert_eq!(response, Response::Ok { ok: true });
+            drop(theirs);
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let terminal = Some((w.as_raw_fd(), &mut watchers));
+        handle_request(
+            ours,
+            Some(Request::Attach),
+            "x",
+            1,
+            None,
+            terminal,
+            &mut waiters,
+        );
+        let (response, fds) = attach_answer(&theirs);
+        assert_eq!(response, Response::Ok { ok: true });
+        assert_eq!((fds.len(), watchers.len()), (1, 1));
+    }
+
+    #[test]
+    fn attach_without_a_terminal_or_after_the_exit_fails() {
+        let mut watchers = crate::shim::Watchers::default();
+        let mut waiters = Vec::new();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        handle_request(
+            ours,
+            Some(Request::Attach),
+            "x",
+            1,
+            None,
+            None,
+            &mut waiters,
+        );
+        let (response, fds) = attach_answer(&theirs);
+        let Response::Failed { error } = response else {
+            panic!("not a failure: {response:?}");
+        };
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("no terminal"), "{error}");
+        assert!(fds.is_empty());
+
+        let (_r, w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        handle_request(
+            ours,
+            Some(Request::Attach),
+            "x",
+            1,
+            Some(0),
+            Some((w.as_raw_fd(), &mut watchers)),
+            &mut waiters,
+        );
+        let (response, fds) = attach_answer(&theirs);
+        assert_eq!(
+            response,
+            Response::Failed {
+                error: control::not_running("x")
+            }
+        );
+        assert!(fds.is_empty());
+        assert_eq!(watchers.len(), 0);
     }
 
     #[test]

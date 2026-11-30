@@ -475,6 +475,14 @@ impl ContainerHandle {
         }
     }
 
+    /// Attach to the terminal of the running container: the connection that carries its
+    /// output, raw, and a copy of the terminal's master for input and size changes.
+    pub fn attach_terminal(
+        &self,
+    ) -> Result<(std::os::unix::net::UnixStream, std::os::fd::OwnedFd)> {
+        control::attach(&paths::dirs()?, &self.id)
+    }
+
     /// Run a command in the running container with these descriptors (the API's exec).
     /// `resize`: the reading end of a pipe of resize records (rows, cols: two
     /// little-endian u16) for the command's terminal.
@@ -1002,7 +1010,7 @@ mod tests {
             for stream in listener.incoming().take(3) {
                 let Ok(stream) = stream else { return };
                 let response = match control::read_request(&stream) {
-                    Some(Request::Kill { .. }) => Response::Failed {
+                    Some(Request::Kill { .. } | Request::Attach) => Response::Failed {
                         error: control::not_running(&id),
                     },
                     Some(Request::Wait) => Response::Exited { exit_code: code },

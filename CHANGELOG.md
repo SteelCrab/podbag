@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Kubernetes
+
+- `kubectl attach -it`, `kubectl run -it` and `crictl attach -it` work with containers
+  that have a terminal (`tty: true`). Input and size changes reach the terminal, and its
+  output comes as it is written. Leaving the session keeps the container running.
+
 ## v0.4.1 (2026-11-30)
 
 ### Desktop
