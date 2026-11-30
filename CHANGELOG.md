@@ -25,6 +25,9 @@
   pod, its network, the images and the logs; the keeper watches the containers. An OCI
   runtime's containers get the same seccomp, AppArmor and SELinux settings, Bidirectional
   mounts, image volumes and `attach -it`.
+- Run pods with `hostUsers: false` in a user namespace of their own, with the IDs the
+  kubelet chose. Image files, volumes and image volumes keep their owners through
+  idmapped mounts. This needs Linux 6.15 or later, and podbag's own runtime handler.
 
 ## v0.4.1 (2026-11-30)
 

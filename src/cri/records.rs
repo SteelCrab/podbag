@@ -27,6 +27,10 @@ pub struct Sandbox {
     pub pid_holder: Option<u32>,
     /// The pod's /dev/shm.
     pub shm: Option<String>,
+    /// The pod's user namespace; None: the host's.
+    pub user: Option<String>,
+    /// Its ID maps, as the pod was made with them.
+    pub user_maps: Option<crate::idmap::IdMaps>,
     /// The CNI configuration file the network came from, and its result.
     pub cni_file: Option<String>,
     pub cni_result: Option<serde_json::Value>,
@@ -37,6 +41,26 @@ pub struct Sandbox {
     pub selinux_level: Option<String>,
     /// The RuntimeClass handler; "" is podbag's default.
     pub runtime_handler: String,
+}
+
+impl Sandbox {
+    /// The pod's user namespace, from what the record holds: the file and the maps it was
+    /// made with, never what a later request says.
+    pub fn user_namespace(&self) -> Result<Option<super::mapping::PodUserNs>> {
+        match (&self.user, &self.user_maps) {
+            (None, None) => Ok(None),
+            (Some(path), Some(maps)) => Ok(Some(super::mapping::PodUserNs {
+                path: path.clone(),
+                maps: maps.clone(),
+            })),
+            _ => Err(Error::new(
+                ErrorKind::Internal,
+                format!("cannot read the user namespace of pod {}", self.id),
+                "its record has the namespace or its ID maps, not both",
+                "remove the pod and make it again",
+            )),
+        }
+    }
 }
 
 /// A container's record. Its state is podbag's container state.
@@ -257,6 +281,42 @@ pub fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pods_user_namespace_comes_from_its_record() {
+        let range = crate::idmap::IdRange {
+            container: 0,
+            host: 2_621_440,
+            length: 65_536,
+        };
+        let maps = crate::idmap::IdMaps {
+            uids: vec![range],
+            gids: vec![range],
+        };
+        let held = Sandbox {
+            user: Some("/run/podbag/cri/ns/p/user".into()),
+            user_maps: Some(maps.clone()),
+            ..Default::default()
+        };
+        let userns = held.user_namespace().unwrap().unwrap();
+        assert_eq!(userns.path, "/run/podbag/cri/ns/p/user");
+        assert_eq!(userns.maps, maps);
+        assert_eq!(Sandbox::default().user_namespace().unwrap(), None);
+        // A record with half of it: never the host's user namespace by mistake.
+        let no_maps = Sandbox {
+            user_maps: None,
+            ..held.clone()
+        };
+        assert_eq!(
+            no_maps.user_namespace().unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        let no_file = Sandbox { user: None, ..held };
+        assert_eq!(
+            no_file.user_namespace().unwrap_err().kind,
+            ErrorKind::Internal
+        );
+    }
 
     #[test]
     fn records_round_trip_and_list() {

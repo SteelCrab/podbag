@@ -18,7 +18,7 @@ pub(super) fn child_main(
     status_write: OwnedFd,
     stdio: super::spawn::ContainerStdio,
     joins: &super::spawn::Joins,
-    detached: &super::mounts::Detached,
+    prepared: &super::mounts::Prepared,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> ! {
     let mut sync = File::from(sync_read);
@@ -43,7 +43,7 @@ pub(super) fn child_main(
             status_fd,
             stdio.tty_socket,
             joins,
-            detached,
+            prepared,
             gpu,
         )
     }) {
@@ -91,7 +91,7 @@ fn setup_and_exec(
     status_fd: i32,
     tty_socket: Option<i32>,
     joins: &super::spawn::Joins,
-    detached: &super::mounts::Detached,
+    prepared: &super::mounts::Prepared,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> Result<Infallible> {
     // First, while the host's files are in view: the pod's namespaces.
@@ -107,6 +107,12 @@ fn setup_and_exec(
                 "check the ranges for your user in /etc/subuid and /etc/subgid",
             )
         })?;
+    }
+    // In a pod's user namespace, the starter made this process non-dumpable before it
+    // joined; a change of user may undo that (fs.suid_dumpable). See make_undumpable.
+    let in_pod_userns = joins.user.is_some();
+    if in_pod_userns {
+        undumpable()?;
     }
     // Set after the credentials change: changing credentials clears it.
     // SAFETY: prctl with these arguments has no memory preconditions.
@@ -132,7 +138,7 @@ fn setup_and_exec(
         spec.network != crate::network::NetworkMode::Host,
         rootless,
         &spec.security,
-        detached,
+        prepared,
         gpu,
     )?;
     if let Some(sock) = tty_socket {
@@ -182,6 +188,9 @@ fn setup_and_exec(
     let late = super::security::apply(&spec.security)?;
     switch_user(&with_groups(creds.clone(), &spec.security))
         .map_err(|e| super::security::after_seccomp(&spec.security, e))?;
+    if in_pod_userns {
+        undumpable()?;
+    }
     die_with_parent(status_fd);
     std::env::set_current_dir(workdir).map_err(workdir_error)?;
 
@@ -195,6 +204,12 @@ fn setup_and_exec(
         super::security::install_seccomp(filter)?;
     }
     exec(&program, &spec.command, &env)
+}
+
+/// `make_undumpable`, as a container setup error.
+pub(super) fn undumpable() -> Result<()> {
+    super::make_undumpable()
+        .map_err(|e| os_error("cannot protect the container process", e, "report this bug"))
 }
 
 fn mount_console(terminal: i32) -> Result<()> {

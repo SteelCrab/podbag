@@ -173,6 +173,10 @@ pub struct Namespaces {
     pub ipc: Namespace,
     pub uts: Namespace,
     pub pid: Namespace,
+    /// The pod user namespace held at this path, which the container joins (Kubernetes
+    /// `hostUsers: false`); None: the engine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 impl Namespaces {
@@ -575,6 +579,10 @@ impl ContainerSpec {
         }
         if !self.gpu_requests.is_empty() {
             return refuse("GPU requests");
+        }
+        // podbag passes no user namespace to the runtime (its handler says so in Status).
+        if self.namespaces.user.is_some() {
+            return refuse("the pod's user namespace");
         }
         use crate::volume::MountSource;
         if let Some(m) = self.mounts.iter().find(|m| {
@@ -1071,6 +1079,10 @@ mod tests {
         );
         assert_eq!(
             refused(&|s| s.gpu_requests = vec!["all".parse().unwrap()]),
+            invalid
+        );
+        assert_eq!(
+            refused(&|s| s.namespaces.user = Some("/run/podbag/cri/ns/p/user".into())),
             invalid
         );
         // podbag's own runtime takes them.

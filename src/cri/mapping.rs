@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use super::pb;
 use crate::cgroup::Limits;
+use crate::idmap::{IdMaps, IdRange};
 use crate::image::Image;
 use crate::spec::{ContainerSpec, Device, Namespace, Namespaces, Rootfs, Security};
 use crate::volume::{ImageView, Mount, MountSource, Propagation};
@@ -186,6 +187,110 @@ pub struct PodView {
     pub labels: BTreeMap<String, String>,
     /// The pod's SELinux level, where SELinux is on.
     pub selinux_level: Option<String>,
+    /// The pod's user namespace (`hostUsers: false`); None: the host's.
+    pub userns: Option<PodUserNs>,
+}
+
+/// A pod's user namespace: the file that holds it and its ID maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodUserNs {
+    pub path: String,
+    pub maps: IdMaps,
+}
+
+/// The most ranges a `uid_map` or `gid_map` takes.
+const MAX_RANGES: usize = 340;
+/// The host IDs below this belong to the host (the kubelet never maps them to a pod).
+const FIRST_POD_HOST_ID: u32 = 65_536;
+/// A `uid_map` or `gid_map` is written in one write, shorter than a page: the smallest
+/// page Linux has.
+const MAP_TEXT_LIMIT: usize = 4096;
+
+/// The user namespace the kubelet asks for (`hostUsers: false`): the pod's mode with its
+/// ID maps; None for the node's.
+pub fn user_namespace(ns: &pb::NamespaceOption) -> Result<Option<IdMaps>> {
+    let Some(opts) = &ns.userns_options else {
+        return Ok(None);
+    };
+    let bad = |why: &str, next: &str| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "cannot make the pod's user namespace",
+            why,
+            next,
+        )
+    };
+    match pb::NamespaceMode::try_from(opts.mode) {
+        Ok(pb::NamespaceMode::Node) => return Ok(None),
+        Ok(pb::NamespaceMode::Pod) => {}
+        _ => {
+            return Err(bad(
+                "user namespaces belong to the pod",
+                "use the POD or NODE mode for the user namespace",
+            ));
+        }
+    }
+    for (kind, given) in [("UID", &opts.uids), ("GID", &opts.gids)] {
+        if given.is_empty() || given.len() > MAX_RANGES {
+            return Err(bad(
+                &format!("the {kind} mappings must have 1 to {MAX_RANGES} ranges"),
+                "check the kubelet's user namespace settings",
+            ));
+        }
+        let fits = |m: &pb::IdMapping| {
+            m.length >= 1
+                && m.host_id.checked_add(m.length).is_some()
+                && m.container_id.checked_add(m.length).is_some()
+        };
+        if !given.iter().all(fits) {
+            return Err(bad(
+                &format!("a {kind} mapping is empty or goes past the largest ID"),
+                "check the kubelet's user namespace settings",
+            ));
+        }
+        if given.iter().any(|m| m.host_id < FIRST_POD_HOST_ID) {
+            return Err(bad(
+                &format!(
+                    "a {kind} mapping uses host IDs below {FIRST_POD_HOST_ID}, which belong to the host"
+                ),
+                "map the pod to host IDs from 65536 up, as the kubelet does",
+            ));
+        }
+        if crate::idmap::map_file(&ranges(given)).len() >= MAP_TEXT_LIMIT {
+            return Err(bad(
+                &format!("the {kind} mappings are longer than the kernel takes in one write"),
+                "use fewer ranges",
+            ));
+        }
+        if !given.iter().any(|m| m.container_id == 0) {
+            return Err(bad(
+                &format!("no {kind} mapping covers container ID 0"),
+                "map container ID 0",
+            ));
+        }
+    }
+    let node = pb::NamespaceMode::Node as i32;
+    if [ns.network, ns.ipc, ns.pid].contains(&node) {
+        return Err(bad(
+            "a pod with its own user namespace needs its own network, IPC and PID namespaces",
+            "leave hostNetwork, hostIPC and hostPID out",
+        ));
+    }
+    Ok(Some(IdMaps {
+        uids: ranges(&opts.uids),
+        gids: ranges(&opts.gids),
+    }))
+}
+
+fn ranges(given: &[pb::IdMapping]) -> Vec<IdRange> {
+    given
+        .iter()
+        .map(|m| IdRange {
+            container: m.container_id,
+            host: m.host_id,
+            length: m.length,
+        })
+        .collect()
 }
 
 /// What the caller found out for the container: the PID namespace of a target container,
@@ -272,11 +377,23 @@ pub fn container_spec(
         ),
         None => (crate::network::NetworkMode::Host, Namespace::Own),
     };
+    let pod_maps = pod.userns.as_ref().map(|u| &u.maps);
+    if let Some(own) = user_namespace(&ns_opts)?
+        && pod_maps != Some(&own)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "cannot give the container its own user namespace",
+            "a container shares the user namespace of its pod, with the same mappings",
+            "set hostUsers on the pod, not on the container",
+        ));
+    }
     let namespaces = Namespaces {
         net,
         ipc: join(&pod.ipc),
         uts: join(&pod.uts),
         pid,
+        user: pod.userns.as_ref().map(|u| u.path.clone()),
     };
 
     let mut mounts: Vec<Mount> = Vec::new();
@@ -323,6 +440,37 @@ pub fn container_spec(
                 "a recursive read-only mount must be read-only, without propagation",
                 "set readOnly, and leave mountPropagation out",
             ));
+        }
+        let mapped = !m.uid_mappings.is_empty() || !m.gid_mappings.is_empty();
+        let matches_pod = |maps: &IdMaps| {
+            ranges(&m.uid_mappings) == maps.uids && ranges(&m.gid_mappings) == maps.gids
+        };
+        match pod_maps {
+            None if mapped => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot map the IDs of {}", m.container_path),
+                    "the pod has no user namespace of its own",
+                    "set hostUsers: false on the pod, or leave the mount's mappings out",
+                ));
+            }
+            Some(maps) if mapped && !matches_pod(maps) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot map the IDs of {}", m.container_path),
+                    "a mount's mappings must be the pod's",
+                    "use the pod's user namespace mappings for the mount",
+                ));
+            }
+            Some(_) if !private => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("cannot mount {} with propagation", m.container_path),
+                    "in a pod with its own user namespace (hostUsers: false) a mount is a private copy with the pod's IDs: it neither receives the host's mounts nor sends its own (HostToContainer, Bidirectional)",
+                    "leave mountPropagation out, or run the pod with hostUsers: true",
+                ));
+            }
+            _ => {}
         }
         let propagation = match pb::MountPropagation::try_from(m.propagation) {
             Ok(pb::MountPropagation::PropagationHostToContainer) => Propagation::HostToContainer,
@@ -725,18 +873,22 @@ pub fn container_name(pod: &pb::PodSandboxMetadata, c: &pb::ContainerMetadata) -
 /// The kernel settings of a pod, sorted: the kubelet's, and in a network of the pod's own
 /// what containerd sets by default: any user may bind low ports and ping (non-root DNS
 /// servers such as CoreDNS bind port 53).
+/// In a pod with its own user namespace, ping is open to the groups it maps (the kernel
+/// refuses groups the writer's namespace does not map).
 pub fn pod_sysctls(
     given: &std::collections::HashMap<String, String>,
     own_net: bool,
+    userns: Option<&IdMaps>,
 ) -> Vec<(String, String)> {
     let mut out: BTreeMap<String, String> =
         given.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     if own_net {
+        let top_gid = userns.and_then(IdMaps::top_gid).unwrap_or(2_147_483_647);
         for (k, v) in [
-            ("net.ipv4.ip_unprivileged_port_start", "0"),
-            ("net.ipv4.ping_group_range", "0 2147483647"),
+            ("net.ipv4.ip_unprivileged_port_start", "0".to_string()),
+            ("net.ipv4.ping_group_range", format!("0 {top_gid}")),
         ] {
-            out.entry(k.to_string()).or_insert_with(|| v.to_string());
+            out.entry(k.to_string()).or_insert(v);
         }
     }
     out.into_iter().collect()
@@ -778,6 +930,7 @@ pub fn matches_labels<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idmap::IdRange;
 
     #[test]
     fn oci_cgroup_paths_for_both_drivers() {
@@ -1273,7 +1426,7 @@ mod tests {
     fn pods_with_their_own_network_may_use_low_ports_and_ping() {
         let none = std::collections::HashMap::new();
         assert_eq!(
-            pod_sysctls(&none, true),
+            pod_sysctls(&none, true, None),
             [
                 (
                     "net.ipv4.ip_unprivileged_port_start".to_string(),
@@ -1282,7 +1435,7 @@ mod tests {
                 ("net.ipv4.ping_group_range".into(), "0 2147483647".into()),
             ]
         );
-        assert!(pod_sysctls(&none, false).is_empty());
+        assert!(pod_sysctls(&none, false, None).is_empty());
         let given: std::collections::HashMap<String, String> = [
             (
                 "net.ipv4.ip_unprivileged_port_start".to_string(),
@@ -1292,13 +1445,215 @@ mod tests {
         ]
         .into();
         assert_eq!(
-            pod_sysctls(&given, true),
+            pod_sysctls(&given, true, None),
             [
                 ("kernel.shm_rmid_forced".to_string(), "1".to_string()),
                 ("net.ipv4.ip_unprivileged_port_start".into(), "1024".into()),
                 ("net.ipv4.ping_group_range".into(), "0 2147483647".into()),
             ]
         );
+    }
+
+    fn ids(host: u32) -> pb::IdMapping {
+        pb::IdMapping {
+            host_id: host,
+            container_id: 0,
+            length: 65_536,
+        }
+    }
+
+    fn userns_option(mode: pb::NamespaceMode, ranges: Vec<pb::IdMapping>) -> pb::NamespaceOption {
+        pb::NamespaceOption {
+            userns_options: Some(pb::UserNamespace {
+                mode: mode as i32,
+                uids: ranges.clone(),
+                gids: ranges,
+            }),
+            ..Default::default()
+        }
+    }
+
+    const POD: IdRange = IdRange {
+        container: 0,
+        host: 2_621_440,
+        length: 65_536,
+    };
+
+    #[test]
+    fn user_namespaces_come_from_the_pod_mode_with_mappings() {
+        use pb::NamespaceMode::*;
+        assert_eq!(
+            user_namespace(&pb::NamespaceOption::default()).unwrap(),
+            None
+        );
+        assert_eq!(user_namespace(&userns_option(Node, vec![])).unwrap(), None);
+        let maps = user_namespace(&userns_option(Pod, vec![ids(2_621_440)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(maps.uids, vec![POD]);
+        assert_eq!(maps.gids, vec![POD]);
+        let refused = |o: pb::NamespaceOption| user_namespace(&o).unwrap_err().kind;
+        assert_eq!(refused(userns_option(Pod, vec![])), ErrorKind::InvalidInput);
+        assert_eq!(
+            refused(userns_option(Container, vec![ids(65_536)])),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            refused(userns_option(Pod, vec![ids(u32::MAX - 10)])),
+            ErrorKind::InvalidInput
+        );
+        let mut no_root = userns_option(Pod, vec![ids(65_536)]);
+        no_root.userns_options.as_mut().unwrap().uids[0].container_id = 1;
+        assert_eq!(refused(no_root), ErrorKind::InvalidInput);
+        let host_net = pb::NamespaceOption {
+            network: Node as i32,
+            ..userns_option(Pod, vec![ids(65_536)])
+        };
+        assert_eq!(refused(host_net), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_pods_ids_stay_clear_of_the_hosts_low_ids() {
+        use pb::NamespaceMode::Pod;
+        let refused = |o: pb::NamespaceOption| user_namespace(&o).unwrap_err().kind;
+        // Host root, and the IDs below 65536 that the kubelet keeps for the host.
+        assert_eq!(
+            refused(userns_option(Pod, vec![ids(0)])),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            refused(userns_option(Pod, vec![ids(1000)])),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            refused(userns_option(Pod, vec![ids(65_535)])),
+            ErrorKind::InvalidInput
+        );
+        let mut gids_low = userns_option(Pod, vec![ids(65_536)]);
+        gids_low.userns_options.as_mut().unwrap().gids[0].host_id = 0;
+        assert_eq!(refused(gids_low), ErrorKind::InvalidInput);
+        assert!(user_namespace(&userns_option(Pod, vec![ids(65_536)])).is_ok());
+    }
+
+    #[test]
+    fn a_pods_id_maps_fit_one_write() {
+        use pb::NamespaceMode::Pod;
+        // 200 ranges of 25 characters a line: more than a page of 4096 bytes.
+        let many: Vec<pb::IdMapping> = (0..200u32)
+            .map(|i| pb::IdMapping {
+                container_id: if i == 0 { 0 } else { 4_000_000_000 + i * 10 },
+                host_id: 4_000_000_000 + i * 10,
+                length: 10,
+            })
+            .collect();
+        assert!(crate::idmap::map_file(&ranges(&many)).len() > 4096);
+        assert_eq!(
+            user_namespace(&userns_option(Pod, many)).unwrap_err().kind,
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn a_user_namespace_pod_pings_with_its_own_groups() {
+        let maps = IdMaps {
+            uids: vec![POD],
+            gids: vec![POD],
+        };
+        let ping = |s: Vec<(String, String)>| {
+            s.into_iter()
+                .find(|(k, _)| k == "net.ipv4.ping_group_range")
+                .map(|(_, v)| v)
+        };
+        let none = std::collections::HashMap::new();
+        assert_eq!(
+            ping(pod_sysctls(&none, true, Some(&maps))).as_deref(),
+            Some("0 65535")
+        );
+        assert_eq!(
+            ping(pod_sysctls(&none, true, None)).as_deref(),
+            Some("0 2147483647")
+        );
+    }
+
+    #[test]
+    fn a_container_joins_the_pods_user_namespace_and_its_mounts_match() {
+        let maps = IdMaps {
+            uids: vec![POD],
+            gids: vec![POD],
+        };
+        let userns_pod = PodView {
+            userns: Some(PodUserNs {
+                path: "/run/podbag/cri/ns/p/user".into(),
+                maps,
+            }),
+            ..pod()
+        };
+        let config = |mapped: u32, propagation: pb::MountPropagation| pb::ContainerConfig {
+            mounts: vec![pb::Mount {
+                container_path: "/data".into(),
+                host_path: "/srv/data".into(),
+                uid_mappings: vec![ids(mapped)],
+                gid_mappings: vec![ids(mapped)],
+                propagation: propagation as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let spec = |config: &pb::ContainerConfig, pod: &PodView| {
+            container_spec(
+                &"d".repeat(64),
+                "k8s_c",
+                config,
+                pod,
+                &image(),
+                rootfs(),
+                "sha256:ab".into(),
+                &[],
+                CgroupDriver::Cgroupfs,
+                &Found::default(),
+            )
+        };
+        let private = pb::MountPropagation::PropagationPrivate;
+        let ok = spec(&config(2_621_440, private), &userns_pod).unwrap();
+        assert_eq!(
+            ok.namespaces.user.as_deref(),
+            Some("/run/podbag/cri/ns/p/user")
+        );
+        let kind = |r: Result<ContainerSpec>| r.unwrap_err().kind;
+        assert_eq!(
+            kind(spec(&config(65_536, private), &userns_pod)),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kind(spec(&config(2_621_440, private), &pod())),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kind(spec(
+                &config(2_621_440, pb::MountPropagation::PropagationHostToContainer),
+                &userns_pod
+            )),
+            ErrorKind::Unsupported
+        );
+        let bidirectional = spec(
+            &config(2_621_440, pb::MountPropagation::PropagationBidirectional),
+            &userns_pod,
+        )
+        .unwrap_err();
+        assert_eq!(bidirectional.kind, ErrorKind::Unsupported);
+        assert!(
+            bidirectional.why.contains("hostUsers: false"),
+            "{bidirectional:?}"
+        );
+        let mut other = config(2_621_440, private);
+        other.linux = Some(pb::LinuxContainerConfig {
+            security_context: Some(pb::LinuxContainerSecurityContext {
+                namespace_options: Some(userns_option(pb::NamespaceMode::Pod, vec![ids(65_536)])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(kind(spec(&other, &userns_pod)), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -1349,6 +1704,7 @@ mod tests {
             shm: Some("/run/podbag/cri/ns/p/shm".into()),
             labels: BTreeMap::new(),
             selinux_level: None,
+            userns: None,
         }
     }
 

@@ -160,7 +160,9 @@ impl Cri {
                 .iter()
                 .map(|h| pb::RuntimeHandler {
                     name: h.name.clone(),
-                    features: Some(h.features()),
+                    features: Some(h.features(super::pod::userns_supported(
+                        &crate::store::method::kernel_release(),
+                    ))),
                 })
                 .collect(),
             features: Some(pb::RuntimeFeatures::default()),

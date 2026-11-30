@@ -25,6 +25,18 @@ pub use spawn::{ContainerStdio, Parent, Spawned, UserNs, spawn, wait};
 
 use crate::{Error, ErrorKind};
 
+/// Make this process non-dumpable before it joins a less privileged user namespace: the
+/// root of that namespace may then not attach to it with ptrace, nor open its /proc files,
+/// while it still holds the host's credentials, namespaces and files. Executing the
+/// container's command makes it dumpable again.
+pub(crate) fn make_undumpable() -> std::io::Result<()> {
+    // SAFETY: prctl with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Explain a rootless setup failure that AppArmor causes.
 ///
 /// On Ubuntu 24.04+, a program without an AppArmor profile that creates a user namespace

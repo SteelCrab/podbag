@@ -81,7 +81,7 @@ impl Runtime {
         if meta.name.is_empty() {
             return Err(Status::new(Code::InvalidArgument, "the pod has no name"));
         }
-        self.options.handlers.find(handler).map_err(err)?;
+        let runtime_handler = self.options.handlers.find(handler).map_err(err)?;
         // One sandbox per pod and attempt.
         for other in self.records.sandbox_ids() {
             if let Ok((_, c)) = self.records.sandbox(&other)
@@ -119,7 +119,26 @@ impl Runtime {
         } else {
             config.hostname.clone()
         };
-        let sysctls = mapping::pod_sysctls(&linux.sysctls, wanted.net);
+        let userns = mapping::user_namespace(&ns).map_err(err)?;
+        if userns.is_some() && !pod::userns_supported(&crate::store::method::kernel_release()) {
+            return Err(err(Error::new(
+                ErrorKind::Unsupported,
+                "cannot give the pod a user namespace",
+                "user namespaces for pods need Linux 6.15 or later",
+                "update the kernel, or leave hostUsers out",
+            )));
+        }
+        // An OCI runtime's containers cannot join it: podbag passes no user namespace to the
+        // runtime (its handler reports `user_namespaces: false`).
+        if userns.is_some() && !runtime_handler.features(true).user_namespaces {
+            return Err(err(Error::new(
+                ErrorKind::InvalidInput,
+                "cannot give the pod a user namespace",
+                format!("the runtime handler {handler:?} does not support user namespaces"),
+                "use podbag's own handler for pods with hostUsers: false",
+            )));
+        }
+        let sysctls = mapping::pod_sysctls(&linux.sysctls, wanted.net, userns.as_ref());
         // Where SELinux is on: the pod's level, and the file label of its own files.
         let selinux = if crate::linux::lsm::selinux_enabled() {
             let opts = linux
@@ -132,7 +151,15 @@ impl Runtime {
         };
         let file_label = selinux.as_ref().map(|(_, file)| file.as_str());
         let ns_dir = self.ns_root.join(&id);
-        let held = pod::hold(&ns_dir, wanted, &hostname, &sysctls, file_label).map_err(err)?;
+        let held = pod::hold(
+            &ns_dir,
+            wanted,
+            &hostname,
+            &sysctls,
+            file_label,
+            userns.as_ref(),
+        )
+        .map_err(err)?;
         let mut sandbox = records::Sandbox {
             id: id.clone(),
             created: now_ns(),
@@ -143,6 +170,8 @@ impl Runtime {
             shm: held.shm.as_ref().map(|p| p.display().to_string()),
             selinux_level: selinux.as_ref().map(|(level, _)| level.clone()),
             runtime_handler: handler.to_string(),
+            user: held.user.as_ref().map(|p| p.display().to_string()),
+            user_maps: held.user.as_ref().and(userns.clone()),
             ..Default::default()
         };
         let undo = |s: &records::Sandbox| {
@@ -153,7 +182,7 @@ impl Runtime {
             let _ = self.records.remove_sandbox(&id);
         };
         if ns.pid == pb::NamespaceMode::Pod as i32 {
-            match pod::hold_pid(&ns_dir) {
+            match pod::hold_pid(&ns_dir, held.user.as_deref()) {
                 Ok(pid) => {
                     sandbox.pid_holder = Some(pid);
                     sandbox.pid = Some(ns_dir.join("pid").display().to_string());
@@ -376,6 +405,7 @@ impl Runtime {
                     "ipc": s.ipc,
                     "uts": s.uts,
                     "pidHolder": s.pid_holder,
+                    "user": s.user,
                     "cniFile": s.cni_file,
                     "cniResult": s.cni_result,
                 })
@@ -403,6 +433,7 @@ impl Runtime {
                             network: ns.network,
                             pid: ns.pid,
                             ipc: ns.ipc,
+                            userns_options: ns.userns_options.clone(),
                             ..Default::default()
                         }),
                     }),
@@ -529,6 +560,7 @@ impl Runtime {
         found.apparmor = crate::linux::lsm::apparmor_enabled();
         found.selinux = crate::linux::lsm::selinux_enabled();
         let linux = pod_config.linux.clone().unwrap_or_default();
+        let userns = sandbox.user_namespace().map_err(err)?;
         let view = PodView {
             hostname: std::fs::read_to_string(
                 self.records.sandbox_dir(&sandbox_id).join("hostname"),
@@ -545,6 +577,7 @@ impl Runtime {
             shm: sandbox.shm.clone(),
             labels: Default::default(),
             selinux_level: sandbox.selinux_level.clone(),
+            userns,
         };
         let id = crate::id::new_id().map_err(err)?;
         let driver = self.options.cgroup_driver;
