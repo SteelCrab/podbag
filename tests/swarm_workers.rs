@@ -393,6 +393,11 @@ fn distributed_replicas_move_only_after_the_old_worker_confirms_removal() {
         config: serde_json::json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]}),
     });
     let image = format!("{}/app:handoff", registry.host);
+    registry.push("app", "updated", &TestImage {
+        layers: vec![alpine_layer()],
+        config: serde_json::json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 2; done"]}),
+    });
+    let updated = format!("{}/app:updated", registry.host);
     let alpha = Sandbox::new();
     let beta = Sandbox::new();
     let alpha_service = Service::start(&alpha, &["--timeout", "0"]);
@@ -419,12 +424,67 @@ fn distributed_replicas_move_only_after_the_old_worker_confirms_removal() {
             "node.role==worker",
             "--stop-grace-period",
             "1s",
+            "--update-monitor",
+            "1s",
+            "--rollback-monitor",
+            "1s",
             &image,
         ],
     ));
+    let alpha_initial = containers(&alpha, &alpha_service, "pool");
+    let beta_initial = containers(&beta, &beta_service, "pool");
+    assert_eq!(alpha_initial.len(), 1);
+    assert_eq!(beta_initial.len(), 1);
+    let pool_status = |service: &Service| {
+        checked(docker_out(
+            &manager,
+            service,
+            &[
+                "service",
+                "inspect",
+                "pool",
+                "--format",
+                "{{.UpdateStatus.State}}",
+            ],
+        ))
+    };
+    checked(docker_out(
+        &manager,
+        &service,
+        &[
+            "service",
+            "update",
+            "--detach=true",
+            "--image",
+            &updated,
+            "pool",
+        ],
+    ));
+    assert!(wait_for(Duration::from_secs(25), || pool_status(&service)
+        == "completed"));
+    let alpha_updated = containers(&alpha, &alpha_service, "pool");
+    let beta_updated = containers(&beta, &beta_service, "pool");
+    for (before, after) in [
+        (alpha_initial, &alpha_updated),
+        (beta_initial, &beta_updated),
+    ] {
+        assert_eq!(after.len(), 1);
+        assert!(after[0].ends_with(" running"));
+        assert_ne!(&before, after);
+    }
+    checked(docker_out(
+        &manager,
+        &service,
+        &["service", "update", "--detach=true", "--rollback", "pool"],
+    ));
+    assert!(wait_for(Duration::from_secs(25), || pool_status(&service)
+        == "rollback_completed"));
     assert_eq!(containers(&alpha, &alpha_service, "pool").len(), 1);
     let original_beta = containers(&beta, &beta_service, "pool");
     assert_eq!(original_beta.len(), 1);
+    assert_ne!(original_beta, beta_updated);
+    assert_ne!(containers(&alpha, &alpha_service, "pool"), alpha_updated);
+    println!("PASS: distributed rollout and rollback kept exactly one replica on each SSH worker");
 
     checked(docker_out(
         &manager,

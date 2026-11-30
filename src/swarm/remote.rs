@@ -202,7 +202,7 @@ impl Worker {
         )
     }
 
-    pub fn check_pinned(
+    pub fn check_rollout(
         &self,
         cluster: &Cluster,
         service: &ServiceRecord,
@@ -512,7 +512,7 @@ pub fn check_remote(service: &ServiceRecord) -> Result<()> {
     Ok(())
 }
 
-fn validate_pinned_roll(
+fn validate_worker_roll(
     cluster: &Cluster,
     previous: &ServiceRecord,
     service: &ServiceRecord,
@@ -526,15 +526,23 @@ fn validate_pinned_roll(
         }],
     );
     let mode = plan::mode_of(&service.spec);
-    if constraint(previous) != Some(("node.id", cluster.node_id.as_str()))
+    let pinned = constraint(service) == Some(("node.id", cluster.node_id.as_str()))
+        && service.worker_slots.is_empty();
+    let distributed = constraint(service) == Some(("node.role", "worker"))
+        && service
+            .worker_slots
+            .values()
+            .any(|owner| owner == &cluster.node_id);
+    if !(pinned || distributed)
         || constraint(service) != constraint(previous)
-        || !service.worker_slots.is_empty()
+        || service.worker_slots != previous.worker_slots
+        || !service.worker_releases.is_empty()
         || !matches!(mode, Some(plan::Mode::Replicated(_)))
         || mode != plan::mode_of(&previous.spec)
     {
         return Err(invalid(
             "unsupported worker rollout placement",
-            "the service must keep the same worker and replica count",
+            "the service must keep the same worker assignments and replica count",
         ));
     }
     if policy.order != plan::Order::StopFirst
@@ -654,6 +662,14 @@ pub(super) fn update_availability(
             }
             if !drain && service.worker_releases.contains(id) {
                 return Err(held("finish draining this worker before reactivating it"));
+            }
+            if drain
+                && service.worker_slots.values().any(|owner| owner == id)
+                && (update::active(&service).is_some() || update::paused(&service))
+            {
+                return Err(held(
+                    "finish or roll back the worker rollout before draining this worker",
+                ));
             }
         }
         if worker.drained != drain {
@@ -798,17 +814,25 @@ pub fn handle(engine: &Engine, request: Wire) -> Result<Value> {
         }
         Action::CheckPinnedRoll { service, rollback } => {
             let previous = engine.find_service(&service.id)?;
-            if previous.version != service.version
+            let distributed = !service.worker_slots.is_empty();
+            if previous.version > service.version
+                || (!distributed && previous.version != service.version)
                 || engine.store.service_retired(&service.id)?
+                || engine
+                    .store
+                    .assignment_revoked(&service.id, service.version)?
                 || update::active(&previous).is_some()
+                || (distributed
+                    && service.previous_spec.as_ref() != Some(&previous.spec)
+                    && service.spec != previous.spec)
             {
                 return Err(held("this worker service is being removed or updated"));
             }
-            validate_pinned_roll(&cluster, &previous, &service, rollback)?;
+            validate_worker_roll(&cluster, &previous, &service, rollback)?;
             Ok(json!(engine.check_local(&cluster, &service)?))
         }
         Action::RollPinned { service, rollback } => {
-            roll_pinned(engine, cluster, *service, rollback)
+            roll_worker(engine, cluster, *service, rollback)
         }
         Action::Reconcile { mut service } | Action::ReconcileAssigned { mut service } => {
             let valid_placement = match placement(&service, &cluster)? {
@@ -939,7 +963,7 @@ fn release_assignment(engine: &Engine, cluster: &Cluster, id: &str, version: u64
 
 /// The worker owns batch execution. Repeating the same revision reads or resumes its
 /// existing rollout, while old revisions and deleted services can never restart tasks.
-fn roll_pinned(
+fn roll_worker(
     engine: &Engine,
     cluster: Cluster,
     mut service: ServiceRecord,
@@ -948,8 +972,14 @@ fn roll_pinned(
     if engine.store.service_retired(&service.id)? {
         return Err(held("the worker already removed this service"));
     }
+    if engine
+        .store
+        .assignment_revoked(&service.id, service.version)?
+    {
+        return Err(held("the worker already released this assignment revision"));
+    }
     let previous = engine.find_service(&service.id)?;
-    validate_pinned_roll(&cluster, &previous, &service, rollback)?;
+    validate_worker_roll(&cluster, &previous, &service, rollback)?;
     if previous.version > service.version
         || (previous.version == service.version
             && (previous.spec != service.spec || previous.previous_spec != service.previous_spec))
@@ -959,8 +989,10 @@ fn roll_pinned(
     if previous.version == service.version {
         service = previous;
     } else {
+        let matches_previous = service.previous_spec.as_ref() == Some(&previous.spec);
+        let already_matches = !service.worker_slots.is_empty() && service.spec == previous.spec;
         if update::active(&previous).is_some()
-            || service.previous_spec.as_ref() != Some(&previous.spec)
+            || !(matches_previous || already_matches)
             || update::active(&service) != Some(rollback)
         {
             return Err(held(
@@ -1207,7 +1239,7 @@ mod tests {
             removing: false,
         };
         engine.store.write_service(&service).unwrap();
-        let get = |service| roll_pinned(&engine, cluster.clone(), service, false);
+        let get = |service| roll_worker(&engine, cluster.clone(), service, false);
         assert_eq!(get(service.clone()).unwrap()["State"], "completed");
         let mut stale = service.clone();
         stale.version -= 1;

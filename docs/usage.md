@@ -2043,8 +2043,12 @@ docker service scale jobs=6
 - Jobs (`replicated-job`, `global-job`), worker failover, multiple
   managers, `--autolock`, secret drivers and templating.
 - Worker services use node-local networking. Cross-host overlay networking, ingress
-  publishing, custom networks, mounts, secrets, configs, streaming logs and rolling
-  updates are unavailable for those services.
+  publishing, custom networks, mounts, secrets, configs and streaming logs are unavailable
+  for those services.
+- Worker rollouts keep the same replica assignments and replica count. They update
+  one worker at a time in stop-first order and pause on the first failed task. Use a
+  separate update to scale the service. The manager can resume a pending revision
+  after an SSH worker reconnects.
 - Restart delays and windows: podbag's own restart timing applies.
 - Registry logins sent with `--with-registry-auth`: tasks pull with podbag's own
   credentials.
