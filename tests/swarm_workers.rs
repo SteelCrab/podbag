@@ -425,7 +425,7 @@ fn distributed_replicas_move_only_after_the_old_worker_confirms_removal() {
             "--stop-grace-period",
             "1s",
             "--update-monitor",
-            "1s",
+            "3s",
             "--rollback-monitor",
             "1s",
             &image,
@@ -460,8 +460,28 @@ fn distributed_replicas_move_only_after_the_old_worker_confirms_removal() {
             "pool",
         ],
     ));
+    let alpha_worker = (&alpha, &alpha_service, &alpha_initial, &alpha_ssh);
+    let beta_worker = (&beta, &beta_service, &beta_initial, &beta_ssh);
+    let (first, next) = if alpha_id < beta_id {
+        (alpha_worker, beta_worker)
+    } else {
+        (beta_worker, alpha_worker)
+    };
+    let (first_engine, first_service, first_before, _) = first;
+    let (next_engine, next_service, next_before, next_ssh) = next;
+    assert!(wait_for(Duration::from_secs(15), || {
+        let tasks = containers(first_engine, first_service, "pool");
+        tasks.len() == 1 && tasks[0].ends_with(" running") && &tasks != first_before
+    }));
+    next_ssh.set_reachable(false);
+    drop(service);
+    service = Service::start(&manager, &["--timeout", "0"]);
+    assert_eq!(pool_status(&service), "updating");
+    assert_eq!(&containers(next_engine, next_service, "pool"), next_before);
+    next_ssh.set_reachable(true);
     assert!(wait_for(Duration::from_secs(25), || pool_status(&service)
         == "completed"));
+    println!("PASS: a manager restart resumed the same distributed revision on reconnect");
     let alpha_updated = containers(&alpha, &alpha_service, "pool");
     let beta_updated = containers(&beta, &beta_service, "pool");
     for (before, after) in [
