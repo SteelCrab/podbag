@@ -5,6 +5,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 ## Contents
 
 - [Commands](#commands)
+- [Coding task sandboxes](#coding-task-sandboxes)
 - [How containers run](#how-containers-run)
   - [Forward container logs](#forward-container-logs)
   - [No daemon](#no-daemon)
@@ -156,6 +157,44 @@ podbag tutorial status                       # the volume and HTTP tutorial
 podbag system docker use                     # point the docker command at podbag
 podbag upgrade                               # install the latest release
 ```
+
+## Coding task sandboxes
+
+`podbag sandbox` runs commands in a normal Podbag container with its own copy of a
+workspace. Create one sandbox per task. Give each sandbox a different name to run
+tasks concurrently.
+
+```sh
+podbag sandbox create --name agent-tests --image node:22 --workspace .
+podbag sandbox exec agent-tests -- npm test
+podbag sandbox stop agent-tests
+podbag sandbox export agent-tests > agent-tests.tar
+podbag sandbox rm agent-tests
+```
+
+- Ask a local coding agent, such as Codex, to use `podbag sandbox exec agent-tests --`
+  for test commands. Each command starts in `/workspace`. Output streams to stdout and
+  stderr, and Podbag returns the command's exit code. Use `--interactive` to pass stdin.
+- Prepare the dependencies in the image if tests need them. The image needs `/bin/sh`
+  and `sleep`. Podbag can pull the image during creation. The running sandbox has no
+  network unless you create it with `--network`, which grants access through the
+  Podbag bridge.
+- The workspace is copied with its hidden files. Choose the directory deliberately
+  and keep secrets outside it. Symbolic links are copied as links. The sandbox gets
+  no host directory mounts, host environment variables, or host credential sockets.
+- The default limits are one CPU, 1 GiB of memory, and 256 processes and threads.
+  Adjust them with `--cpus`, `--memory`, and `--pids-limit`. The Linux engine needs
+  cgroup v2 with the controllers available, including user delegation for rootless
+  operation. The sandbox drops all capabilities and blocks gaining privileges.
+- Stopping a sandbox keeps its files. Use `sandbox start` to resume it. Export after
+  stopping to capture a stable copy. Inspect the archive before extracting the
+  `workspace/` directory to a separate location. Removing the sandbox discards its
+  private files without changing the source directory or the export. Use `rm --force`
+  to stop and remove a running sandbox.
+- The engine runs directly on Linux and inside the Podbag Linux VM on macOS. A Mac
+  source directory must be shared with the VM so the CLI can read it for the copy.
+  Each sandbox shares the Linux kernel with the engine and its other containers.
+  Use a dedicated VM for code that requires a stronger isolation boundary.
 
 ## How containers run
 
@@ -2043,8 +2082,12 @@ docker service scale jobs=6
 - Jobs (`replicated-job`, `global-job`), worker failover, multiple
   managers, `--autolock`, secret drivers and templating.
 - Worker services use node-local networking. Cross-host overlay networking, ingress
-  publishing, custom networks, mounts, secrets, configs, streaming logs and rolling
-  updates are unavailable for those services.
+  publishing, custom networks, mounts, secrets, configs and streaming logs are unavailable
+  for those services.
+- Worker rollouts keep the same replica assignments and replica count. They update
+  one worker at a time in stop-first order and pause on the first failed task. Use a
+  separate update to scale the service. The manager can resume a pending revision
+  after an SSH worker reconnects.
 - Restart delays and windows: podbag's own restart timing applies.
 - Registry logins sent with `--with-registry-auth`: tasks pull with podbag's own
   credentials.
@@ -2243,7 +2286,12 @@ The synchronizer ignores its recovery and temporary files.
 
 ### Resources
 
-- Memory: 2 GiB. CPUs: the Mac's, up to 8. Idle power-off: 60 seconds.
+- The default CPU count is half of the Mac's logical CPUs, rounded down, with a minimum
+  of 1 and a maximum of 16. The default memory is a quarter of the Mac's memory, rounded
+  down to 256 MiB steps, with a minimum of 1 GiB and a maximum of 16 GiB. The defaults
+  also respect the Mac's memory limit below and the upper limits of Apple's virtualization
+  framework. For example, a Mac with 10 logical CPUs and 24 GiB gets 5 CPUs and 6 GiB.
+  Idle power-off: 60 seconds.
 - `podbag vm set` changes them and saves them in `~/.podbag/vm.json`:
 
 ```sh
@@ -2320,6 +2368,9 @@ docker buildx build --load -t app .
 - The first command imports the distribution into `%LOCALAPPDATA%\podbag\wsl`, with the
   engine that `podbag.exe` carries.
 - A newer `podbag.exe` updates the engine there. Images, containers and volumes stay.
+- After upgrading from a version without the drive-mount helper, run
+  `podbag vm restart` if the Windows drives are still missing. This stops its containers
+  and lets WSL mount the drives with the new helper.
 
 ### How it works
 

@@ -2,7 +2,7 @@
 //! login there, a host for ECR, GAR, ACR and other registries, the image's name, and Docker
 //! Hub search results when the engine can search.
 
-use super::app::{App, Effect, Mode};
+use super::app::{App, Effect, Mode, edit_input};
 use podbag::client::{ApiError, Location, SearchResult};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -151,11 +151,9 @@ impl App {
                 } else {
                     &mut form.name
                 };
-                match key.code {
-                    KeyCode::Char(c) => text.push(c),
-                    _ => {
-                        text.pop();
-                    }
+                if !edit_input(text, key) {
+                    self.mode = Mode::Pull(form);
+                    return Effect::None;
                 }
                 if form.on_host {
                     Effect::None

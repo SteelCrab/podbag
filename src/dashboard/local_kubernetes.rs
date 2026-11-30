@@ -411,11 +411,16 @@ fn node_config(nodes: u8, provider: Provider) -> String {
         config.push_str("kubeadmConfigPatches:\n- |\n  kind: KubeletConfiguration\n  protectKernelDefaults: true\n");
     }
     if provider == Provider::PodbagVm {
-        // Nested VM startup can exceed kubeadm's one-minute API bootstrap budget.
+        // Nested VM startup can exceed kubeadm's health check and API call budgets.
         // Kind skips the versioned patch when it generates an older kubeadm config.
-        config.push_str(
-            "kubeadmConfigPatches:\n- |\n  apiVersion: kubeadm.k8s.io/v1beta4\n  kind: InitConfiguration\n  timeouts:\n    kubernetesAPICall: 4m0s\n",
-        );
+        config.push_str(concat!(
+            "kubeadmConfigPatches:\n- |\n",
+            "  apiVersion: kubeadm.k8s.io/v1beta4\n",
+            "  kind: InitConfiguration\n",
+            "  timeouts:\n",
+            "    controlPlaneComponentHealthCheck: 8m0s\n",
+            "    kubernetesAPICall: 4m0s\n",
+        ));
     }
     config
 }
@@ -730,13 +735,17 @@ mod tests {
     }
 
     #[test]
-    fn only_managed_kind_uses_the_v1beta4_api_bootstrap_timeout() {
+    fn only_managed_kind_uses_the_v1beta4_bootstrap_timeouts() {
         let config = node_config(2, Provider::PodbagVm);
-        assert!(config.contains(
-            "apiVersion: kubeadm.k8s.io/v1beta4\n  kind: InitConfiguration\n  timeouts:\n    kubernetesAPICall: 4m0s"
-        ));
-        assert!(!node_config(2, Provider::Podbag).contains("kubernetesAPICall"));
-        assert!(!node_config(2, Provider::Docker).contains("kubernetesAPICall"));
+        assert!(config.contains(concat!(
+            "apiVersion: kubeadm.k8s.io/v1beta4\n  kind: InitConfiguration\n  timeouts:\n",
+            "    controlPlaneComponentHealthCheck: 8m0s\n    kubernetesAPICall: 4m0s\n",
+        )));
+        for provider in [Provider::Podbag, Provider::Docker] {
+            let config = node_config(2, provider);
+            assert!(!config.contains("controlPlaneComponentHealthCheck"));
+            assert!(!config.contains("kubernetesAPICall"));
+        }
     }
 
     #[test]
@@ -1155,10 +1164,10 @@ mod tests {
                     .arg(&config)
                     .args(args))
             };
-            // The hosted Intel runner runs this guest under nested virtualization.
-            // Its worker can still be initializing the network after creation or reset.
+            // On hosted Intel runners, the nested guest's API and worker network can
+            // still be initializing three minutes after Kind creates the nodes.
             let seconds = if cfg!(target_arch = "x86_64") {
-                180
+                360
             } else {
                 60
             };
@@ -1201,13 +1210,15 @@ mod tests {
                 "cat",
                 "/kind/kubeadm.conf",
             ]))?;
-            if !kubeadm
-                .lines()
-                .any(|line| line.trim() == "kubernetesAPICall: 4m0s")
-            {
-                return Err("Kind did not apply the extended API bootstrap timeout".into());
+            for setting in [
+                "controlPlaneComponentHealthCheck: 8m0s",
+                "kubernetesAPICall: 4m0s",
+            ] {
+                if !kubeadm.lines().any(|line| line.trim() == setting) {
+                    return Err(format!("Kind skipped kubeadm setting `{setting}`"));
+                }
+                println!("Kind applied {setting}");
             }
-            println!("Kind applied the four-minute Kubernetes API bootstrap timeout.");
             verify(&created.context)?;
             println!("Desktop created the two-node cluster in its own VM.");
             let reset = reset()?;

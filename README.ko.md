@@ -85,6 +85,8 @@ podbag --version
 
 Linux 커널 5.12 이상과 cgroup v2가 필요합니다. `podbag check`로 빠진 항목을 확인합니다. 일반 사용자로 브리지 네트워크를 사용하려면 `uidmap`과 `passt` 패키지를 확인합니다. [Linux 실행 요건](docs/usage.md#requirements-on-linux)
 
+Linux CLI는 musl을 정적으로 링크합니다. x86-64에서는 `podbag-x86_64-linux`를, ARM64에서는 `podbag-aarch64-linux`를 받습니다.
+
 직접 설치하려면 운영체제와 CPU에 맞는 파일을 받고 `SHA256SUMS`로 검증합니다. `chmod +x`로 실행 권한을 줍니다. Mac에서는 `xattr -d com.apple.quarantine`도 실행합니다. [릴리스 다운로드](https://github.com/SteelCrab/podbag/releases/latest)
 
 ### Windows용 CLI(실험 단계)

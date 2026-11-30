@@ -57,6 +57,9 @@ pub enum Icon {
     Plus,
     Bell,
     Extensions,
+    Minimize,
+    Maximize,
+    Restore,
 }
 
 impl Icon {
@@ -234,6 +237,9 @@ pub fn install() {
             "M5 16c1.5-1.5 1.5-3 1.5-6a5.5 5.5 0 0 1 11 0c0 3 0 4.5 1.5 6l1 1.5H4zM10 20a2.3 2.3 0 0 0 4 0",
         ),
         s("M4 5h5a2.5 2.5 0 1 1 5 0h5v5a2.5 2.5 0 1 1 0 5v5h-6a2.5 2.5 0 1 0-5 0H4z"),
+        s("M5 16h14"),
+        s("M5.5 5.5h13v13h-13z"),
+        s("M8.5 8.5V5h11v11H16M4.5 8.5H16V20H4.5z"),
     ];
     register(icons);
 }

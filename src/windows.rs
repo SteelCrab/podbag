@@ -194,6 +194,15 @@ fn update(stamp: &Path) -> Result<(), String> {
             text(&out)
         ));
     }
+    run_quiet(&[
+        "-d",
+        DISTRO,
+        "--cd",
+        "/",
+        "--exec",
+        ENGINE,
+        wsl::INSTALL_DRIVE_MOUNT,
+    ])?;
     std::fs::write(stamp, VERSION).map_err(|e| format!("cannot write {}: {e}", stamp.display()))
 }
 

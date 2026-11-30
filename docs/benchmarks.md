@@ -106,7 +106,7 @@ podbag on 2026-11-19, while Docker Desktop's app (its VM stopped) and the lima V
 - Every VM was set to 10 CPUs and 8 GiB, Docker Desktop's default here (the script
   cannot change Docker Desktop's settings); OrbStack's VM reports more than the 8 GiB
   it was limited to. The size is an upper limit: the memory rows show what each VM
-  takes from the Mac. podbag is shown at that size and at its own default (the
+  takes from the Mac. podbag is shown at that size and at its v0.1.0 default (the
   Mac's CPUs up to 8, 2 GiB): what its VM holds grows with the size, as the guest
   kernel sets up its bookkeeping for all of the VM's memory when it boots.
 - Docker Desktop, OrbStack, Kiri, Colima and podbag were driven by the same docker

@@ -85,6 +85,8 @@ Sinusuri ng installer ang SHA-256 checksum ng release file at ini-install ang CL
 
 Kailangan ang Linux kernel 5.12 o mas bago at cgroup v2. Patakbuhin ang `podbag check` para makita kung ano pa ang kulang. Para sa bridge network na walang root access, tingnan kung naka-install ang mga package na `uidmap` at `passt`. [Mga kailangan sa Linux](docs/usage.md#requirements-on-linux)
 
+Statically linked sa musl ang Linux CLI. I-download ang `podbag-x86_64-linux` para sa x86-64 o ang `podbag-aarch64-linux` para sa ARM64.
+
 Para sa manu-manong pag-install, i-download ang file para sa iyong OS at CPU at ihambing ang checksum nito sa `SHA256SUMS`. Gawin itong executable gamit ang `chmod +x`. Sa Mac, patakbuhin din ang `xattr -d com.apple.quarantine`. [Mga release file](https://github.com/SteelCrab/podbag/releases/latest)
 
 ### CLI sa Windows (eksperimental)

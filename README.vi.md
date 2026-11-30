@@ -85,6 +85,8 @@ Script kiểm tra mã SHA-256 của tệp phát hành rồi cài CLI vào `/usr/
 
 Linux cần kernel 5.12 trở lên và cgroup v2. Chạy `podbag check` để biết hệ thống còn thiếu gì. Nếu dùng mạng bridge mà không có quyền root, hãy kiểm tra các gói `uidmap` và `passt`. [Yêu cầu trên Linux](docs/usage.md#requirements-on-linux)
 
+CLI cho Linux được liên kết tĩnh với musl. Tải `podbag-x86_64-linux` cho x86-64 hoặc `podbag-aarch64-linux` cho ARM64.
+
 Để cài thủ công, tải tệp phù hợp với hệ điều hành và CPU rồi đối chiếu mã kiểm tra với `SHA256SUMS`. Cấp quyền chạy bằng `chmod +x`. Trên Mac, chạy thêm `xattr -d com.apple.quarantine`. [Tải bản phát hành](https://github.com/SteelCrab/podbag/releases/latest)
 
 ### CLI trên Windows (thử nghiệm)

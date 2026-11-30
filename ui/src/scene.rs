@@ -37,7 +37,9 @@ pub mod layer {
     pub const MODAL: usize = 2;
     pub const MODAL_POPUP: usize = 3;
     pub const TOP: usize = 4;
-    pub const COUNT: usize = 5;
+    /// Native-style caption buttons remain clickable above app dialogs.
+    pub const WINDOW_CONTROLS: usize = 5;
+    pub const COUNT: usize = 6;
 }
 
 #[derive(Clone, Copy, Debug)]

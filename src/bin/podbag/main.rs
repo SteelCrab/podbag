@@ -19,6 +19,8 @@ mod registry;
 #[cfg(unix)]
 mod run;
 #[cfg(unix)]
+mod sandbox;
+#[cfg(unix)]
 mod service;
 mod tui;
 mod volume;
@@ -65,6 +67,14 @@ fn migrate(
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = podbag::wsl::drive_mount_command(std::env::args_os()) {
+        if let Err(err) = result {
+            eprintln!("podbag: cannot mount the WSL drive: {err}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     // A login a front end (macOS, Windows) sent with the command: kept in memory, gone
     // from the environment before any thread or child process starts.
     // SAFETY: the first thing in main; no other thread runs yet.
@@ -171,6 +181,9 @@ fn windows_front(args: Vec<String>) -> Option<i32> {
 fn wsl_argv(cli: &Cli, mut argv: Vec<String>) -> Result<Vec<String>, String> {
     use podbag::wsl::{wsl_path, wsl_volume};
     match &cli.cmd {
+        Cmd::Sandbox {
+            cmd: args::SandboxCmd::Create(_),
+        } => rewrite(&mut argv, None, "--workspace", 1, wsl_path)?,
         Cmd::Run(a) | Cmd::Create(a) => {
             rewrite(&mut argv, Some('v'), "--volume", a.volume.len(), wsl_volume)?;
             let rootfs = usize::from(a.rootfs.is_some());
@@ -322,6 +335,9 @@ fn forwarded_logins(cli: &Cli) -> Vec<(String, String)> {
     use podbag::image::{auth, reference::Reference};
     let images = match &cli.cmd {
         Cmd::Pull { image } | Cmd::Push { image } => vec![image.clone()],
+        Cmd::Sandbox {
+            cmd: args::SandboxCmd::Create(a),
+        } => vec![a.image.clone()],
         Cmd::Run(a) | Cmd::Create(a) if a.rootfs.is_none() => {
             a.args.first().cloned().into_iter().collect()
         }
@@ -363,6 +379,12 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
         env: forwarded_logins(cli),
     };
     match &cli.cmd {
+        Cmd::Sandbox {
+            cmd: args::SandboxCmd::Create(a),
+        } => f.paths.push(a.workspace.clone()),
+        Cmd::Sandbox {
+            cmd: args::SandboxCmd::Exec { interactive, .. },
+        } => f.stdin = *interactive,
         Cmd::Run(a) | Cmd::Create(a) => {
             f.stdin = matches!(cli.cmd, Cmd::Run(_)) && a.interactive && !a.detach;
             for v in &a.volume {
@@ -484,6 +506,7 @@ fn fill_env(argv: &[String], trailing: usize) -> Vec<String> {
 fn dispatch(cmd: Cmd) -> i32 {
     match cmd {
         Cmd::Lab { cmd } => lesson::command(cmd),
+        Cmd::Sandbox { cmd } => sandbox::command(cmd),
         Cmd::Run(a) => run::run(a),
         Cmd::Create(a) => run::create(a),
         Cmd::Start {

@@ -411,7 +411,12 @@ impl Ui<'_, '_> {
             rect: ring,
             radius,
             clip: self.p.current_clip(),
-            layer: self.p.current_layer(),
+            // Window buttons stay above modal backdrops for the mouse. Tab still
+            // treats them as part of the main window, outside the dialog.
+            layer: match self.p.current_layer() {
+                layer::WINDOW_CONTROLS => layer::BASE,
+                layer => layer,
+            },
         };
         self.mem.focus_next.push(f);
     }

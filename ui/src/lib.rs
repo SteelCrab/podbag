@@ -25,11 +25,12 @@ mod text_input;
 pub mod ui;
 mod virtual_list;
 pub mod widgets;
+mod window_frame;
 
 pub use app::{App, Proxy, WindowOptions};
 pub use focus::FocusKind;
 pub use geom::{Color, Point, Rect, rgb, rgba};
-pub use host::{Cx, Event, NavButton, Synthetic, View};
+pub use host::{Cx, Event, NavButton, Synthetic, View, WindowRequest};
 pub use image::{Image, ImageData};
 pub use input::{Clipboard, KeyPress, ScrollDelta, shortcut_letter, shortcut_modifier};
 pub use paint::Paint;
@@ -39,6 +40,7 @@ pub use text::{
 };
 pub use text_input::TextInput;
 pub use virtual_list::VirtualList;
+pub use window_frame::WindowFrame;
 pub use winit;
 pub use winit::keyboard::{ModifiersState, NamedKey};
 pub use winit::window::CursorIcon;

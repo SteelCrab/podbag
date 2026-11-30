@@ -85,6 +85,8 @@ podbag --version
 
 Linux 需要 5.12 或更高版本的内核以及 cgroup v2。运行 `podbag check` 可检查缺少的依赖。普通用户使用桥接网络时，请检查 `uidmap` 和 `passt` 软件包。[Linux 运行要求](docs/usage.md#requirements-on-linux)
 
+Linux CLI 静态链接了 musl。x86-64 用户请下载 `podbag-x86_64-linux`，ARM64 用户请下载 `podbag-aarch64-linux`。
+
 手动安装时，请下载适合当前操作系统和 CPU 的文件，并用 `SHA256SUMS` 校验。用 `chmod +x` 赋予执行权限。在 Mac 上还需运行 `xattr -d com.apple.quarantine`。[下载发行文件](https://github.com/SteelCrab/podbag/releases/latest)
 
 ### Windows 的 CLI（实验性支持）

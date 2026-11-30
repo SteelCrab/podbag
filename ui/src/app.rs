@@ -35,6 +35,8 @@ pub struct WindowOptions {
     pub width: f64,
     pub height: f64,
     pub min_size: Option<(f64, f64)>,
+    /// Share the title bar with the app. This hitbox is its draggable background.
+    pub titlebar_drag: Option<Id>,
     /// The widget focused at start.
     pub focus: Option<Id>,
     /// Timing and frame logs on stderr.
@@ -58,6 +60,7 @@ impl Default for WindowOptions {
             width: 1024.,
             height: 768.,
             min_size: None,
+            titlebar_drag: None,
             focus: None,
             debug: false,
             activate: true,
@@ -156,6 +159,8 @@ struct Live<V: View> {
     ime_allowed: bool,
     ime_area: Option<Rect>,
     debug: bool,
+    titlebar: Option<Id>,
+    drag_start: Option<Point>,
     // Last, so it is dropped after the GPU surface.
     window: Arc<Window>,
 }
@@ -171,6 +176,23 @@ impl<V: View, B: FnOnce() -> V> ApplicationHandler<UserEvent<V::Message>> for Ru
             .with_title(o.title.clone())
             .with_inner_size(LogicalSize::new(o.width, o.height))
             .with_active(o.activate);
+        #[cfg(target_os = "macos")]
+        if o.titlebar_drag.is_some() {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_fullsize_content_view(true)
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if o.titlebar_drag.is_some() {
+            attrs = attrs.with_decorations(false);
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                attrs = attrs.with_undecorated_shadow(true);
+            }
+        }
         if o.always_on_top {
             attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
         }
@@ -242,6 +264,8 @@ impl<V: View, B: FnOnce() -> V> ApplicationHandler<UserEvent<V::Message>> for Ru
             ime_allowed: false,
             ime_area: None,
             debug,
+            titlebar: o.titlebar_drag,
+            drag_start: None,
             window,
         });
     }
@@ -314,6 +338,7 @@ impl<V: View, B: FnOnce() -> V> ApplicationHandler<UserEvent<V::Message>> for Ru
                 // `frame` asks for the next redraw itself; an occluded window must not
                 // spin on redraw requests until it shows again.
                 live.frame();
+                live.apply_window_requests();
                 if live.host.quit {
                     el.exit();
                 }
@@ -321,18 +346,42 @@ impl<V: View, B: FnOnce() -> V> ApplicationHandler<UserEvent<V::Message>> for Ru
             }
             WindowEvent::ModifiersChanged(m) => host.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
-                host.pointer_moved(Point::new(
+                let pos = Point::new(
                     position.x as f32 / host.scale,
                     position.y as f32 / host.scale,
-                ));
+                );
+                host.pointer_moved(pos);
+                if live
+                    .drag_start
+                    .is_some_and(|start| start.distance(pos) >= 4.)
+                {
+                    live.drag_start = None;
+                    let _ = live.window.drag_window();
+                }
             }
-            WindowEvent::CursorLeft { .. } => host.pointer_left(),
+            WindowEvent::CursorLeft { .. } => {
+                host.pointer_left();
+                live.drag_start = None;
+            }
+            WindowEvent::Focused(false) => live.drag_start = None,
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
-                host.button(state == ElementState::Pressed);
+                live.primary_button(state);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if matches!(host.window_frame, crate::WindowFrame::Client { .. })
+                && live.titlebar == host.hover =>
+            {
+                if let Some(pos) = host.pointer {
+                    live.window
+                        .show_window_menu(LogicalPosition::new(pos.x, pos.y));
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -367,18 +416,59 @@ impl<V: View, B: FnOnce() -> V> ApplicationHandler<UserEvent<V::Message>> for Ru
 }
 
 impl<V: View> Live<V> {
-    /// Apply what the host asked for: the window shown or hidden, a redraw, the
-    /// cursor, quitting.
-    fn after_input(&mut self, el: &ActiveEventLoop) {
-        match self.host.take_window_request() {
-            Some(WindowRequest::Show) => {
-                self.window.set_visible(true);
-                self.window.set_minimized(false);
-                self.window.focus_window();
-            }
-            Some(WindowRequest::Hide) => self.window.set_visible(false),
-            None => {}
+    fn primary_button(&mut self, state: ElementState) {
+        use crate::WindowFrame;
+        self.drag_start = None;
+        if state == ElementState::Released {
+            self.host.button(false);
+            return;
         }
+        let Some(pos) = self.host.pointer else { return };
+        if let Some(edge) = self.host.window_frame.resize_direction(self.host.size, pos) {
+            let _ = self.window.drag_resize_window(edge);
+            return;
+        }
+        if self.titlebar.is_some() && self.titlebar == self.host.hover {
+            match self.host.window_frame {
+                #[cfg(target_os = "macos")]
+                WindowFrame::Overlay(_) => {
+                    crate::macos::titlebar_press(&self.window);
+                    return;
+                }
+                WindowFrame::Client { maximized } => {
+                    // Wait for movement before handing the pointer to the window manager.
+                    // A stationary first click must still allow a second click to maximize.
+                    if self.host.titlebar_double_click(pos) {
+                        self.window.set_maximized(!maximized);
+                    } else {
+                        self.drag_start = Some(pos);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.host.button(true);
+    }
+
+    fn apply_window_requests(&mut self) {
+        while let Some(request) = self.host.take_window_request() {
+            match request {
+                WindowRequest::Show => {
+                    self.window.set_visible(true);
+                    self.window.set_minimized(false);
+                    self.window.focus_window();
+                }
+                WindowRequest::Hide => self.window.set_visible(false),
+                WindowRequest::Minimize => self.window.set_minimized(true),
+                WindowRequest::Maximize(on) => self.window.set_maximized(on),
+                WindowRequest::Close => self.host.close_requested(),
+            }
+        }
+    }
+
+    fn after_input(&mut self, el: &ActiveEventLoop) {
+        self.apply_window_requests();
         if let Some(path) = self.host.capture.take()
             && let Err(e) = self.capture(&path)
         {
@@ -398,6 +488,7 @@ impl<V: View> Live<V> {
 
     /// Paint now and save the window's content as PNG, without presenting it.
     fn capture(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.update_frame();
         // Paint until the layout settles: some sizes come from the previous frame.
         for _ in 0..4 {
             self.host.paint();
@@ -418,6 +509,24 @@ impl<V: View> Live<V> {
         png.write_header()
             .and_then(|mut out| out.write_image_data(&rgba))
             .map_err(std::io::Error::other)
+    }
+
+    fn update_frame(&mut self) {
+        use crate::WindowFrame;
+        self.host.window_frame = WindowFrame::System;
+        if self.titlebar.is_none() || self.window.fullscreen().is_some() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(button) = crate::macos::titlebar_controls(&self.window) {
+            self.host.window_frame = WindowFrame::Overlay(button);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if !self.window.is_decorated() {
+            self.host.window_frame = WindowFrame::Client {
+                maximized: self.window.is_maximized(),
+            };
+        }
     }
 
     fn frame(&mut self) {
@@ -446,6 +555,7 @@ impl<V: View> Live<V> {
             }
         };
         let t = Instant::now();
+        self.update_frame();
         self.host.paint();
         let t_paint = t.elapsed();
         let clear = self.host.view.background();

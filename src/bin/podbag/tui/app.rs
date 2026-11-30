@@ -683,15 +683,9 @@ impl App {
                         self.search.clear();
                         self.mode = Mode::List;
                     }
-                    KeyCode::Backspace => {
-                        self.search.pop();
-                    }
                     KeyCode::Up => self.move_by(-1),
                     KeyCode::Down => self.move_by(1),
-                    KeyCode::Char(c) => {
-                        self.search.push(c);
-                        self.select(0);
-                    }
+                    _ if edit_input(&mut self.search, key) => self.select(0),
                     _ => {}
                 }
                 Effect::None
@@ -739,14 +733,8 @@ impl App {
                         Purpose::PullTag { .. } => unreachable!(),
                     }
                 }
-                code => {
-                    match code {
-                        KeyCode::Backspace => {
-                            text.pop();
-                        }
-                        KeyCode::Char(c) => text.push(c),
-                        _ => {}
-                    }
+                _ => {
+                    edit_input(&mut text, key);
                     self.mode = Mode::Input {
                         prompt,
                         text,
@@ -1120,6 +1108,25 @@ impl App {
     }
 }
 
+/// The same single-line editing keys as the dashboard dialogs.
+pub(super) fn edit_input(text: &mut String, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            text.push(c);
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[cfg(all(test, unix))]
 pub mod tests {
     use super::super::training::Panel;
@@ -1269,6 +1276,72 @@ pub mod tests {
         assert_eq!(app.current().unwrap().name, "job");
         app.on_key(code(KeyCode::Esc));
         assert_eq!(app.rows(Kind::Containers).len(), 2);
+    }
+
+    #[test]
+    fn control_u_clears_search_without_becoming_a_filter() {
+        let mut app = sample();
+        app.on_key(key('/'));
+        app.paste("job");
+        assert_eq!(app.rows(Kind::Containers).len(), 1);
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.search.is_empty());
+        assert_eq!(app.rows(Kind::Containers).len(), app.lists.containers.len());
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app.search.is_empty());
+    }
+
+    #[test]
+    fn control_u_replaces_the_prefilled_rename_and_keeps_unicode() {
+        let mut app = sample();
+        app.features.rename = true;
+        let id = app.current().unwrap().id;
+        app.on_key(key('n'));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.paste("새이름");
+        app.on_key(code(KeyCode::Backspace));
+        app.paste("new");
+        assert_eq!(
+            app.on_key(code(KeyCode::Enter)),
+            Effect::Rename {
+                id,
+                to: "새이new".into()
+            }
+        );
+    }
+
+    #[test]
+    fn control_u_clears_pull_name_and_registry_host() {
+        let mut app = sample();
+        app.can_search = false;
+        app.on_key(key('2'));
+        app.on_key(key('p'));
+        app.paste("wrong-image:old");
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        let Mode::Pull(form) = &app.mode else {
+            panic!("no pull form")
+        };
+        assert!(form.name.is_empty());
+        let mut form = form.clone();
+        form.host = "old.example".into();
+        form.on_host = true;
+        app.mode = Mode::Pull(form);
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let Mode::Pull(form) = &app.mode else {
+            panic!("no pull form")
+        };
+        assert!(form.host.is_empty());
+        let mut form = form.clone();
+        form.on_host = false;
+        app.mode = Mode::Pull(form);
+        app.paste("alpine:latest");
+        assert_eq!(
+            app.on_key(code(KeyCode::Enter)),
+            Effect::Pull("alpine:latest".into())
+        );
     }
 
     #[test]

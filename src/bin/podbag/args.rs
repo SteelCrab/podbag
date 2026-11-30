@@ -14,6 +14,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: LabCmd,
     },
+    /// Run coding tasks in separate containers with private workspace copies
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCmd,
+    },
     /// Run a command in a new container
     Run(RunArgs),
     /// Create a container without starting it
@@ -700,6 +705,55 @@ pub struct ExecArgs {
     /// CONTAINER COMMAND...
     #[arg(required = true, num_args = 2.., trailing_var_arg = true, allow_hyphen_values = true, value_name = "CONTAINER COMMAND")]
     pub args: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum SandboxCmd {
+    /// Copy a workspace and start a new sandbox
+    Create(SandboxCreateArgs),
+    /// Run a command in the sandbox workspace
+    Exec {
+        /// Connect stdin to the command
+        #[arg(short, long)]
+        interactive: bool,
+        name: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Write the sandbox's workspace as a tar archive to stdout
+    Export { name: String },
+    /// Start a stopped sandbox
+    Start { name: String },
+    /// Stop a sandbox and keep its workspace
+    Stop { name: String },
+    /// Remove a sandbox and its private files
+    Rm {
+        /// Stop the sandbox first if it is running
+        #[arg(short, long)]
+        force: bool,
+        name: String,
+    },
+}
+
+#[derive(Args)]
+pub struct SandboxCreateArgs {
+    #[arg(long)]
+    pub name: String,
+    /// Linux image with /bin/sh and sleep
+    #[arg(long)]
+    pub image: String,
+    /// Host directory to copy into /workspace
+    #[arg(long)]
+    pub workspace: String,
+    /// Allow access to networks reachable from Podbag's bridge
+    #[arg(long)]
+    pub network: bool,
+    #[arg(long, default_value_t = 1.0)]
+    pub cpus: f64,
+    #[arg(long, default_value = "1g")]
+    pub memory: String,
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(i64).range(1..))]
+    pub pids_limit: i64,
 }
 
 #[derive(Args)]

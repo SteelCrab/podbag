@@ -85,6 +85,8 @@ podbag --version
 
 Linux カーネル 5.12 以降と cgroup v2 が必要です。`podbag check` で不足している項目を確認できます。一般ユーザーでブリッジネットワークを使う場合は `uidmap` と `passt` パッケージを確認してください。[Linux の要件](docs/usage.md#requirements-on-linux)
 
+Linux CLI は musl を静的にリンクしています。x86-64 では `podbag-x86_64-linux`、ARM64 では `podbag-aarch64-linux` をダウンロードします。
+
 手動でインストールする場合は、OS と CPU に合うファイルをダウンロードし、`SHA256SUMS` と照合します。`chmod +x` で実行権限を付けます。Mac では `xattr -d com.apple.quarantine` も実行します。[リリースのダウンロード](https://github.com/SteelCrab/podbag/releases/latest)
 
 ### Windows 向け CLI（実験的サポート）

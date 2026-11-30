@@ -85,6 +85,8 @@ El instalador verifica la suma SHA-256 del archivo publicado e instala la CLI en
 
 Linux requiere el kernel 5.12 o posterior y cgroup v2. Ejecuta `podbag check` para detectar los requisitos pendientes. Para usar redes de puente sin privilegios de root, comprueba que estén instalados `uidmap` y `passt`. [Requisitos de Linux](docs/usage.md#requirements-on-linux)
 
+La CLI de Linux está enlazada estáticamente con musl. Descarga `podbag-x86_64-linux` para x86-64 o `podbag-aarch64-linux` para ARM64.
+
 Para instalarlo manualmente, descarga el archivo para tu sistema y CPU y verifica su suma con `SHA256SUMS`. Dale permiso de ejecución con `chmod +x`. En un Mac, ejecuta también `xattr -d com.apple.quarantine`. [Descargas](https://github.com/SteelCrab/podbag/releases/latest)
 
 ### CLI en Windows (experimental)

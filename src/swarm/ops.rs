@@ -610,37 +610,48 @@ impl Engine {
         }
         let tasks_change = new["TaskTemplate"] != old["TaskTemplate"]
             || new["EndpointSpec"] != old["EndpointSpec"];
-        let pinned = match old_placement {
-            remote::Placement::Pinned(id) => {
-                if update::active(&service).is_some() || (update::paused(&service) && !tasks_change)
-                {
-                    return Err(Error::new(
-                        ErrorKind::Conflict,
-                        "cannot change a worker service during a rollout",
-                        "an update is pending or paused",
-                        "wait for the rollout, or roll back or retry a paused update",
-                    ));
-                }
-                tasks_change
-                    .then(|| remote::enrolled(self, id))
-                    .transpose()?
-            }
-            remote::Placement::Workers if tasks_change => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "cannot update worker tasks",
-                    "rolling updates across multiple workers are not supported",
-                    "create a new distributed service or pin the service to one worker",
+        let remote = old_placement != remote::Placement::Local;
+        if remote
+            && (update::active(&service).is_some() || (update::paused(&service) && !tasks_change))
+        {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "cannot change a worker service during a rollout",
+                "an update is pending or paused",
+                "wait for the rollout, or roll back or retry a paused update",
+            ));
+        }
+        candidate.previous_spec = Some(old);
+        let workers = if remote && tasks_change {
+            if !matches!(new_mode, Some(plan::Mode::Replicated(_))) || new_mode != old_mode {
+                return Err(invalid(
+                    "cannot start the worker rollout",
+                    "a rollout must keep the replica count",
+                    "change the replica count in a separate update",
                 ));
             }
-            _ => None,
+            self.rollout_workers(&cluster, &service)?
+        } else {
+            None
         };
-        let mut warnings = match &pinned {
-            Some(worker) => worker.check_pinned(&cluster, &candidate, rollback)?,
+        let mut warnings = match &workers {
+            Some(workers) => {
+                if !service.worker_releases.is_empty() {
+                    return Err(invalid(
+                        "cannot start the rollout",
+                        "the service has a pending worker assignment release",
+                        "wait for worker cleanup and retry the update",
+                    ));
+                }
+                let mut warnings = std::collections::BTreeSet::new();
+                for worker in workers {
+                    warnings.extend(worker.check_rollout(&cluster, &candidate, rollback)?);
+                }
+                warnings.into_iter().collect()
+            }
             None => self.prepare_service(&cluster, &mut candidate, false)?,
         };
         let mut service = candidate;
-        service.previous_spec = Some(old);
         service.version = cluster.next_index();
         service.updated = now();
         if tasks_change {
@@ -648,8 +659,8 @@ impl Engine {
         }
         self.store.write_cluster(&cluster)?;
         self.store.write_service(&service)?;
-        if let Some(worker) = pinned {
-            update::spawn_pinned(self.clone(), worker, &service, rollback);
+        if let Some(workers) = workers {
+            update::spawn_remote(self.clone(), workers, &service, rollback);
         } else if tasks_change {
             update::spawn(self.clone(), service.id.clone(), rollback);
         } else {
@@ -720,17 +731,32 @@ impl Engine {
             .collect()
     }
 
+    fn rollout_workers(
+        &self,
+        cluster: &Cluster,
+        service: &ServiceRecord,
+    ) -> Result<Option<Vec<remote::Worker>>> {
+        Ok(match remote::placement(service, cluster)? {
+            remote::Placement::Local => None,
+            remote::Placement::Pinned(id) => Some(vec![remote::enrolled(self, id)?]),
+            remote::Placement::Workers => {
+                let mut workers = remote::assigned_workers(self, service)?;
+                workers.sort_by(|a, b| a.id.cmp(&b.id));
+                Some(workers)
+            }
+        })
+    }
+
     /// Resume a pending worker revision when an inspecting client reconnects.
-    pub(super) fn resume_pinned_update(&self, id: &str) -> Result<()> {
+    pub(super) fn resume_worker_update(&self, id: &str) -> Result<()> {
         let _lock = self.store.lock()?;
         let cluster = self.require()?;
         let service = self.find_service(id)?;
         if !service.removing
             && let Some(rollback) = update::active(&service)
-            && let remote::Placement::Pinned(id) = remote::placement(&service, &cluster)?
+            && let Some(workers) = self.rollout_workers(&cluster, &service)?
         {
-            let worker = remote::enrolled(self, id)?;
-            update::spawn_pinned(self.clone(), worker, &service, rollback);
+            update::spawn_remote(self.clone(), workers, &service, rollback);
         }
         Ok(())
     }
@@ -820,18 +846,18 @@ impl Engine {
         if service.removing {
             return Ok(());
         }
+        if (update::active(service).is_some() || update::paused(service))
+            && let Some(workers) = self.rollout_workers(cluster, service)?
+        {
+            if let Some(rollback) = update::active(service) {
+                update::spawn_remote(self.clone(), workers, service, rollback);
+            }
+            return Ok(());
+        }
         match remote::placement(service, cluster)? {
             remote::Placement::Local => self.reconcile_local(cluster, service, all),
             remote::Placement::Pinned(id) => {
-                let worker = remote::enrolled(self, id)?;
-                if let Some(rollback) = update::active(service) {
-                    update::spawn_pinned(self.clone(), worker, service, rollback);
-                    Ok(())
-                } else if update::paused(service) {
-                    Ok(())
-                } else {
-                    worker.reconcile(cluster, service)
-                }
+                remote::enrolled(self, id)?.reconcile(cluster, service)
             }
             remote::Placement::Workers => remote::reconcile_assignments(self, cluster, service),
         }

@@ -28,10 +28,14 @@ pub enum NavButton {
 
 /// What the app asked of its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WindowRequest {
+pub enum WindowRequest {
     /// Show it, unminimized and in front, with the keyboard.
     Show,
     Hide,
+    Minimize,
+    Maximize(bool),
+    /// Use the same close policy as the system close button.
+    Close,
 }
 
 pub enum Event<M> {
@@ -189,10 +193,11 @@ pub(crate) struct Host<V: View> {
     /// The window content size in logical pixels.
     pub size: (f32, f32),
     pub dark: bool,
-    pointer: Option<Point>,
+    pub window_frame: crate::WindowFrame,
+    pub pointer: Option<Point>,
     pub mods: ModifiersState,
     pub focus: Option<Id>,
-    hover: Option<Id>,
+    pub(crate) hover: Option<Id>,
     hover_layer: usize,
     pub cursor: CursorIcon,
     /// A frame must be painted.
@@ -224,6 +229,7 @@ impl<V: View> Host<V> {
             scale: 1.,
             size: (800., 600.),
             dark: false,
+            window_frame: crate::WindowFrame::System,
             pointer: None,
             mods: ModifiersState::empty(),
             focus: None,
@@ -277,9 +283,13 @@ impl<V: View> Host<V> {
     /// Take the window request, as done; a shown window repaints.
     pub fn take_window_request(&mut self) -> Option<WindowRequest> {
         let r = self.window.take()?;
-        self.visible = r == WindowRequest::Show;
-        if self.visible {
-            self.dirty = true;
+        match r {
+            WindowRequest::Show => {
+                self.visible = true;
+                self.dirty = true;
+            }
+            WindowRequest::Hide => self.visible = false,
+            _ => {}
         }
         Some(r)
     }
@@ -296,20 +306,36 @@ impl<V: View> Host<V> {
         self.dispatch(Event::PointerLeft);
     }
 
+    pub fn titlebar_double_click(&mut self, pos: Point) -> bool {
+        #[cfg(windows)]
+        // SAFETY: GetDoubleClickTime reads a process-independent setting and takes no pointers.
+        let interval = Duration::from_millis(unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+        } as u64);
+        #[cfg(not(windows))]
+        let interval = MULTI_CLICK;
+        self.record_press(pos, self.hover, interval) == 2
+    }
+
+    fn record_press(&mut self, pos: Point, hit: Option<Id>, interval: Duration) -> u8 {
+        let now = Instant::now();
+        let clicks = match self.last_press {
+            Some((t, p, h, n))
+                if now - t < interval && p.distance(pos) <= MULTI_CLICK_SLOP && h == hit =>
+            {
+                n.saturating_add(1)
+            }
+            _ => 1,
+        };
+        self.last_press = Some((now, pos, hit, clicks));
+        clicks
+    }
+
     pub fn button(&mut self, pressed: bool) {
         let Some(pos) = self.pointer else { return };
         let hit = self.scene.hit(pos).map(|h| h.id);
         if pressed {
-            let now = Instant::now();
-            let clicks = match self.last_press {
-                Some((t, p, h, n))
-                    if now - t < MULTI_CLICK && p.distance(pos) <= MULTI_CLICK_SLOP && h == hit =>
-                {
-                    n.saturating_add(1)
-                }
-                _ => 1,
-            };
-            self.last_press = Some((now, pos, hit, clicks));
+            let clicks = self.record_press(pos, hit, MULTI_CLICK);
             self.dispatch(Event::PointerDown {
                 pos,
                 hit,
@@ -386,6 +412,8 @@ impl<V: View> Host<V> {
             wake_at: &mut self.wake_at,
             scale: self.scale,
             dark: self.dark,
+            window_frame: self.window_frame,
+            window_request: &mut self.window,
             now: Instant::now(),
         };
         self.view.paint(&mut p);
@@ -418,7 +446,10 @@ impl<V: View> Host<V> {
         let hit = self.pointer.and_then(|p| self.scene.hit(p));
         self.hover_layer = hit.map_or(0, |h| h.layer);
         let (id, cursor) = hit.map_or((None, CursorIcon::Default), |h| (Some(h.id), h.cursor));
-        self.cursor = cursor;
+        self.cursor = self
+            .pointer
+            .and_then(|p| self.window_frame.resize_direction(self.size, p))
+            .map_or(cursor, CursorIcon::from);
         let changed = id != self.hover;
         self.hover = id;
         changed

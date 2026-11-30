@@ -394,7 +394,7 @@ fn service(ctx: &Ctx, id: &str) -> Reply {
     let (engine, _) = found!(engine(ctx));
     let s = ok_or_reply!(engine.find_service(id));
     if super::update::active(&s).is_some() && !super::update::running(&s.id) {
-        let _ = engine.resume_pinned_update(&s.id);
+        let _ = engine.resume_worker_update(&s.id);
     }
     Reply::Json(
         200,

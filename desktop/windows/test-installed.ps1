@@ -80,6 +80,8 @@ try {
 
     Assert-PeMachine $gui $Arch
     Assert-PeMachine $engine $Arch
+    Assert-NoDynamicMsvcCrt $gui
+    Assert-NoDynamicMsvcCrt $engine
     if (Test-Path $App) {
         $built = (Get-FileHash $App).Hash
         if ((Get-FileHash $gui).Hash -ne $built) { throw "$gui is not the app of the new .msi" }

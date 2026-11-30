@@ -9,6 +9,7 @@ use podbag_desktop_core::SearchResult;
 use podbag_desktop_core::images::{LocationInfo, Search};
 use podbag_ui::ui::Ui;
 use podbag_ui::widgets::button::{self, Kind as ButtonKind};
+use podbag_ui::widgets::scroll::{ScrollState, scroll_view};
 use podbag_ui::widgets::text_field::{plain_field, text_field};
 use podbag_ui::winit::keyboard::NamedKey;
 use podbag_ui::{Color, CursorIcon, Id, Rect, TextInput, TextStyle, icons, layer};
@@ -61,6 +62,7 @@ pub struct PullPanel {
     pub host: TextInput,
     pub menu_open: bool,
     pub menu_search: TextInput,
+    menu_scroll: ScrollState,
     pub search_at: Option<Instant>,
     /// Give the focus to this widget on the next frame.
     pub(crate) focus: Option<Id>,
@@ -108,6 +110,7 @@ impl PullPanel {
             host: input(HOST, 14.),
             menu_open: false,
             menu_search: input(MENU_SEARCH, 13.),
+            menu_scroll: ScrollState::default(),
             search_at: None,
             focus: Some(INPUT),
             after_host: None,
@@ -324,6 +327,7 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
             if ui.clicked(LOCATION) {
                 p.menu_open = !p.menu_open;
                 p.menu_search.set_content("");
+                p.menu_scroll.to_top();
                 p.focus = Some(if p.menu_open { MENU_SEARCH } else { LOCATION });
             }
         }
@@ -674,13 +678,15 @@ fn location_menu(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, button_r: Rect
             t.muted,
         );
         p.menu_search.set_placeholder(&d.t("search.placeholder"));
-        text_field(
+        if text_field(
             ui,
             &mut p.menu_search,
             Rect::new(inner.x + 4., inner.y + 24., inner.w - 8., 30.),
             None,
             true,
-        );
+        ) {
+            p.menu_scroll.to_top();
+        }
         let terms: Vec<String> = p
             .menu_search
             .content()
@@ -689,11 +695,12 @@ fn location_menu(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, button_r: Rect
             .split_whitespace()
             .map(str::to_string)
             .collect();
-        let list = Rect::new(inner.x, inner.y + 60., inner.w, inner.h - 60.);
-        let mut y = list.y;
+        let list = inner.inset(0., 60., 0., 0.);
         let label_style = ui.style().with_size(13.5);
         let mut first = None;
-        ui.clip(list, |ui| {
+        let id = LOCATION.with("list");
+        scroll_view(ui, id, list, &mut p.menu_scroll, |ui, area| {
+            let mut y = area.y;
             for l in &p.locations {
                 let label = if l.needs_host && !l.host.is_empty() {
                     format!("{} ({})", l.label, l.host)
@@ -709,9 +716,9 @@ fn location_menu(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, button_r: Rect
                     continue;
                 }
                 first.get_or_insert(l.id);
-                let r = Rect::new(list.x, y, list.w, 32.);
+                let r = Rect::new(area.x, y, area.w - 8., 32.);
                 y += 33.;
-                if r.y > list.bottom() {
+                if r.bottom() <= list.y || r.y >= list.bottom() {
                     continue;
                 }
                 let id = Id::of(("loc", l.id));
@@ -768,6 +775,7 @@ fn location_menu(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, button_r: Rect
                     pick = Some(l.id);
                 }
             }
+            y - area.y
         });
         if enter {
             pick = pick.or(first);
