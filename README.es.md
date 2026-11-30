@@ -14,9 +14,9 @@ Puedes usar la línea de comandos o [Podbag Desktop](#podbag-desktop).
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · **Español** · [Tiếng Việt](README.vi.md)
 
-<img src="docs/images/intro.svg" alt="Vídeo de introducción a podbag. Otros motores mantienen demonios en marcha; podbag solo funciona mientras hay contenedores y, en reposo, no ejecuta nada. Otros guardan capas; podbag guarda archivos, cada uno una vez: 902 MiB de disco en lugar de 2.970 MiB para 8 servicios Spring en 2 versiones, y 324 MiB de caché de páginas en lugar de 982 MiB. Un contenedor arranca en 4,1 ms, 18 veces más rápido que los 73,8 ms de Docker. Linux, macOS y Windows; podbag.dev." width="800">
+<img src="docs/images/intro-es.svg" alt="Vídeo de introducción a podbag. Otros motores mantienen demonios en marcha; podbag solo funciona mientras hay contenedores y, en reposo, no ejecuta nada. Otros guardan capas; podbag guarda archivos, cada uno una vez: 903 MiB de disco en lugar de 2.970 MiB para 8 servicios Spring en 2 versiones, y 342 MiB de caché de páginas en lugar de 983 MiB. Un contenedor arranca en 5,9 ms, 12 veces más rápido que los 73,7 ms de Docker. Úsalo en Podbag Desktop o en el panel de la terminal (podbag tui), y aprende con 27 módulos de Formación. Linux, macOS y Windows; podbag.dev." width="800">
 
-<sub>La misma introducción en vídeo (en inglés): [intro.mp4](docs/media/intro.mp4).</sub>
+<sub>La misma introducción en vídeo: [intro-es.mp4](docs/media/intro-es.mp4).</sub>
 
 ## Contenido
 
@@ -38,7 +38,7 @@ Puedes usar la línea de comandos o [Podbag Desktop](#podbag-desktop).
 - **Motor para nodos de Kubernetes (`v0.2.0`).** En Linux, `podbag cri serve` permite que el kubelet ejecute pods directamente con Podbag.
 - **Migración entre motores (`v0.2.0`).** Copia imágenes, volúmenes y contenedores detenidos entre motores compatibles con Docker. Los originales se conservan.
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-es-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-es-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-es-dark.svg"><img alt="Animación. Dos imágenes comparten la mayoría de sus archivos. Con capas, una capa se guarda una vez solo si es igual; la capa superior de la imagen B tiene un archivo distinto, así que spring.jar y jackson.jar se guardan otra vez: 8 archivos. podbag guarda cada archivo una vez: 6 archivos. Medido con 8 servicios Spring en 2 versiones: 2.970 MiB de disco con capas (Docker), 902 MiB con podbag." src="docs/images/storage-es-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-es-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-es-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-es-dark.svg"><img alt="Animación. Dos imágenes comparten la mayoría de sus archivos. Con capas, una capa se guarda una vez solo si es igual; la capa superior de la imagen B tiene un archivo distinto, así que spring.jar y jackson.jar se guardan otra vez: 8 archivos. podbag guarda cada archivo una vez: 6 archivos. Medido con 8 servicios Spring en 2 versiones: 2.970 MiB de disco con capas (Docker), 903 MiB con podbag." src="docs/images/storage-es-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -157,25 +157,30 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Rendimiento
 
-<img src="docs/images/perf.svg" alt="Comparación de podbag con Docker, Podman y Kiri en una VM Linux: un contenedor arranca en 4,1 ms (Docker 73,8 ms); 100 contenedores ocupan 105 MiB (Docker 562 MiB); sin contenedores no queda nada en marcha (Docker 203 MiB); 8 servicios Spring en 2 versiones ocupan 902 MiB de disco (Docker 2.970 MiB) y 324 MiB de caché de páginas (Docker 982 MiB)." width="800">
+<img src="docs/images/perf-es.svg" alt="Comparación de podbag con Docker, Podman y Kiri en una VM Linux: un contenedor arranca en 5,9 ms (Docker 73,7 ms); 100 contenedores ocupan 109 MiB (Docker 576 MiB); sin contenedores no queda nada en marcha (Docker 202 MiB); 8 servicios Spring en 2 versiones ocupan 903 MiB de disco (Docker 2.970 MiB) y 342 MiB de caché de páginas (Docker 983 MiB). Con un clúster de kind, los procesos del motor ocupan 7,2 MiB (Docker 285 MiB)." width="800">
 
-<sub>La misma comparación en vídeo (en inglés): [perf.mp4](docs/media/perf.mp4).</sub>
+<sub>La misma comparación en vídeo: [perf-es.mp4](docs/media/perf-es.mp4).</sub>
+
+<img src="docs/images/kind-es.svg" alt="kind sobre podbag: con un clúster de kind de un nodo, los procesos del motor ocupan 7,2 MiB (Docker 285 MiB); el nodo está Ready en 23,9 s (Docker 24,7 s); el almacén ocupa 1.907 MiB (Docker 2.240 MiB)." width="800">
+
+<sub>La prueba de kind en vídeo: [kind-es.mp4](docs/media/kind-es.mp4).</sub>
 
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Arranque de un contenedor, mediana en ms: podbag sin root 4,1, podbag root 4,4, Kiri 9,1, Podman 46,4, Docker 73,8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Memoria para 100 contenedores, MiB: podbag root 105, Kiri 109, podbag sin root 117, Podman 203, Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Arranque de un contenedor, mediana en ms: podbag root 5,9, Kiri 9,8, Podman 56,9, Docker 73,7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Memoria para 100 contenedores, MiB: podbag root 109, Kiri 120, Podman 217, Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Disco para 8 servicios Spring en 2 versiones, MiB: podbag root 902, podbag sin root 944, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Caché de páginas de 16 servicios Spring, MiB: podbag sin root 324, podbag root 333, Kiri 960, Podman 975, Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Disco para 8 servicios Spring en 2 versiones, MiB: podbag root 903, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Caché de páginas de 16 servicios Spring, MiB: podbag root 342, Kiri 964, Podman 971, Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - Medianas en una VM Linux: 4 CPU, 3,8 GiB, arm64.
-- Versiones: podbag 0.1.0, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
+- Versiones: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Todos los números y cómo se midieron: [docs/benchmarks.md](docs/benchmarks.md) y [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (en inglés).
 - Como runtime de un nodo de Kubernetes con k3s, con 30 pods: 2 procesos en 3,5 MiB, frente a los 63 de containerd (276 MiB) y los 32 de CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (en inglés).
+- Con un clúster local de kind de un nodo: los procesos de podbag ocupan 7,2 MiB, frente a 8,4 MiB de Kiri, 18,0 MiB de Podman y 284,7 MiB de Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (en inglés).
 
 ## Comparación con otras herramientas
 

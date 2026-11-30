@@ -7,14 +7,27 @@ motion", animations stop and each picture shows its last scene.
 import base64
 import subprocess
 import tempfile
+import unicodedata
 from html import escape
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SANS = "ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+LATIN = "ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial"
+# Fonts for Chinese, Japanese and Korean text, after the Latin ones: Latin letters keep
+# their font, and each language gets its own forms of the characters it shares.
+CJK = {"ko": "'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans CJK KR'",
+       "ja": "'Hiragino Sans', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP'",
+       "zh-CN": "'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC'"}
+
+
+def sans(lang):
+    return ", ".join([LATIN] + ([CJK[lang]] if lang in CJK else []) + ["sans-serif"])
+
+
+SANS = sans("en")
 MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 DARK = {"bg": "#0f1013", "panel": "#1a1b20", "panel2": "#25262c", "line": "#34353c",
-        "ink": "#f0efec", "muted": "#a3a29a", "accent": "#3987e5", "gray": "#6b6a64",
+        "ink": "#f0efec", "muted": "#a3a29a", "accent": "#b88ae0", "gray": "#6b6a64",
         "again": "#fb923c", "once": "#4ade80"}
 EASE_OUT = "animation-timing-function:cubic-bezier(.2,.7,.2,1)"
 
@@ -102,6 +115,36 @@ class Motion:
                             (t1, f"opacity:1;{home}"), (vanish, f"opacity:0;{home}"),
                             (self.loop, f"opacity:0;{home}")])
 
+    def scene(self, t0, t1, ramp=0.45, dx=36):
+        """A whole scene: slides in from the right at t0 and out to the left at t1."""
+        out = "animation-timing-function:cubic-bezier(.5,0,.75,0)"
+        return self.frames([(0, f"opacity:0;transform:translateX({dx}px)"),
+                            (t0, f"opacity:0;transform:translateX({dx}px);{EASE_OUT}"),
+                            (t0 + ramp, "opacity:1;transform:translateX(0px)"),
+                            (t1 - ramp, f"opacity:1;transform:translateX(0px);{out}"),
+                            (t1, f"opacity:0;transform:translateX({-dx}px)"),
+                            (self.loop, f"opacity:0;transform:translateX({-dx}px)")])
+
+    def pulse(self, t0, scale=1.06):
+        """Swells twice from t0. Needs fill-box, origin centre."""
+        swell = "animation-timing-function:ease-in-out"
+        return self.frames([(0, "transform:scale(1)"), (t0, f"transform:scale(1);{swell}"),
+                            (t0 + 0.25, f"transform:scale({scale});{swell}"),
+                            (t0 + 0.5, f"transform:scale(1);{swell}"),
+                            (t0 + 0.85, f"transform:scale({scale});{swell}"),
+                            (t0 + 1.1, "transform:scale(1)"), (self.loop, "transform:scale(1)")])
+
+    def show(self, t0, t1, ramp=0.0):
+        """Visible from t0 to t1, at once (or over ramp seconds)."""
+        return self.frames([(0, "opacity:0"), (t0, "opacity:0"), (t0 + max(ramp, 0.001), "opacity:1"),
+                            (t1 - max(ramp, 0.001), "opacity:1"), (t1, "opacity:0"),
+                            (self.loop, "opacity:0")])
+
+    def uid(self):
+        """A name for an element id, unique in this picture."""
+        self.count += 1
+        return f"u{self.count}"
+
     def spin(self, t0, t1, turns=1.0):
         """Turns around its transform-origin between t0 and t1."""
         return self.frames([(0, "transform:rotate(0deg)"), (t0, "transform:rotate(0deg)"),
@@ -115,18 +158,131 @@ class Motion:
                 "</style>")
 
 
+# The languages of the pictures, as on podbag.dev. English has the plain names (intro.svg);
+# the others add theirs (intro-ko.svg).
+LANGS = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi"]
+# Thousands and decimal separators where they are not "," and ".", as on podbag.dev.
+SEPARATORS = {"es": (".", ","), "vi": (".", ",")}
+
+
+def named(stem, lang):
+    return stem if lang == "en" else f"{stem}-{lang}"
+
+
+def number(value, decimals, lang):
+    """2,970 and 4.1 in English; 2.970 and 4,1 in Spanish."""
+    group, point = SEPARATORS.get(lang, (",", "."))
+    whole, _, part = f"{value:,.{decimals}f}".partition(".")
+    return whole.replace(",", group) + (point + part if part else "")
+
+
+def text_width(s, size, mono=False):
+    """A rough width, enough to keep text inside its box."""
+    em = 0.0
+    for ch in s:
+        if unicodedata.east_asian_width(ch) in "WF":
+            em += 1.0
+        elif mono:
+            em += 0.6
+        elif ch in "il.,:;'|!·":
+            em += 0.28
+        elif ch == " ":
+            em += 0.3
+        elif ch in "mwMW":
+            em += 0.86
+        elif ch.isupper() or ch.isdigit():
+            em += 0.64
+        else:
+            em += 0.54
+    return em * size
+
+
+def fit(s, size, width, mono=False, bold=False):
+    """The font size, at most `size`, at which s is no wider than width."""
+    w = text_width(s, size, mono) * (1.12 if bold else 1.0)
+    return size if w <= width else size * width / w
+
+
+def clip(s, size, width, mono=False):
+    """s, cut with an ellipsis to fit width, as an app cuts a long name."""
+    if text_width(s, size, mono) <= width:
+        return s
+    while s and text_width(s + "…", size, mono) > width:
+        s = s[:-1]
+    return s.rstrip() + "…"
+
+
 FILL_BOX_LEFT = "transform-box:fill-box;transform-origin:0 50%"
 FILL_BOX_CENTRE = "transform-box:fill-box;transform-origin:50% 50%"
 
 
 def text(x, y, value, size, color, weight=None, anchor="start", font=SANS, cls=None,
-         style=None):
+         style=None, width=None):
+    """width: the most the text may take; a longer one gets a smaller font size."""
+    if width:
+        size = round(fit(value, size, width, font == MONO, (weight or 400) >= 600), 1)
     w = f' font-weight="{weight}"' if weight else ""
     c = f' class="{cls}"' if cls else ""
     st = f' style="{style}"' if style else ""
     f = f' font-family="{font}"' if font != SANS else ""
     return (f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size:g}" fill="{color}"{w}{f}'
             f' text-anchor="{anchor}"{c}{st}>{escape(value)}</text>')
+
+
+def ambient(m, w, h):
+    """Soft purple light that drifts behind every scene, on the whole loop."""
+    out = []
+    for cx, cy, r, dx, dy in [(w * 0.18, h * 0.28, 230, 70, 40), (w * 0.82, h * 0.74, 260, -80, -36),
+                              (w * 0.62, h * 0.12, 170, -50, 46)]:
+        drift = "animation-timing-function:ease-in-out"
+        cls = m.frames([(0, f"transform:translate(0px,0px);{drift}"),
+                        (m.loop / 2, f"transform:translate({dx}px,{dy}px);{drift}"),
+                        (m.loop, "transform:translate(0px,0px)")])
+        out.append(f'<circle class="{cls}" cx="{cx:.0f}" cy="{cy:.0f}" r="{r}" fill="url(#glow)"/>')
+    return "".join(out)
+
+
+def counter(m, x, y, values, t0, t1, end, size, color, weight=None, anchor="start", font=None):
+    """Numbers that count up: values[i] shows from t0 + i·(t1 − t0)/len(values), the last one
+    until end."""
+    out, n = [], len(values)
+    for i, value in enumerate(values):
+        start = t0 + (t1 - t0) * i / n
+        stop = end if i == n - 1 else t0 + (t1 - t0) * (i + 1) / n
+        cls = m.show(start, stop, 0.3 if i == n - 1 else 0.0)
+        out.append(text(x, y, value, size, color, weight, anchor, font or SANS, cls=cls))
+    return "".join(out)
+
+
+def shine(m, x, y, w, h, rx, t0):
+    """A light that sweeps once along a bar from t0."""
+    clip = m.uid()
+    sweep = m.frames([(0, "opacity:0;transform:translateX(0px)"),
+                      (t0, f"opacity:1;transform:translateX(0px);{EASE_OUT}"),
+                      (t0 + 0.9, f"opacity:1;transform:translateX({w + 60:.1f}px)"),
+                      (t0 + 0.95, f"opacity:0;transform:translateX({w + 60:.1f}px)"),
+                      (m.loop, f"opacity:0;transform:translateX({w + 60:.1f}px)")])
+    return (f'<clipPath id="{clip}"><rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" rx="{rx}"/>'
+            f'</clipPath><g clip-path="url(#{clip})"><rect class="{sweep}" x="{x - 60:.1f}" y="{y}" '
+            f'width="60" height="{h}" fill="url(#shine)"/></g>')
+
+
+def typed(m, x, y, value, size, color, t0, t1, cover, font=MONO, caret_end=None):
+    """Text typed from t0 to t1: a cover of the background colour draws back from the left,
+    and a cursor runs ahead of it, then blinks until caret_end (the end of the loop)."""
+    width = len(value) * size * 0.6 + 2
+    reveal = m.frames([(0, "transform:scaleX(1)"), (t0, "transform:scaleX(1)"),
+                       (t1, "transform:scaleX(0)"), (m.loop, "transform:scaleX(0)")])
+    caret = m.frames([(0, "transform:translateX(0px)"), (t0, "transform:translateX(0px)"),
+                      (t1, f"transform:translateX({width:.1f}px)"),
+                      (m.loop, f"transform:translateX({width:.1f}px)")])
+    return (text(x, y, value, size, color, font=font)
+            + f'<rect class="{reveal}" x="{x - 1:.1f}" y="{y - size:.1f}" width="{width + 2:.1f}" '
+              f'height="{size * 1.4:.1f}" fill="{cover}" style="transform-box:fill-box;'
+              f'transform-origin:100% 50%"/>'
+            + f'<g class="{m.show(max(t0 - 0.05, 0.01), caret_end or m.loop)}"><g class="{caret}">'
+              f'<rect class="beat" x="{x:.1f}" y="{y - size * 0.85:.1f}" '
+              f'width="{size * 0.55:.1f}" height="{size * 1.05:.1f}" fill="{color}"/></g></g>')
 
 
 def logo(x, y, size, cls=None, style=None):
@@ -223,11 +379,21 @@ def icon_file(x, y, s, color, cls=None, style=None):
     return _g(color, s, body, cls, style)
 
 
-def svg_doc(w, h, motion, body, label, title, bg):
+def svg_doc(w, h, motion, body, label, title, bg, lang="en"):
+    """lang also picks the right glyphs for Chinese and Japanese text."""
+    light = ambient(motion, w, h)  # before style(), which writes out every animation
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
-            f'role="img" aria-label="{escape(label)}" font-family="{SANS}">\n'
+            f'role="img" aria-label="{escape(label)}" font-family="{sans(lang)}" lang="{lang}">\n'
             f'<title>{escape(title)}</title>\n{motion.style()}\n'
-            f'<rect width="{w}" height="{h}" rx="14" fill="{bg}"/>\n' + "\n".join(body) + "\n</svg>\n")
+            f'<defs><radialGradient id="glow"><stop offset="0" stop-color="{DARK["accent"]}" '
+            f'stop-opacity=".16"/><stop offset="1" stop-color="{DARK["accent"]}" stop-opacity="0"/>'
+            f'</radialGradient><linearGradient id="shine"><stop offset="0" stop-color="#fff" '
+            f'stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".55"/>'
+            f'<stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>'
+            f'<clipPath id="frame"><rect width="{w}" height="{h}" rx="14"/></clipPath></defs>\n'
+            f'<rect width="{w}" height="{h}" rx="14" fill="{bg}"/>\n'
+            f'<g clip-path="url(#frame)">{light}</g>\n'
+            + "\n".join(body) + "\n</svg>\n")
 
 
 def render_video(svg_text, out, w, h, seconds, fps=24, scale=1.6):

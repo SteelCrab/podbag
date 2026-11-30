@@ -52,7 +52,7 @@ TEXT = {
                 "once only when it is the same; image B's top layer differs by one file, so "
                 "spring.jar and jackson.jar are stored again: 8 files. podbag stores each file "
                 "once: 6 files. Measured with 8 Spring services in 2 releases: 2,970 MiB on "
-                "disk with layers (Docker), 902 MiB with podbag.",
+                "disk with layers (Docker), 903 MiB with podbag.",
     },
     "ko": {
         "c1": "두 이미지는 파일 대부분이 같습니다",
@@ -70,7 +70,7 @@ TEXT = {
                 "때만 한 번 저장합니다. 이미지 B의 위쪽 레이어는 파일 하나가 달라서 spring.jar와 "
                 "jackson.jar를 다시 저장합니다: 파일 8개. podbag은 파일마다 한 번만 저장합니다: "
                 "파일 6개. Spring 서비스 8개, 릴리스 2개로 잰 디스크: 레이어(Docker) 2,970 MiB, "
-                "podbag 902 MiB.",
+                "podbag 903 MiB.",
     },
     "ja": {
         "c1": "2つのイメージは、ほとんどのファイルが同じです",
@@ -88,7 +88,7 @@ TEXT = {
                 "同じレイヤーだけが1回で済みます。イメージ B の上のレイヤーはファイルが1つ違うので、"
                 "spring.jar と jackson.jar をもう一度保存します: 8ファイル。podbag はファイルを"
                 "1回だけ保存します: 6ファイル。Spring サービス8個・2リリースの実測ディスク: "
-                "レイヤー (Docker) 2,970 MiB、podbag 902 MiB。",
+                "レイヤー (Docker) 2,970 MiB、podbag 903 MiB。",
     },
     "zh-CN": {
         "c1": "两个镜像的大部分文件相同",
@@ -105,7 +105,7 @@ TEXT = {
         "aria": "动画。两个镜像的大部分文件相同。按层存储时，只有完全相同的层才只存一次；镜像 B 的"
                 "上层有一个文件不同，所以 spring.jar 和 jackson.jar 又存了一次：共 8 个文件。"
                 "podbag 每个文件只存一次：共 6 个文件。8 个 Spring 服务、2 个版本的实测磁盘用量："
-                "按层（Docker）2,970 MiB，podbag 902 MiB。",
+                "按层（Docker）2,970 MiB，podbag 903 MiB。",
     },
     "fil": {
         "c1": "Halos pareho ang mga file ng dalawang image",
@@ -123,7 +123,7 @@ TEXT = {
                 "beses lang iniimbak ang layer kapag pareho ito; iba ang isang file sa itaas na "
                 "layer ng image B, kaya iniimbak ulit ang spring.jar at jackson.jar: 8 file. "
                 "Iniimbak ng podbag ang bawat file nang isang beses: 6 file. Sinukat sa 8 Spring "
-                "service sa 2 release: 2,970 MiB sa disk gamit ang mga layer (Docker), 902 MiB "
+                "service sa 2 release: 2,970 MiB sa disk gamit ang mga layer (Docker), 903 MiB "
                 "gamit ang podbag.",
     },
     "es": {
@@ -142,7 +142,7 @@ TEXT = {
                 "capa se guarda una vez solo si es igual; la capa superior de la imagen B tiene "
                 "un archivo distinto, así que spring.jar y jackson.jar se guardan otra vez: 8 "
                 "archivos. podbag guarda cada archivo una vez: 6 archivos. Medido con 8 servicios "
-                "Spring en 2 versiones: 2.970 MiB de disco con capas (Docker), 902 MiB con podbag.",
+                "Spring en 2 versiones: 2.970 MiB de disco con capas (Docker), 903 MiB con podbag.",
     },
     "vi": {
         "c1": "Hai image có hầu hết các tệp giống nhau",
@@ -160,7 +160,7 @@ TEXT = {
                 "chỉ được lưu một lần khi nó giống hệt; lớp trên của image B khác một tệp, nên "
                 "spring.jar và jackson.jar được lưu lại: 8 tệp. podbag lưu mỗi tệp một lần: 6 "
                 "tệp. Đo với 8 dịch vụ Spring trong 2 bản phát hành: 2.970 MiB đĩa khi lưu theo "
-                "lớp (Docker), 902 MiB với podbag.",
+                "lớp (Docker), 903 MiB với podbag.",
     },
 }
 
@@ -170,7 +170,7 @@ A_TOP = ["spring.jar", "jackson.jar", "orders.jar"]
 B_TOP = ["spring.jar", "jackson.jar", "payments.jar"]
 SHARED = {"linux", "java", "spring.jar", "jackson.jar"}
 STORE = [["linux", "java", "spring.jar"], ["jackson.jar", "orders.jar", "payments.jar"]]
-DISK_LAYERS, DISK_FILES = 2970, 902  # MiB, docs/benchmarks-msa.md
+DISK_LAYERS, DISK_FILES = 2970, 903  # MiB, docs/benchmarks-msa.md
 
 CH, CG, BP, BH = 22, 6, 8, 34  # chip height, gap between chips, box padding, box height
 

@@ -8,33 +8,30 @@ docs/benchmarks-msa.md; update them here when those tables change, then run
 from html import escape
 from pathlib import Path
 
+# One bar for podbag in each chart: its better mode, named with it.
 CHARTS = {
     "start": (
         "Start a container",
         "ms, median of 100 starts with no network · lower is better",
-        [("podbag (rootless)", 4.1), ("podbag (root)", 4.4), ("Kiri", 9.1),
-         ("Podman", 46.4), ("Docker", 73.8)],
+        [("podbag (root)", 5.9), ("Kiri", 9.8), ("Podman", 56.9), ("Docker", 73.7)],
         "{:.1f} ms",
     ),
     "memory": (
         "Memory for 100 containers",
         "MiB the system holds, one network · lower is better",
-        [("podbag (root)", 104.7), ("Kiri", 109.3), ("podbag (rootless)", 117.4),
-         ("Podman", 203.3), ("Docker", 562.0)],
+        [("podbag (root)", 108.9), ("Kiri", 119.8), ("Podman", 216.6), ("Docker", 576.5)],
         "{:.0f} MiB",
     ),
     "disk": (
         "Disk for 8 Spring services in 2 releases",
         "MiB after their containers ran · lower is better",
-        [("podbag (root)", 902), ("podbag (rootless)", 944), ("Podman", 1783),
-         ("Kiri", 2960), ("Docker", 2970)],
+        [("podbag (root)", 903), ("Podman", 1783), ("Kiri", 2960), ("Docker", 2970)],
         "{:,.0f} MiB",
     ),
     "cache": (
         "Page cache of 16 Spring services",
         "MiB read into memory to start them · lower is better",
-        [("podbag (rootless)", 324), ("podbag (root)", 333), ("Kiri", 960),
-         ("Podman", 975), ("Docker", 982)],
+        [("podbag (root)", 342), ("Kiri", 964), ("Podman", 971), ("Docker", 983)],
         "{:.0f} MiB",
     ),
 }
