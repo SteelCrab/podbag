@@ -119,8 +119,19 @@ impl Runtime {
             config.hostname.clone()
         };
         let sysctls = mapping::pod_sysctls(&linux.sysctls, wanted.net);
+        // Where SELinux is on: the pod's level, and the file label of its own files.
+        let selinux = if crate::linux::lsm::selinux_enabled() {
+            let opts = linux
+                .security_context
+                .as_ref()
+                .and_then(|s| s.selinux_options.as_ref());
+            Some(self.pod_selinux(opts, &id).map_err(err)?)
+        } else {
+            None
+        };
+        let file_label = selinux.as_ref().map(|(_, file)| file.as_str());
         let ns_dir = self.ns_root.join(&id);
-        let held = pod::hold(&ns_dir, wanted, &hostname, &sysctls).map_err(err)?;
+        let held = pod::hold(&ns_dir, wanted, &hostname, &sysctls, file_label).map_err(err)?;
         let mut sandbox = records::Sandbox {
             id: id.clone(),
             created: now_ns(),
@@ -129,6 +140,7 @@ impl Runtime {
             ipc: held.ipc.as_ref().map(|p| p.display().to_string()),
             uts: held.uts.as_ref().map(|p| p.display().to_string()),
             shm: held.shm.as_ref().map(|p| p.display().to_string()),
+            selinux_level: selinux.as_ref().map(|(level, _)| level.clone()),
             ..Default::default()
         };
         let undo = |s: &records::Sandbox| {
@@ -165,6 +177,14 @@ impl Runtime {
             undo(&sandbox);
             return Err(err(Error::io("cannot write the pod's files", &e, "")));
         }
+        if let Some(label) = file_label {
+            for name in ["hostname", "resolv.conf"] {
+                if let Err(e) = crate::linux::lsm::label_file(&files.join(name), label) {
+                    undo(&sandbox);
+                    return Err(err(e));
+                }
+            }
+        }
         if let Some(netns) = &sandbox.net {
             match self.network_add(&id, &config, netns) {
                 Ok((file, result)) => {
@@ -186,6 +206,37 @@ impl Runtime {
             return Err(err(e));
         }
         Ok(id)
+    }
+
+    /// The SELinux level of new pod `id` and its file label, checked against the policy.
+    /// The level is the pod's own, else a random one no other pod has.
+    fn pod_selinux(
+        &self,
+        opts: Option<&pb::SeLinuxOption>,
+        id: &str,
+    ) -> crate::Result<(String, String)> {
+        let used: Vec<String> = self
+            .records
+            .sandbox_ids()
+            .into_iter()
+            .filter(|other| other != id)
+            .filter_map(|other| self.records.sandbox(&other).ok())
+            .filter_map(|(s, _)| s.selinux_level)
+            .collect();
+        let mut random = std::fs::File::open("/dev/urandom")
+            .map_err(|e| Error::io("cannot read /dev/urandom", &e, ""))?;
+        let next = || {
+            use std::io::Read;
+            let mut b = [0u8; 4];
+            // A failed read leaves zeros: an equal pair, drawn again.
+            let _ = random.read_exact(&mut b);
+            u32::from_ne_bytes(b)
+        };
+        let level = mapping::pod_selinux_level(opts, &used, next);
+        let user = opts.map_or("", |o| o.user.as_str());
+        let (_, file) = crate::lsm::selinux_labels(user, "", "", &level)?;
+        crate::linux::lsm::check_selinux_context(&file)?;
+        Ok((level, file))
     }
 
     fn attachment(
@@ -450,6 +501,31 @@ impl Runtime {
                 found.target_pid_ns = Some(format!("/proc/{pid}/ns/pid"));
             }
         }
+        let sc = config
+            .linux
+            .as_ref()
+            .and_then(|l| l.security_context.clone())
+            .unwrap_or_default();
+        // As containerd does, the profile is read now; privileged containers have none.
+        if !sc.privileged
+            && let mapping::SeccompChoice::Localhost(path) =
+                mapping::seccomp_choice(&sc).map_err(err)?
+        {
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                let mut error = Error::io(
+                    format!("cannot read the seccomp profile {path}"),
+                    &e,
+                    "put the profile on the node, under the kubelet's seccomp folder",
+                );
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    error.kind = ErrorKind::NotFound;
+                }
+                err(error)
+            })?;
+            found.seccomp_profile = Some(text);
+        }
+        found.apparmor = crate::linux::lsm::apparmor_enabled();
+        found.selinux = crate::linux::lsm::selinux_enabled();
         let linux = pod_config.linux.clone().unwrap_or_default();
         let view = PodView {
             hostname: std::fs::read_to_string(
@@ -466,6 +542,7 @@ impl Runtime {
             files: self.records.sandbox_dir(&sandbox_id).display().to_string(),
             shm: sandbox.shm.clone(),
             labels: Default::default(),
+            selinux_level: sandbox.selinux_level.clone(),
         };
         let id = crate::id::new_id().map_err(err)?;
         let driver = self.options.cgroup_driver;
@@ -500,6 +577,27 @@ impl Runtime {
                 }
                 spec.stdin_fifo = fifo.clone();
                 spec.cri_log = Some(log.clone());
+                // Compile the profile now, so that a bad one fails here, not at the start.
+                if spec.security.seccomp_profile.is_some() {
+                    let keep =
+                        crate::caps::effective(&spec.security.cap_add, &spec.security.cap_drop)?;
+                    crate::linux::seccomp_filter(&spec.security, keep)?;
+                }
+                if let Some(profile) = &spec.security.apparmor_profile {
+                    crate::linux::lsm::ensure_apparmor(profile)?;
+                }
+                for label in [&spec.security.selinux_label, &spec.security.mount_label]
+                    .into_iter()
+                    .flatten()
+                {
+                    crate::linux::lsm::check_selinux_context(label)?;
+                }
+                // Volumes the kubelet asks to relabel get the container's file label.
+                if let Some(label) = &spec.security.mount_label {
+                    for path in relabelled(&config.mounts) {
+                        crate::linux::lsm::relabel(Path::new(path), label)?;
+                    }
+                }
                 Ok(spec)
             },
         )
@@ -1135,6 +1233,16 @@ impl Runtime {
     }
 }
 
+/// The host paths of the mounts the kubelet asks to relabel for SELinux (`selinux_relabel`).
+/// As with containerd, other host paths keep the host's labels, Bidirectional ones too;
+/// image mounts have no host path and get the container's file label as a mount option.
+fn relabelled(mounts: &[pb::Mount]) -> impl Iterator<Item = &str> {
+    mounts
+        .iter()
+        .filter(|m| m.selinux_relabel && !m.host_path.is_empty())
+        .map(|m| m.host_path.as_str())
+}
+
 /// An image mount's sub path must exist in its image (the CRI asks runtimes to fail).
 /// The image's lower layer (its tree, or its mounted EROFS metadata) holds every folder
 /// and file name, so no overlay is needed to look.
@@ -1187,5 +1295,40 @@ pub fn stop_signal(signal: i32) -> i32 {
         "SIGSTOP" => libc::SIGSTOP,
         "SIGPWR" => libc::SIGPWR,
         _ => libc::SIGTERM,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_mounts_asking_for_it_are_relabelled() {
+        let bidirectional = |relabel: bool| pb::Mount {
+            container_path: "/data".into(),
+            host_path: "/var/lib/kubelet/shared".into(),
+            propagation: pb::MountPropagation::PropagationBidirectional as i32,
+            selinux_relabel: relabel,
+            ..Default::default()
+        };
+        let image = pb::Mount {
+            container_path: "/img".into(),
+            image: Some(pb::ImageSpec {
+                image: "sha256:ab".into(),
+                ..Default::default()
+            }),
+            selinux_relabel: true,
+            ..Default::default()
+        };
+        // A Bidirectional host path keeps the host's labels unless the kubelet asks; an
+        // image mount is never relabelled (its overlay gets a context= instead).
+        assert_eq!(
+            relabelled(&[bidirectional(false), image.clone()]).count(),
+            0
+        );
+        assert_eq!(
+            relabelled(&[bidirectional(true), image]).collect::<Vec<_>>(),
+            ["/var/lib/kubelet/shared"]
+        );
     }
 }

@@ -96,6 +96,8 @@ fn setup_and_exec(
 ) -> Result<Infallible> {
     // First, while the host's files are in view: the pod's namespaces.
     joins.enter()?;
+    // While /proc is the host's: the labels the container's command gets at execve.
+    super::lsm::set_exec_labels(&spec.security)?;
     if rootless {
         become_root().map_err(|e| {
             setup_error(
@@ -177,8 +179,9 @@ fn setup_and_exec(
         &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
         &std::fs::read_to_string("/etc/group").unwrap_or_default(),
     )?;
-    super::security::apply(&spec.security)?;
-    switch_user(&with_groups(creds.clone(), &spec.security))?;
+    let late = super::security::apply(&spec.security)?;
+    switch_user(&with_groups(creds.clone(), &spec.security))
+        .map_err(|e| super::security::after_seccomp(&spec.security, e))?;
     die_with_parent(status_fd);
     std::env::set_current_dir(workdir).map_err(workdir_error)?;
 
@@ -188,6 +191,9 @@ fn setup_and_exec(
     // Tell the parent the setup worked. The pipe closes on a successful exec.
     // SAFETY: writing one byte from a valid buffer to our own descriptor.
     unsafe { libc::write(status_fd, [0u8].as_ptr().cast(), 1) };
+    if let Some(filter) = &late {
+        super::security::install_seccomp(filter)?;
+    }
     exec(&program, &spec.command, &env)
 }
 

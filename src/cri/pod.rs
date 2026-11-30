@@ -45,12 +45,14 @@ pub fn sysctl_path(name: &str, wanted: Wanted) -> Option<String> {
 }
 
 /// Make the pod's namespaces in `dir` (created): a thread leaves the process's network,
-/// IPC and UTS namespaces for new ones, sets them up and binds their files.
+/// IPC and UTS namespaces for new ones, sets them up and binds their files. The pod's
+/// /dev/shm gets the SELinux file label `shm_label`, if any.
 pub fn hold(
     dir: &Path,
     wanted: Wanted,
     hostname: &str,
     sysctls: &[(String, String)],
+    shm_label: Option<&str>,
 ) -> Result<Held> {
     std::fs::create_dir_all(dir).map_err(|e| io(format!("cannot create {}", dir.display()), e))?;
     let mut held;
@@ -130,7 +132,7 @@ pub fn hold(
     }
     if wanted.ipc {
         let shm = dir.join("shm");
-        if let Err(e) = mount_shm(&shm) {
+        if let Err(e) = mount_shm(&shm, shm_label) {
             release(dir);
             return Err(e);
         }
@@ -151,16 +153,25 @@ pub fn bind_ns(source: &str, target: &Path) -> Result<()> {
     })
 }
 
-fn mount_shm(target: &Path) -> Result<()> {
+fn mount_shm(target: &Path, label: Option<&str>) -> Result<()> {
     use rustix::mount::MountFlags;
     std::fs::create_dir_all(target)
         .map_err(|e| io(format!("cannot create {}", target.display()), e))?;
+    let data = crate::lsm::with_context("mode=1777,size=65536k", label);
+    let data = std::ffi::CString::new(data).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "cannot mount the pod's /dev/shm",
+            "the SELinux label contains a NUL byte",
+            "check seLinuxOptions",
+        )
+    })?;
     rustix::mount::mount(
         "shm",
         target,
         "tmpfs",
         MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-        Some(c"mode=1777,size=65536k"),
+        Some(data.as_c_str()),
     )
     .map_err(|e| {
         io(

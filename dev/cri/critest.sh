@@ -39,14 +39,10 @@ i=0
 while [ ! -S "$sock" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 
 # Skipped, and why:
-# - SELinux: podbag sets no SELinux labels.
-# - AppArmor: podbag loads no AppArmor profiles for containers.
-# - seccomp profiles from files (Localhost; the "profile that blocks setting hostname"
-#   tests use one): podbag has its default filter and none.
 # - user namespaces (hostUsers: false): not supported for pods yet.
 # - checkpoint and restore: not supported.
 # - image volumes (mounts of an image): not supported.
 # - runtime handlers other than the default.
-skip='SELinux|AppArmor|apparmor|seccomp.*[Ll]ocalhost|[Ll]ocalhost.*seccomp|seccomp profile that blocks|[Uu]ser[ _]?[Nn]amespace|[Cc]heckpoint|[Ii]mage [Vv]olume|image volume|runtime handler'
+skip='[Uu]ser[ _]?[Nn]amespace|[Cc]heckpoint|[Ii]mage [Vv]olume|image volume|runtime handler'
 "$critest" --runtime-endpoint "unix://$sock" --image-endpoint "unix://$sock" \
   --ginkgo.skip "$skip" "$@"

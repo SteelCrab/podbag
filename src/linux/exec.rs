@@ -258,6 +258,8 @@ fn child_setup(
             "check that the container is still running",
         )
     };
+    // While /proc is the host's: the labels the command gets at execve.
+    super::lsm::set_exec_labels(&spec.security)?;
     // SAFETY: fchdir to the container's root directory, then make it this process's root.
     unsafe {
         if libc::fchdir(root.as_raw_fd()) != 0 || libc::chroot(c".".as_ptr()) != 0 {
@@ -271,8 +273,9 @@ fn child_setup(
         &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
         &std::fs::read_to_string("/etc/group").unwrap_or_default(),
     )?;
-    super::security::apply(&spec.security)?;
-    switch_user(&super::init::with_groups(creds.clone(), &spec.security))?;
+    let late = super::security::apply(&spec.security)?;
+    switch_user(&super::init::with_groups(creds.clone(), &spec.security))
+        .map_err(|e| super::security::after_seccomp(&spec.security, e))?;
     die_with_parent(status_fd);
     let workdir = opts
         .workdir
@@ -293,6 +296,9 @@ fn child_setup(
     reset_signals();
     // SAFETY: one byte from a valid buffer to our own descriptor: "set up, executing now".
     unsafe { libc::write(status_fd, [0u8].as_ptr().cast(), 1) };
+    if let Some(filter) = &late {
+        super::security::install_seccomp(filter)?;
+    }
     exec(&program, &req.command, &env)
 }
 

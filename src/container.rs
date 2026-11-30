@@ -1257,6 +1257,18 @@ mod linux_launch {
         Ok((cleanup, auto_remove))
     }
 
+    /// The images a container reads: its root's `root`, then those of its image mounts,
+    /// each once.
+    pub(super) fn images_read(root: &str, views: &[ImageView]) -> Vec<String> {
+        let mut images = vec![root.to_string()];
+        for view in views {
+            if !images.contains(&view.digest) {
+                images.push(view.digest.clone());
+            }
+        }
+        images
+    }
+
     /// Record container `id` on `image`: `build` makes its settings from its root (the
     /// image below a writable layer in the container directory), the image's digest, and
     /// a view of each image in `volumes` for its image mounts (Kubernetes image volumes).
@@ -1331,8 +1343,22 @@ mod linux_launch {
             merged: sub("merged"),
             data,
         };
-        let spec = build(rootfs, record.digest, views)?;
+        let images = images_read(&record.digest, &views);
+        let spec = build(rootfs, record.digest.clone(), views)?;
         spec.validate()?;
+        // Where SELinux labels the container, the files of the images it reads (its root
+        // and its image mounts) get the label containers read images with: once per image
+        // while its files stay the same.
+        #[cfg(target_os = "linux")]
+        if spec.security.mount_label.is_some() {
+            for digest in &images {
+                store.label_image_files(
+                    digest,
+                    crate::lsm::IMAGE_FILE_LABEL,
+                    crate::linux::lsm::label_image_file,
+                )?;
+            }
+        }
         state::create(dirs, &spec)?;
         let mut made = vec![("upper", 0o755), ("work", 0o755), ("merged", 0o755)];
         if !volumes.is_empty() {
@@ -1467,6 +1493,26 @@ mod linux_launch {
 mod tests {
     use super::*;
     use crate::ImageConfig;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_container_reads_its_root_image_and_its_image_mounts() {
+        let view = |digest: &str| crate::volume::ImageView {
+            digest: digest.into(),
+            lower: format!("/s/images/{digest}"),
+            data: None,
+            stage: "/c/image-stage".into(),
+        };
+        // SELinux labels each image once: the root's first, then each image mount's.
+        assert_eq!(
+            linux_launch::images_read(
+                "sha256:r",
+                &[view("sha256:v"), view("sha256:r"), view("sha256:v")]
+            ),
+            ["sha256:r", "sha256:v"]
+        );
+        assert_eq!(linux_launch::images_read("sha256:r", &[]), ["sha256:r"]);
+    }
 
     fn image(entrypoint: &[&str], cmd: &[&str]) -> ImageConfig {
         ImageConfig {

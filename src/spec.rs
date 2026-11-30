@@ -390,6 +390,19 @@ pub struct Security {
     /// Kernel files to make read-only, instead of Docker's list (absolute paths).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readonly_paths: Option<Vec<String>>,
+    /// A seccomp profile used instead of the default filter (when `seccomp` is on and the
+    /// container is not privileged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seccomp_profile: Option<crate::seccomp::profile::Profile>,
+    /// The AppArmor profile the container's processes run under (where AppArmor is on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apparmor_profile: Option<String>,
+    /// The SELinux label of the container's processes (where SELinux is on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selinux_label: Option<String>,
+    /// The SELinux label of the container's files: its root and the mounts podbag makes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_label: Option<String>,
 }
 
 impl Default for Security {
@@ -406,6 +419,10 @@ impl Default for Security {
             read_only_rootfs: false,
             masked_paths: None,
             readonly_paths: None,
+            seccomp_profile: None,
+            apparmor_profile: None,
+            selinux_label: None,
+            mount_label: None,
         }
     }
 }
@@ -634,6 +651,24 @@ pub(crate) fn spec_fixture() -> ContainerSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_without_profile_fields_reads_as_before() {
+        let s: Security = serde_json::from_str(r#"{"cap_add":[],"seccomp":true}"#).unwrap();
+        assert_eq!(
+            s,
+            Security {
+                cap_add: vec![],
+                ..Default::default()
+            }
+        );
+        assert!(s.seccomp_profile.is_none());
+        assert!(
+            !serde_json::to_string(&s)
+                .unwrap()
+                .contains("seccomp_profile")
+        );
+    }
 
     #[test]
     fn further_networks_and_aliases_are_checked() {

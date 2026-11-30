@@ -1,5 +1,9 @@
 //! The default seccomp filter: a deny list of dangerous system calls, as classic BPF.
-//! The program is built here for each CPU type; installing it is Linux-only.
+//! The program is built here for each CPU type; installing it is Linux-only. Profiles in
+//! the OCI or the Docker JSON format are parsed and compiled in [`profile`].
+
+pub mod profile;
+mod syscalls;
 
 /// CPU types podbag builds filters for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,26 @@ pub struct Insn {
 /// Filter results (`SECCOMP_RET_*`).
 pub const RET_ALLOW: u32 = 0x7fff_0000;
 pub const RET_ERRNO: u32 = 0x0005_0000;
+pub const RET_KILL_THREAD: u32 = 0;
+pub const RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub const RET_TRAP: u32 = 0x0003_0000;
+pub const RET_TRACE: u32 = 0x7ff0_0000;
+pub const RET_LOG: u32 = 0x7ffc_0000;
+
+/// `seccomp(2)` filter flags (`SECCOMP_FILTER_FLAG_*`).
+pub const FLAG_TSYNC: u32 = 1;
+pub const FLAG_LOG: u32 = 2;
+pub const FLAG_SPEC_ALLOW: u32 = 4;
+
+/// The kernel refuses longer programs (`BPF_MAXINSNS`).
+pub const MAX_INSNS: usize = 4096;
+
+/// A compiled filter and the flags to install it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub insns: Vec<Insn>,
+    pub flags: u32,
+}
 
 const EPERM: u32 = 1;
 const ENOSYS: u32 = 38;
@@ -143,6 +167,32 @@ pub fn numbers(arch: Arch) -> Vec<(&'static str, u32)> {
         .collect()
 }
 
+/// The number of the system call `name` on `arch`, if it exists there.
+pub fn syscall_number(arch: Arch, name: &str) -> Option<u32> {
+    let table = syscall_table(arch);
+    table
+        .binary_search_by(|(n, _)| (*n).cmp(name))
+        .ok()
+        .map(|i| table[i].1)
+}
+
+/// Every system call of `arch`, sorted by name.
+pub(crate) fn syscall_table(arch: Arch) -> &'static [(&'static str, u32)] {
+    match arch {
+        Arch::X86_64 => syscalls::X86_64,
+        Arch::Aarch64 => syscalls::AARCH64,
+    }
+}
+
+/// The names of `arch` in seccomp profiles: the OCI name (`architectures`, `archMap`) and
+/// Docker's name (`includes.arches`).
+pub fn arch_names(arch: Arch) -> (&'static str, &'static str) {
+    match arch {
+        Arch::X86_64 => ("SCMP_ARCH_X86_64", "amd64"),
+        Arch::Aarch64 => ("SCMP_ARCH_AARCH64", "arm64"),
+    }
+}
+
 /// `clone3` has the same number everywhere. Its flags sit in memory, out of the filter's
 /// reach, so it gets ENOSYS and the C library falls back to `clone` (as with Docker).
 const CLONE3: u32 = 435;
@@ -212,6 +262,33 @@ fn jset(k: u32, jt: u8, jf: u8) -> Insn {
     } // BPF_JMP | BPF_JSET | BPF_K
 }
 
+fn jgt(k: u32, jt: u8, jf: u8) -> Insn {
+    Insn {
+        code: 0x25,
+        jt,
+        jf,
+        k,
+    } // BPF_JMP | BPF_JGT | BPF_K
+}
+
+fn and(k: u32) -> Insn {
+    Insn {
+        code: 0x54,
+        jt: 0,
+        jf: 0,
+        k,
+    } // BPF_ALU | BPF_AND | BPF_K
+}
+
+fn ja(k: u32) -> Insn {
+    Insn {
+        code: 0x05,
+        jt: 0,
+        jf: 0,
+        k,
+    } // BPF_JMP | BPF_JA
+}
+
 fn ret(k: u32) -> Insn {
     Insn {
         code: 0x06,
@@ -268,6 +345,46 @@ pub fn deny_filter(arch: Arch, caps: u64) -> Vec<Insn> {
     p
 }
 
+/// Run a filter on one system call, like the kernel does.
+#[cfg(test)]
+pub(crate) fn eval_args(prog: &[Insn], nr: u32, arch: u32, args: [u64; 6]) -> u32 {
+    let load = |offset: u32| match offset {
+        0 => nr,
+        4 => arch,
+        16..=60 if offset.is_multiple_of(4) => {
+            let arg = args[(offset as usize - 16) / 8];
+            if offset.is_multiple_of(8) {
+                arg as u32
+            } else {
+                (arg >> 32) as u32
+            }
+        }
+        other => panic!("load of offset {other}"),
+    };
+    let (mut pc, mut acc) = (0usize, 0u32);
+    loop {
+        let i = prog[pc];
+        let jump = |taken: bool| pc + 1 + if taken { i.jt } else { i.jf } as usize;
+        pc = match i.code {
+            0x20 => {
+                acc = load(i.k);
+                pc + 1
+            }
+            0x54 => {
+                acc &= i.k;
+                pc + 1
+            }
+            0x15 => jump(acc == i.k),
+            0x25 => jump(acc > i.k),
+            0x35 => jump(acc >= i.k),
+            0x45 => jump(acc & i.k != 0),
+            0x05 => pc + 1 + i.k as usize,
+            0x06 => return i.k,
+            other => panic!("unknown instruction {other:#x}"),
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,31 +401,33 @@ mod tests {
         }
     }
 
-    /// Run a filter on one system call, like the kernel does.
     fn eval(prog: &[Insn], nr: u32, arch: u32, arg0: u64) -> u32 {
-        let load = |offset: u32| match offset {
-            0 => nr,
-            4 => arch,
-            16 => arg0 as u32,
-            20 => (arg0 >> 32) as u32,
-            other => panic!("load of offset {other}"),
-        };
-        let (mut pc, mut acc) = (0usize, 0u32);
-        loop {
-            let i = prog[pc];
-            let jump = |taken: bool| pc + 1 + if taken { i.jt } else { i.jf } as usize;
-            pc = match i.code {
-                0x20 => {
-                    acc = load(i.k);
-                    pc + 1
-                }
-                0x15 => jump(acc == i.k),
-                0x35 => jump(acc >= i.k),
-                0x45 => jump(acc & i.k != 0),
-                0x05 => pc + 1 + i.k as usize,
-                0x06 => return i.k,
-                other => panic!("unknown instruction {other:#x}"),
-            };
+        eval_args(prog, nr, arch, [arg0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn syscall_tables_are_sorted_and_known() {
+        for t in [syscalls::X86_64, syscalls::AARCH64] {
+            assert!(t.windows(2).all(|w| w[0].0 < w[1].0), "sorted, unique");
+        }
+        assert_eq!(syscall_number(Arch::X86_64, "read"), Some(0));
+        assert_eq!(syscall_number(Arch::X86_64, "execve"), Some(59));
+        assert_eq!(syscall_number(Arch::Aarch64, "mkdirat"), Some(34));
+        assert_eq!(syscall_number(Arch::Aarch64, "execve"), Some(221));
+        for a in [Arch::X86_64, Arch::Aarch64] {
+            assert_eq!(syscall_number(a, "clone3"), Some(435));
+            assert_eq!(syscall_number(a, "listns"), Some(470));
+        }
+        assert_eq!(syscall_number(Arch::Aarch64, "mkdir"), None); // x86_64 only
+        assert_eq!(syscall_number(Arch::X86_64, "no_such_call"), None);
+    }
+
+    #[test]
+    fn default_filter_numbers_match_the_table() {
+        for a in [Arch::X86_64, Arch::Aarch64] {
+            for (name, nr) in numbers(a) {
+                assert_eq!(syscall_number(a, name), Some(nr), "{a:?} {name}");
+            }
         }
     }
 

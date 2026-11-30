@@ -169,13 +169,22 @@ pub struct PodView {
     /// The pod's /dev/shm, shared by its containers (none with the host's IPC).
     pub shm: Option<String>,
     pub labels: BTreeMap<String, String>,
+    /// The pod's SELinux level, where SELinux is on.
+    pub selinux_level: Option<String>,
 }
 
-/// What the caller found out for the container: the PID namespace of a target container.
+/// What the caller found out for the container: the PID namespace of a target container,
+/// the files it names.
 #[derive(Debug, Clone, Default)]
 pub struct Found {
     /// `/proc/<pid>/ns/pid` of the container a `TARGET` PID namespace names.
     pub target_pid_ns: Option<String>,
+    /// The text of the `Localhost` seccomp profile file.
+    pub seccomp_profile: Option<String>,
+    /// AppArmor is enabled on the node, and its parser installed.
+    pub apparmor: bool,
+    /// SELinux is enabled on the node.
+    pub selinux: bool,
 }
 
 /// The settings of a podbag container for the kubelet's container `config` in `pod`, on
@@ -213,7 +222,7 @@ pub fn container_spec(
         .filter(|w| !w.is_empty())
         .or_else(|| image.config.workdir.clone());
 
-    let security = security(&sc, linux.resources.as_ref())?;
+    let security = security(&sc, linux.resources.as_ref(), pod, found)?;
     let user = user(&sc, image.config.user.as_deref())?;
 
     let ns_opts = sc.namespace_options.clone().unwrap_or_default();
@@ -447,30 +456,204 @@ pub fn user(
     }
 }
 
-/// The security settings for the kubelet's security context.
+/// The seccomp profile a container asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeccompChoice {
+    Unconfined,
+    RuntimeDefault,
+    /// A profile file on the node: an absolute path.
+    Localhost(String),
+}
+
+/// The seccomp profile of the security context: its `seccomp` field, else the deprecated
+/// `seccomp_profile_path`.
+#[allow(deprecated)]
+pub fn seccomp_choice(sc: &pb::LinuxContainerSecurityContext) -> Result<SeccompChoice> {
+    use pb::security_profile::ProfileType;
+    let invalid = |why: String| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "cannot apply the seccomp profile",
+            why,
+            "give the absolute path of a profile file on the node",
+        )
+    };
+    let local = |path: &str| {
+        if path.starts_with('/') {
+            Ok(SeccompChoice::Localhost(path.to_string()))
+        } else {
+            Err(invalid(format!(
+                "the profile path {path:?} is not absolute"
+            )))
+        }
+    };
+    match &sc.seccomp {
+        Some(p) => match ProfileType::try_from(p.profile_type) {
+            Ok(ProfileType::RuntimeDefault) => Ok(SeccompChoice::RuntimeDefault),
+            Ok(ProfileType::Unconfined) => Ok(SeccompChoice::Unconfined),
+            Ok(ProfileType::Localhost) => local(&p.localhost_ref),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                "cannot apply the seccomp profile",
+                "podbag cannot pull seccomp profiles (the OCI profile type)",
+                "use a Localhost profile file on the node, RuntimeDefault or Unconfined",
+            )),
+        },
+        None => match sc.seccomp_profile_path.as_str() {
+            "runtime/default" | "docker/default" => Ok(SeccompChoice::RuntimeDefault),
+            "unconfined" | "" => Ok(SeccompChoice::Unconfined),
+            other => match other.strip_prefix("localhost/") {
+                Some(path) => local(path),
+                None => Err(invalid(format!("unknown seccomp profile {other:?}"))),
+            },
+        },
+    }
+}
+
+/// The AppArmor profile a container asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppArmorChoice {
+    RuntimeDefault,
+    Unconfined,
+    /// A profile loaded on the node, by name.
+    Localhost(String),
+}
+
+/// The AppArmor profile of the security context: its `apparmor` field, else the
+/// deprecated `apparmor_profile`; `None` when it asks for none.
+#[allow(deprecated)]
+pub fn apparmor_choice(sc: &pb::LinuxContainerSecurityContext) -> Result<Option<AppArmorChoice>> {
+    use pb::security_profile::ProfileType;
+    let invalid = |why: String| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "cannot apply the AppArmor profile",
+            why,
+            "use RuntimeDefault, Unconfined, or Localhost with the name of a loaded profile",
+        )
+    };
+    let local = |name: &str| match name.strip_prefix("localhost/").unwrap_or(name) {
+        "" => Err(invalid("a Localhost profile needs a name".into())),
+        name => Ok(Some(AppArmorChoice::Localhost(name.to_string()))),
+    };
+    match &sc.apparmor {
+        Some(p) => match ProfileType::try_from(p.profile_type) {
+            Ok(ProfileType::RuntimeDefault) => Ok(Some(AppArmorChoice::RuntimeDefault)),
+            Ok(ProfileType::Unconfined) => Ok(Some(AppArmorChoice::Unconfined)),
+            Ok(ProfileType::Localhost) => local(&p.localhost_ref),
+            _ => Err(invalid(
+                "AppArmor profiles are RuntimeDefault, Unconfined or Localhost".into(),
+            )),
+        },
+        None => match sc.apparmor_profile.as_str() {
+            "" => Ok(None),
+            "runtime/default" => Ok(Some(AppArmorChoice::RuntimeDefault)),
+            "unconfined" => Ok(Some(AppArmorChoice::Unconfined)),
+            other if other.starts_with("localhost/") => local(other),
+            other => Err(invalid(format!("unknown AppArmor profile {other:?}"))),
+        },
+    }
+}
+
+/// The AppArmor profile of a container, as containerd chooses it: where AppArmor is on,
+/// podbag's default unless the container asks otherwise, and none for a privileged
+/// container that names no profile. Where it is off, a profile asked for is refused.
+fn apparmor_profile(
+    sc: &pb::LinuxContainerSecurityContext,
+    enabled: bool,
+) -> Result<Option<String>> {
+    let choice = apparmor_choice(sc)?;
+    if !enabled {
+        let asked = match &choice {
+            None | Some(AppArmorChoice::Unconfined) => return Ok(None),
+            Some(AppArmorChoice::RuntimeDefault) => "RuntimeDefault",
+            Some(AppArmorChoice::Localhost(name)) => name.as_str(),
+        };
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("cannot apply the AppArmor profile {asked}"),
+            "AppArmor is not enabled on this node",
+            "ask for no AppArmor profile, or enable AppArmor on the node",
+        ));
+    }
+    Ok(match choice {
+        Some(AppArmorChoice::Unconfined) => None,
+        None | Some(AppArmorChoice::RuntimeDefault) if sc.privileged => None,
+        None | Some(AppArmorChoice::RuntimeDefault) => {
+            Some(crate::lsm::APPARMOR_DEFAULT.to_string())
+        }
+        Some(AppArmorChoice::Localhost(name)) => Some(name),
+    })
+}
+
+/// The SELinux level of a new pod: its own, else a random one that no pod in `used` has.
+pub fn pod_selinux_level(
+    opts: Option<&pb::SeLinuxOption>,
+    used: &[String],
+    next: impl FnMut() -> u32,
+) -> String {
+    match opts.map(|o| o.level.as_str()).filter(|l| !l.is_empty()) {
+        Some(level) => level.to_string(),
+        None => crate::lsm::pick_level(used, next),
+    }
+}
+
+/// The SELinux labels of a container in `pod` (process, files), where SELinux is on: the
+/// container's options over the defaults, with the pod's level unless it has its own.
+/// None for a privileged container, or one in a pod without a level.
+fn selinux_labels(
+    sc: &pb::LinuxContainerSecurityContext,
+    pod: &PodView,
+    enabled: bool,
+) -> Result<(Option<String>, Option<String>)> {
+    let Some(pod_level) = pod
+        .selinux_level
+        .as_deref()
+        .filter(|_| enabled && !sc.privileged)
+    else {
+        return Ok((None, None));
+    };
+    let o = sc.selinux_options.clone().unwrap_or_default();
+    let level = if o.level.is_empty() {
+        pod_level
+    } else {
+        o.level.as_str()
+    };
+    let (process, file) = crate::lsm::selinux_labels(&o.user, &o.role, &o.r#type, level)?;
+    Ok((Some(process), Some(file)))
+}
+
+/// The security settings for the kubelet's security context, for a container in `pod`.
+/// A `Localhost` seccomp profile comes as text in `found`.
 pub fn security(
     sc: &pb::LinuxContainerSecurityContext,
     resources: Option<&pb::LinuxContainerResources>,
+    pod: &PodView,
+    found: &Found,
 ) -> Result<Security> {
     let caps = sc.capabilities.clone().unwrap_or_default();
-    let seccomp = match &sc.seccomp {
-        None => false,
-        Some(p) => match pb::security_profile::ProfileType::try_from(p.profile_type) {
-            Ok(pb::security_profile::ProfileType::RuntimeDefault) => true,
-            Ok(pb::security_profile::ProfileType::Unconfined) => false,
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "cannot apply the seccomp profile",
-                    format!(
-                        "podbag has only its default profile and none; {:?} profiles are not supported",
-                        p.localhost_ref
-                    ),
-                    "use the RuntimeDefault or Unconfined seccomp profile",
-                ));
-            }
-        },
+    let (seccomp, seccomp_profile) = match seccomp_choice(sc)? {
+        SeccompChoice::Unconfined => (false, None),
+        SeccompChoice::RuntimeDefault => (true, None),
+        // Privileged containers have no filter.
+        SeccompChoice::Localhost(_) if sc.privileged => (true, None),
+        SeccompChoice::Localhost(path) => {
+            let text = found.seccomp_profile.as_deref().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Internal,
+                    format!("cannot apply the seccomp profile {path}"),
+                    "the profile file was not read",
+                    "report this bug",
+                )
+            })?;
+            let profile = crate::seccomp::profile::parse(text).map_err(|e| Error {
+                what: format!("cannot use the seccomp profile {path}"),
+                ..e
+            })?;
+            (true, Some(profile))
+        }
     };
+    let (selinux_label, mount_label) = selinux_labels(sc, pod, found.selinux)?;
     let list = |v: &Vec<String>| v.clone();
     Ok(Security {
         cap_add: list(&caps.add_capabilities),
@@ -492,6 +675,10 @@ pub fn security(
         // The kubelet sends the default lists itself, and none for an unmasked /proc.
         masked_paths: (!sc.privileged).then(|| sc.masked_paths.clone()),
         readonly_paths: (!sc.privileged).then(|| sc.readonly_paths.clone()),
+        seccomp_profile,
+        apparmor_profile: apparmor_profile(sc, found.apparmor)?,
+        selinux_label,
+        mount_label,
     })
 }
 
@@ -698,7 +885,78 @@ mod tests {
     }
 
     #[test]
-    fn security_contexts_map_and_localhost_seccomp_is_refused() {
+    #[allow(deprecated)]
+    fn seccomp_profiles_come_from_the_field_or_the_old_path() {
+        use pb::security_profile::ProfileType;
+        let field = |t: ProfileType, r: &str| pb::LinuxContainerSecurityContext {
+            seccomp: Some(pb::SecurityProfile {
+                profile_type: t as i32,
+                localhost_ref: r.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let path = |p: &str| pb::LinuxContainerSecurityContext {
+            seccomp_profile_path: p.into(),
+            ..Default::default()
+        };
+        let local = |p: &str| SeccompChoice::Localhost(p.into());
+        assert_eq!(
+            seccomp_choice(&field(ProfileType::RuntimeDefault, "")).unwrap(),
+            SeccompChoice::RuntimeDefault
+        );
+        assert_eq!(
+            seccomp_choice(&field(ProfileType::Unconfined, "")).unwrap(),
+            SeccompChoice::Unconfined
+        );
+        assert_eq!(
+            seccomp_choice(&field(
+                ProfileType::Localhost,
+                "/var/lib/kubelet/seccomp/p.json"
+            ))
+            .unwrap(),
+            local("/var/lib/kubelet/seccomp/p.json")
+        );
+        assert_eq!(
+            seccomp_choice(&field(ProfileType::Localhost, "rel.json"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            seccomp_choice(&field(ProfileType::Oci, ""))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        );
+        for (old, expected) in [
+            ("runtime/default", SeccompChoice::RuntimeDefault),
+            ("docker/default", SeccompChoice::RuntimeDefault),
+            ("unconfined", SeccompChoice::Unconfined),
+            ("", SeccompChoice::Unconfined),
+            ("localhost//p.json", local("/p.json")),
+        ] {
+            assert_eq!(seccomp_choice(&path(old)).unwrap(), expected, "{old}");
+        }
+        for bad in ["localhost/rel", "bogus"] {
+            assert_eq!(
+                seccomp_choice(&path(bad)).unwrap_err().kind,
+                ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
+        let both = pb::LinuxContainerSecurityContext {
+            seccomp_profile_path: "unconfined".into(),
+            ..field(ProfileType::RuntimeDefault, "")
+        };
+        assert_eq!(
+            seccomp_choice(&both).unwrap(),
+            SeccompChoice::RuntimeDefault
+        );
+    }
+
+    #[test]
+    fn security_contexts_map() {
         let profile = |t: pb::security_profile::ProfileType| pb::SecurityProfile {
             profile_type: t as i32,
             ..Default::default()
@@ -720,33 +978,259 @@ mod tests {
             oom_score_adj: 1000,
             ..Default::default()
         };
-        let s = security(&sc, Some(&r)).unwrap();
+        let none_found = Found::default();
+        let pod = PodView::default();
+        let s = security(&sc, Some(&r), &pod, &none_found).unwrap();
         assert_eq!(s.cap_add, ["NET_ADMIN"]);
         assert_eq!(s.cap_drop, ["ALL"]);
         assert_eq!(s.groups, [10, 20]);
         assert!(s.no_new_privileges && s.seccomp && s.read_only_rootfs);
+        assert!(s.seccomp_profile.is_none());
         assert_eq!(s.oom_score_adj, Some(1000));
         assert_eq!(s.masked_paths, Some(vec!["/proc/kcore".to_string()]));
         assert_eq!(s.readonly_paths, Some(vec![]));
-        let none = security(&Default::default(), None).unwrap();
+        let none = security(&Default::default(), None, &pod, &none_found).unwrap();
         assert!(
             !none.seccomp,
             "no profile is unconfined, as with containerd"
         );
         let local = pb::LinuxContainerSecurityContext {
-            seccomp: Some(profile(pb::security_profile::ProfileType::Localhost)),
+            seccomp: Some(pb::SecurityProfile {
+                profile_type: pb::security_profile::ProfileType::Localhost as i32,
+                localhost_ref: "/var/lib/kubelet/seccomp/p.json".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
+        let with_file = |text: &str| Found {
+            seccomp_profile: Some(text.into()),
+            ..Default::default()
+        };
+        let s = security(
+            &local,
+            None,
+            &pod,
+            &with_file(r#"{"defaultAction":"SCMP_ACT_ALLOW"}"#),
+        )
+        .unwrap();
+        assert!(s.seccomp);
         assert_eq!(
-            security(&local, None).unwrap_err().kind,
-            ErrorKind::Unsupported
+            s.seccomp_profile.unwrap().default_action,
+            crate::seccomp::profile::Action::Allow
         );
+        let e = security(&local, None, &pod, &with_file("nope")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidInput);
+        assert!(
+            e.what.contains("/var/lib/kubelet/seccomp/p.json"),
+            "{}",
+            e.what
+        );
+        assert_eq!(
+            security(&local, None, &pod, &none_found).unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        let privileged_local = pb::LinuxContainerSecurityContext {
+            privileged: true,
+            ..local.clone()
+        };
+        let s = security(
+            &privileged_local,
+            None,
+            &pod,
+            &with_file(r#"{"defaultAction":"SCMP_ACT_ALLOW"}"#),
+        )
+        .unwrap();
+        assert_eq!(s.seccomp_profile, None);
         let privileged = pb::LinuxContainerSecurityContext {
             privileged: true,
             masked_paths: vec!["/proc/kcore".into()],
             ..Default::default()
         };
-        assert_eq!(security(&privileged, None).unwrap().masked_paths, None);
+        assert_eq!(
+            security(&privileged, None, &pod, &none_found)
+                .unwrap()
+                .masked_paths,
+            None
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn apparmor_profiles_follow_the_host() {
+        use pb::security_profile::ProfileType::{self, Localhost, Oci, RuntimeDefault, Unconfined};
+        /// What the container asks for: the field, the deprecated string, or nothing.
+        enum Ask {
+            Field(ProfileType, &'static str),
+            Old(&'static str),
+            Nothing,
+        }
+        use Ask::{Field, Nothing, Old};
+        let map = |ask: &Ask, apparmor: bool, privileged: bool| {
+            let mut sc = pb::LinuxContainerSecurityContext {
+                privileged,
+                ..Default::default()
+            };
+            match ask {
+                Field(t, r) => {
+                    sc.apparmor = Some(pb::SecurityProfile {
+                        profile_type: *t as i32,
+                        localhost_ref: r.to_string(),
+                        ..Default::default()
+                    })
+                }
+                Old(s) => sc.apparmor_profile = s.to_string(),
+                Nothing => {}
+            }
+            let found = Found {
+                apparmor,
+                ..Default::default()
+            };
+            security(&sc, None, &PodView::default(), &found)
+                .map(|s| s.apparmor_profile)
+                .map_err(|e| e.kind)
+        };
+        let def = Ok(Some("podbag-default".to_string()));
+        let web = Ok(Some("web".to_string()));
+        type Row = (
+            Ask,
+            bool,
+            bool,
+            std::result::Result<Option<String>, ErrorKind>,
+        );
+        let rows: Vec<Row> = vec![
+            // AppArmor on: the default profile unless the container asks otherwise.
+            (Nothing, true, false, def.clone()),
+            (Old(""), true, false, def.clone()),
+            (Old("runtime/default"), true, false, def.clone()),
+            (Field(RuntimeDefault, ""), true, false, def.clone()),
+            (Field(Unconfined, ""), true, false, Ok(None)),
+            (Old("unconfined"), true, false, Ok(None)),
+            (Field(Localhost, "web"), true, false, web.clone()),
+            (Field(Localhost, "localhost/web"), true, false, web.clone()),
+            (Old("localhost/web"), true, false, web.clone()),
+            (
+                Field(Localhost, ""),
+                true,
+                false,
+                Err(ErrorKind::InvalidInput),
+            ),
+            (Field(Oci, ""), true, false, Err(ErrorKind::InvalidInput)),
+            (Old("bogus"), true, false, Err(ErrorKind::InvalidInput)),
+            // Privileged: no profile, unless one is named (as containerd).
+            (Nothing, true, true, Ok(None)),
+            (Field(RuntimeDefault, ""), true, true, Ok(None)),
+            (Field(Unconfined, ""), true, true, Ok(None)),
+            (Field(Localhost, "web"), true, true, web.clone()),
+            // AppArmor off: nothing asked runs without it; a profile asked for is refused.
+            (Nothing, false, false, Ok(None)),
+            (Old(""), false, false, Ok(None)),
+            (Field(Unconfined, ""), false, false, Ok(None)),
+            (Nothing, false, true, Ok(None)),
+            (
+                Field(RuntimeDefault, ""),
+                false,
+                false,
+                Err(ErrorKind::Unsupported),
+            ),
+            (
+                Old("runtime/default"),
+                false,
+                false,
+                Err(ErrorKind::Unsupported),
+            ),
+            (
+                Field(Localhost, "web"),
+                false,
+                false,
+                Err(ErrorKind::Unsupported),
+            ),
+            (
+                Field(RuntimeDefault, ""),
+                false,
+                true,
+                Err(ErrorKind::Unsupported),
+            ),
+        ];
+        for (i, (ask, apparmor, privileged, expected)) in rows.iter().enumerate() {
+            assert_eq!(&map(ask, *apparmor, *privileged), expected, "row {i}");
+        }
+    }
+
+    #[test]
+    fn selinux_labels_apply_only_where_selinux_is_on() {
+        let map = |selinux: bool,
+                   privileged: bool,
+                   level: Option<&str>,
+                   options: Option<pb::SeLinuxOption>| {
+            let sc = pb::LinuxContainerSecurityContext {
+                privileged,
+                selinux_options: options,
+                ..Default::default()
+            };
+            let pod = PodView {
+                selinux_level: level.map(str::to_string),
+                ..Default::default()
+            };
+            let found = Found {
+                selinux,
+                ..Default::default()
+            };
+            let s = security(&sc, None, &pod, &found).unwrap();
+            (s.selinux_label, s.mount_label)
+        };
+        let labels = |process: &str, file: &str| (Some(process.into()), Some(file.into()));
+        assert_eq!(map(false, false, Some("s0:c1,c2"), None), (None, None));
+        assert_eq!(
+            map(true, false, Some("s0:c1,c2"), None),
+            labels(
+                "system_u:system_r:container_t:s0:c1,c2",
+                "system_u:object_r:container_file_t:s0:c1,c2"
+            )
+        );
+        let own_level = pb::SeLinuxOption {
+            level: "s0:c5,c6".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            map(true, false, Some("s0:c1,c2"), Some(own_level)),
+            labels(
+                "system_u:system_r:container_t:s0:c5,c6",
+                "system_u:object_r:container_file_t:s0:c5,c6"
+            )
+        );
+        let spc = pb::SeLinuxOption {
+            r#type: "spc_t".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            map(true, false, Some("s0:c1,c2"), Some(spc)),
+            labels(
+                "system_u:system_r:spc_t:s0:c1,c2",
+                "system_u:object_r:container_file_t:s0:c1,c2"
+            )
+        );
+        assert_eq!(map(true, true, Some("s0:c1,c2"), None), (None, None));
+        // A pod made by an older podbag has no level: its containers stay unlabelled.
+        assert_eq!(map(true, false, None, None), (None, None));
+    }
+
+    #[test]
+    fn pod_levels_come_from_the_pod_or_are_random() {
+        let seq = |v: Vec<u32>| {
+            let mut i = v.into_iter();
+            move || i.next().unwrap()
+        };
+        let own = pb::SeLinuxOption {
+            level: "s0:c9,c10".into(),
+            ..Default::default()
+        };
+        assert_eq!(pod_selinux_level(Some(&own), &[], seq(vec![])), "s0:c9,c10");
+        assert_eq!(pod_selinux_level(None, &[], seq(vec![4, 2])), "s0:c2,c4");
+        let empty = pb::SeLinuxOption::default();
+        assert_eq!(
+            pod_selinux_level(Some(&empty), &["s0:c2,c4".into()], seq(vec![4, 2, 8, 9])),
+            "s0:c8,c9"
+        );
     }
 
     #[test]
@@ -828,6 +1312,7 @@ mod tests {
             files: "/var/lib/podbag/cri/sandboxes/p".into(),
             shm: Some("/run/podbag/cri/ns/p/shm".into()),
             labels: BTreeMap::new(),
+            selinux_level: None,
         }
     }
 
@@ -1165,6 +1650,7 @@ mod tests {
             pb::NamespaceMode::Target,
             &Found {
                 target_pid_ns: Some("/proc/9/ns/pid".into()),
+                ..Default::default()
             },
         )
         .unwrap();

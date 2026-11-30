@@ -12,6 +12,14 @@
   path. The host path must be on a shared mount, as with containerd and CRI-O.
 - Mount images as volumes in pods (`volumes[].image`), with or without `subPath`. The
   mount is read-only and noexec, and podbag keeps the image while a container uses it.
+- Run containers with seccomp profiles from files on the node (`Localhost`), in the OCI
+  or the Docker format. Commands that `kubectl exec` starts get the same profile.
+- Confine containers with AppArmor where it is enabled: `podbag-default` for
+  `RuntimeDefault` and for containers without a profile (podbag loads it), or a profile
+  loaded on the node (`Localhost`).
+- Label containers and the commands exec'd in them for SELinux where it is enabled:
+  `container_t` with categories of the pod's own, and `container_file_t` on their files,
+  and relabel the volumes the kubelet asks to relabel.
 
 ## v0.4.1 (2026-11-30)
 

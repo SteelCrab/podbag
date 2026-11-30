@@ -189,6 +189,40 @@ fn create(setup: &Setup, pod: &str, pod_json: &Path, config: serde_json::Value) 
     )
 }
 
+/// Run a pod (`name`, `uid` "<name>-1") and a container in it with `linux` settings and
+/// `command`: the pod and the container, or the error output of the step that failed.
+fn run_container(
+    setup: &Setup,
+    name: &str,
+    linux: serde_json::Value,
+    command: &[&str],
+) -> Result<(String, String), String> {
+    let (pod, pod_json) = pod_with(setup, &format!("{name}-1"), |c| {
+        c["metadata"]["name"] = name.into();
+    });
+    let step = |out: Output| {
+        if out.status.success() {
+            Ok(stdout(&out))
+        } else {
+            Err(format!("{}\n{}", stdout(&out), stderr(&out)))
+        }
+    };
+    let ctr = step(create(
+        setup,
+        &pod,
+        &pod_json,
+        serde_json::json!({
+            "metadata": {"name": "c"},
+            "image": {"image": setup.image},
+            "command": command,
+            "linux": linux,
+            "log_path": format!("{name}/0.log")
+        }),
+    ))?;
+    step(crictl(&setup.serve.socket, &["start", &ctr]))?;
+    Ok((pod, ctr))
+}
+
 /// Push and pull an image for image mounts: `data/hello.txt`, an executable
 /// `data/run.sh`, and a link `link` to `/data`. Returns its reference.
 fn volume_image(setup: &Setup) -> String {
@@ -780,4 +814,205 @@ fn crictl_mixes_a_bidirectional_bind_and_an_image_mount() {
     ok(&crictl(&socket, &["rm", &ctr]));
     drop(setup);
     drop(host);
+}
+
+#[test]
+fn crictl_applies_a_localhost_seccomp_profile() {
+    if !ready() {
+        return;
+    }
+    let setup = start();
+    let (socket, dir) = (setup.serve.socket.clone(), setup.dir.clone());
+    let deny_mkdir = dir.join("deny-mkdir.json");
+    std::fs::write(
+        &deny_mkdir,
+        r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+    )
+    .unwrap();
+    let localhost = |path: &Path| serde_json::json!({"profile_type": 2, "localhost_ref": path.display().to_string()});
+    let sleeper = ["sh", "-c", "mkdir /tmp/a 2>&1; exec sleep 300"];
+    let (_, ctr) = run_container(
+        &setup,
+        "seccomp-a",
+        serde_json::json!({"security_context": {"seccomp": localhost(&deny_mkdir)}}),
+        &sleeper,
+    )
+    .unwrap();
+    let mut logs = String::new();
+    for _ in 0..50 {
+        logs = stdout(&crictl(&socket, &["logs", &ctr]));
+        if logs.contains("Operation not permitted") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(logs.contains("Operation not permitted"), "{logs}");
+    let denied = crictl(&socket, &["exec", "-s", &ctr, "mkdir", "/tmp/b"]);
+    assert!(!denied.status.success());
+    assert!(
+        format!("{}{}", stdout(&denied), stderr(&denied)).contains("Operation not permitted"),
+        "{}",
+        stderr(&denied)
+    );
+    ok(&crictl(&socket, &["exec", "-s", &ctr, "touch", "/tmp/c"]));
+    // Streamed, and on a terminal (as `kubectl exec` and `kubectl exec -it` run them).
+    let streamed = crictl(&socket, &["exec", &ctr, "mkdir", "/tmp/d"]);
+    assert!(!streamed.status.success());
+    assert!(
+        format!("{}{}", stdout(&streamed), stderr(&streamed)).contains("Operation not permitted"),
+        "{}",
+        stderr(&streamed)
+    );
+    let (mut exec, mut term) = on_terminal(
+        crictl_command(&socket, &["exec", "-it", &ctr, "sh"]),
+        30,
+        100,
+    );
+    term.write_all(b"mkdir /tmp/e || echo denied-$((6*7))\r")
+        .unwrap();
+    let seen = read_until(&mut term, "denied-42", Duration::from_secs(10));
+    assert!(seen.contains("Operation not permitted"), "{seen:?}");
+    term.write_all(b"exit\r").unwrap();
+    assert_eq!(
+        wait_with_timeout(&mut exec, Duration::from_secs(10)),
+        Some(0)
+    );
+
+    // Without no_new_privs the profile applies before the user switch, as with runc.
+    let deny_switch = dir.join("deny-switch.json");
+    std::fs::write(
+        &deny_switch,
+        r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["setresuid","setresgid","setgroups"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+    )
+    .unwrap();
+    let as_user = |no_new_privs: bool| {
+        serde_json::json!({"security_context": {
+            "seccomp": localhost(&deny_switch),
+            "run_as_user": {"value": 1000},
+            "no_new_privs": no_new_privs,
+        }})
+    };
+    let err = run_container(&setup, "seccomp-b", as_user(false), &["sleep", "300"]).unwrap_err();
+    assert!(
+        err.contains("seccomp profile") && err.contains("setresuid"),
+        "{err}"
+    );
+    run_container(&setup, "seccomp-c", as_user(true), &["sleep", "300"]).unwrap();
+
+    let err = run_container(
+        &setup,
+        "seccomp-d",
+        serde_json::json!({"security_context": {"seccomp": localhost(Path::new("/nonexistent.json"))}}),
+        &["sleep", "300"],
+    )
+    .unwrap_err();
+    assert!(err.contains("cannot read the seccomp profile"), "{err}");
+    drop(setup);
+}
+
+#[test]
+fn crictl_applies_apparmor_profiles() {
+    if !ready() {
+        return;
+    }
+    let enabled = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+        .is_ok_and(|v| v.starts_with('Y'));
+    if !enabled {
+        eprintln!("skipped: AppArmor is off");
+        return;
+    }
+    let setup = start();
+    let (socket, dir) = (setup.serve.socket.clone(), setup.dir.clone());
+
+    /// A loaded test profile, unloaded at the end, also on failure.
+    struct Loaded(std::path::PathBuf);
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            let _ = Command::new("sudo")
+                .args(["-n", "apparmor_parser", "-R"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+    let file = dir.join("podbag-test-deny-tmp");
+    std::fs::write(
+        &file,
+        "profile podbag-test-deny-tmp flags=(attach_disconnected) {\n  file,\n  signal,\n  \
+         capability,\n  network,\n  umount,\n  deny /tmp/** w,\n}\n",
+    )
+    .unwrap();
+    let loaded = Command::new("sudo")
+        .args(["-n", "apparmor_parser", "-r"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(loaded.success());
+    let _loaded = Loaded(file);
+
+    let looping = [
+        "sh",
+        "-c",
+        "trap \"exit 0\" TERM; while :; do sleep 1; done",
+    ];
+    let apparmor = |t: i32, r: &str| serde_json::json!({"security_context": {"apparmor": {"profile_type": t, "localhost_ref": r}}});
+    let label = |ctr: &str, file: &str| ok(&crictl(&socket, &["exec", "-s", ctr, "cat", file]));
+    // Without a profile of its own, a container keeps podbag's label: `unconfined`, or a
+    // profile in unconfined mode (`podbag-dev (unconfined)` in the test VM).
+    let unconfined = |l: String| l == "unconfined" || l.ends_with(" (unconfined)");
+    let stops_at_once = |ctr: &str| {
+        let start = std::time::Instant::now();
+        ok(&crictl(&socket, &["stop", "-t", "20", ctr]));
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    };
+
+    let (_, ctr) = run_container(&setup, "aa-default", serde_json::json!({}), &looping).unwrap();
+    assert_eq!(
+        label(&ctr, "/proc/1/attr/current"),
+        "podbag-default (enforce)"
+    );
+    assert_eq!(
+        label(&ctr, "/proc/self/attr/current"),
+        "podbag-default (enforce)"
+    );
+    stops_at_once(&ctr);
+
+    let (_, ctr) = run_container(
+        &setup,
+        "aa-local",
+        apparmor(2, "podbag-test-deny-tmp"),
+        &looping,
+    )
+    .unwrap();
+    let denied = crictl(&socket, &["exec", "-s", &ctr, "touch", "/tmp/x"]);
+    assert!(!denied.status.success());
+    assert!(
+        format!("{}{}", stdout(&denied), stderr(&denied)).contains("Permission denied"),
+        "{}",
+        stderr(&denied)
+    );
+    stops_at_once(&ctr);
+
+    let (_, ctr) = run_container(&setup, "aa-none", apparmor(1, ""), &looping).unwrap();
+    assert!(unconfined(label(&ctr, "/proc/1/attr/current")));
+
+    // Privileged containers run without AppArmor unless they name a profile.
+    let (_, ctr) = run_container(
+        &setup,
+        "aa-privileged",
+        serde_json::json!({"security_context": {"privileged": true}}),
+        &looping,
+    )
+    .unwrap();
+    assert!(unconfined(label(&ctr, "/proc/1/attr/current")));
+
+    let err = run_container(
+        &setup,
+        "aa-missing",
+        apparmor(2, "podbag-test-missing"),
+        &looping,
+    )
+    .unwrap_err();
+    assert!(err.contains("is not loaded"), "{err}");
+    drop(setup);
 }

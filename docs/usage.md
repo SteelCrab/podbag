@@ -2152,7 +2152,7 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - The reason `OOMKilled` when a container ran out of memory.
 - Statistics of containers and pods, from their cgroups (`crictl stats`, `crictl statsp`).
 - Security: users and groups, a read-only root, privileged containers, capabilities,
-  `allowPrivilegeEscalation: false`, the default seccomp filter, masked and read-only
+  `allowPrivilegeEscalation: false`, seccomp profiles (see below), masked and read-only
   paths, kernel settings (sysctls), devices.
 - Mounts, with host-to-container and bidirectional propagation.
 - A `Bidirectional` mount needs a host path on a shared mount (`findmnt -o PROPAGATION`).
@@ -2164,10 +2164,55 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - An image that an image volume uses stays until its container is removed.
 - Container events (GetContainerEvents).
 
+### Security profiles
+
+- `RuntimeDefault` seccomp is podbag's default filter. No profile means no filter, as with
+  containerd.
+- A `Localhost` seccomp profile is a JSON file on the node, in the OCI or the Docker
+  format. podbag reads it when it creates the container.
+- The rules apply to the node's CPU type. Calls of other CPU types (32-bit calls on
+  x86_64) fail with `ENOSYS`.
+- Unknown system call names are skipped, as with runc.
+- A rule without argument conditions wins over the rules with conditions for the same
+  call, as with runc and crun.
+- `errnoRet` values above 4095 are refused.
+- In a profile that denies by default, calls newer than the newest call it names fail
+  with `ENOSYS`, as with runc.
+- With `allowPrivilegeEscalation: false`, the profile starts just before the command.
+  Without it, it starts before podbag switches to the container user, as with runc. Then
+  the profile must allow `setgroups`, `setresgid` and `setresuid` too.
+- Commands that `kubectl exec` starts get the same profile.
+- Where AppArmor is on, a container runs under `podbag-default` when it asks for
+  `RuntimeDefault` or for nothing. The profile is like Docker's `docker-default`.
+- podbag loads `podbag-default` with `apparmor_parser` when `podbag cri serve` creates its
+  first container.
+- A `Localhost` AppArmor profile must be loaded on the node already.
+- Privileged containers run without AppArmor, unless they name a `Localhost` profile.
+- Where AppArmor is off, or `apparmor_parser` is not installed, a container that asks for
+  no profile runs without it. A container that asks for `RuntimeDefault` or a `Localhost`
+  profile is refused, as with containerd.
+- Where SELinux is on, a container runs as `system_u:system_r:container_t:s0:cX,cY`.
+- Each pod gets its own random pair of categories (`cX,cY`). Its containers share it.
+- `seLinuxOptions` change the user, the role, the type and the level.
+- The container's root filesystem, `/dev`, `/dev/pts`, `/dev/mqueue` and the pod's
+  `/dev/shm` get the file label `system_u:object_r:container_file_t` with the same level.
+- The image's files get the label `container_ro_file_t`: containers may read them, as
+  with containerd and Podman.
+- It needs the container-selinux policy.
+- Volumes that the kubelet asks to relabel get the container's file label, with every
+  file in them.
+- Other host paths keep the host's labels, `Bidirectional` ones too, as with containerd.
+- Image volumes from composefs images get the container's file label, like the root
+  filesystem. The files of their images get `container_ro_file_t`.
+- System folders such as `/`, `/etc`, `/usr` and `/var/lib` are never relabeled: such a
+  mount is refused.
+- Where SELinux is off, the labels are ignored, as with containerd.
+
 ### What does not work
 
 - User namespaces for pods (`hostUsers: false`).
-- SELinux labels, AppArmor profiles, and seccomp profiles from files (`Localhost`).
+- seccomp profiles that need a seccomp agent (`SCMP_ACT_NOTIFY`), and the `OCI` seccomp
+  profile type.
 - Checkpoints, runtime classes other than the default one.
 
 ## macOS

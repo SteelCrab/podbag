@@ -2,6 +2,7 @@
 //! after it entered the container's root and before it becomes the container user.
 
 use super::init::os_error;
+use crate::seccomp::Program;
 use crate::spec::Security;
 use crate::{Error, ErrorKind, Result};
 
@@ -22,7 +23,11 @@ fn set_oom_score(wanted: Option<i32>) {
 /// Shrink the capability bounding set to the container's set, turn on no_new_privs when
 /// asked, and install the seccomp filter unless it is off. Runs as root of the container,
 /// which holds CAP_SETPCAP and CAP_SYS_ADMIN (seccomp needs one of that or no_new_privs).
-pub(super) fn apply(sec: &Security) -> Result<()> {
+///
+/// As with runc, with no_new_privs the filter starts right before `execve`: the result is
+/// that filter, for the caller to install with [`install_seccomp`]. Without it, the filter
+/// starts here, before the switch to the container user, and the result is `None`.
+pub(super) fn apply(sec: &Security) -> Result<Option<Program>> {
     set_oom_score(sec.oom_score_adj);
     // Privileged: every capability the kernel has, whatever else was asked.
     let keep = if sec.privileged {
@@ -59,10 +64,57 @@ pub(super) fn apply(sec: &Security) -> Result<()> {
             ));
         }
     }
-    if sec.seccomp && !sec.privileged {
-        install_seccomp(keep)?;
+    match filter(sec, keep)? {
+        Some(program) if !sec.no_new_privileges => {
+            install_seccomp(&program)?;
+            Ok(None)
+        }
+        late => Ok(late),
     }
-    Ok(())
+}
+
+/// The seccomp filter of a container that keeps the capabilities `keep`: its profile, or
+/// the default filter; `None` when seccomp is off or the container is privileged.
+pub(crate) fn filter(sec: &Security, keep: u64) -> Result<Option<Program>> {
+    if !sec.seccomp || sec.privileged {
+        return Ok(None);
+    }
+    let arch = crate::seccomp::native().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            "cannot apply the seccomp filter",
+            "podbag has no filter for this CPU type",
+            "run with --security-opt seccomp=unconfined",
+        )
+    })?;
+    Ok(Some(match &sec.seccomp_profile {
+        Some(profile) => crate::seccomp::profile::compile(profile, arch, keep, kernel())?,
+        None => Program {
+            insns: crate::seccomp::deny_filter(arch, keep),
+            flags: 0,
+        },
+    }))
+}
+
+/// The running kernel's version; (0, 0) when it cannot be read.
+fn kernel() -> (u32, u32) {
+    crate::envcheck::parse_kernel(&rustix::system::uname().release().to_string_lossy())
+        .unwrap_or((0, 0))
+}
+
+/// Explain a failed switch to the container user when a seccomp profile that starts
+/// before it may have refused the calls.
+pub(super) fn after_seccomp(sec: &Security, e: Error) -> Error {
+    if sec.seccomp_profile.is_none() || sec.no_new_privileges || sec.privileged {
+        return e;
+    }
+    Error {
+        why: format!("the seccomp profile refused it: {}", e.why),
+        next: "the seccomp profile applies before podbag switches to the container user (as with runc): \
+               allow setgroups, setresgid and setresuid in it, or set allowPrivilegeEscalation: false"
+            .into(),
+        ..e
+    }
 }
 
 /// Empty the ambient and inheritable sets. The bounding set does not limit them, and for
@@ -122,16 +174,8 @@ fn clear_inherited_capabilities() -> Result<()> {
     Ok(())
 }
 
-fn install_seccomp(caps: u64) -> Result<()> {
-    let arch = crate::seccomp::native().ok_or_else(|| {
-        Error::new(
-            ErrorKind::Unsupported,
-            "cannot apply the seccomp filter",
-            "podbag has no filter for this CPU type",
-            "run with --security-opt seccomp=unconfined",
-        )
-    })?;
-    let program = crate::seccomp::deny_filter(arch, caps);
+/// Install `program` for this process with `seccomp(2)`.
+pub(super) fn install_seccomp(program: &Program) -> Result<()> {
     /// `struct sock_fprog`.
     #[repr(C)]
     struct Fprog {
@@ -139,8 +183,8 @@ fn install_seccomp(caps: u64) -> Result<()> {
         filter: *const crate::seccomp::Insn,
     }
     let fprog = Fprog {
-        len: program.len() as libc::c_ushort,
-        filter: program.as_ptr(),
+        len: program.insns.len() as libc::c_ushort,
+        filter: program.insns.as_ptr(),
     };
     const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
     // SAFETY: fprog points to `program`, which outlives the call; the kernel copies it.
@@ -148,7 +192,7 @@ fn install_seccomp(caps: u64) -> Result<()> {
         libc::syscall(
             libc::SYS_seccomp,
             SECCOMP_SET_MODE_FILTER,
-            0 as libc::c_ulong,
+            program.flags as libc::c_ulong,
             &fprog as *const Fprog,
         )
     };
@@ -160,4 +204,56 @@ fn install_seccomp(caps: u64) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::seccomp::{Arch, native, profile};
+
+    /// A profile that allows every call of `arch` but `mkdir`/`mkdirat` (EPERM), and
+    /// `personality` only with one argument value.
+    fn big_profile(arch: Arch) -> profile::Profile {
+        let names: Vec<String> = crate::seccomp::syscall_table(arch)
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .filter(|n| !["mkdir", "mkdirat", "personality"].contains(&n.as_str()))
+            .collect();
+        profile::parse(&format!(
+            r#"{{"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":38,"syscalls":[
+                {{"names":{},"action":"SCMP_ACT_ALLOW"}},
+                {{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}},
+                {{"names":["personality"],"action":"SCMP_ACT_ALLOW",
+                  "args":[{{"index":0,"value":4294967295,"op":"SCMP_CMP_EQ"}}]}}]}}"#,
+            serde_json::to_string(&names).unwrap()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn compiled_profiles_load_in_the_kernel() {
+        let arch = native().unwrap();
+        let program =
+            profile::compile(&big_profile(arch), arch, crate::caps::DEFAULT, (6, 8)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = std::ffi::CString::new(dir.path().join("d").to_str().unwrap()).unwrap();
+        // SAFETY: the child only makes system calls and exits; it allocates nothing.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: integer prctl; the install reads `program`, built before fork.
+            let ok = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                    && super::install_seccomp(&program).is_ok()
+                    && libc::mkdir(target.as_ptr(), 0o755) != 0
+                    && *libc::__errno_location() == libc::EPERM
+                    && libc::getpid() > 0
+            };
+            // SAFETY: _exit ends the child without running the parent's destructors.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "the child failed");
+    }
 }

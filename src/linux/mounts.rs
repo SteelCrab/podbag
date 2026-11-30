@@ -18,11 +18,14 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 /// Make every mount under `root` (the container's root, not yet entered), parents first.
+/// `label` is the container's SELinux file label, for the mounts podbag makes (image
+/// mounts of composefs images); binds keep the labels of their files.
 pub(super) fn mount_all(
     rootless: bool,
     root: &Path,
     mounts: &[Mount],
     detached: &Detached,
+    label: Option<&str>,
 ) -> Result<()> {
     if mounts.is_empty() {
         return Ok(());
@@ -37,7 +40,7 @@ pub(super) fn mount_all(
     let mut ordered: Vec<&Mount> = mounts.iter().collect();
     ordered.sort_by_key(|m| m.target.split('/').filter(|p| !p.is_empty()).count());
     for m in ordered {
-        mount_one(root_fd.as_fd(), m, shares.as_deref(), detached).map_err(|e| {
+        mount_one(root_fd.as_fd(), m, shares.as_deref(), detached, label).map_err(|e| {
             super::userns_denial(rootless, Some(&e), None).unwrap_or_else(|| fail(&m.target, e))
         })?;
     }
@@ -49,6 +52,7 @@ fn mount_one(
     m: &Mount,
     shares: Option<&[std::path::PathBuf]>,
     detached: &Detached,
+    label: Option<&str>,
 ) -> std::io::Result<()> {
     match &m.source {
         MountSource::Bind {
@@ -108,7 +112,15 @@ fn mount_one(
             stage,
             sub_path,
             ..
-        } => image(root, &m.target, lower, data.as_deref(), stage, sub_path),
+        } => image(
+            root,
+            &m.target,
+            lower,
+            data.as_deref(),
+            stage,
+            sub_path,
+            label,
+        ),
     }
 }
 
@@ -118,7 +130,9 @@ const IMAGE_ATTRS: u64 =
 
 /// An image mount: `sub_path` of the image at the target. A hard-link tree (`data` None)
 /// is the image root itself. EROFS metadata needs an overlay with the object store, which
-/// is mounted at `stage` for a moment (in this private mount namespace) and cloned.
+/// is mounted at `stage` for a moment (in this private mount namespace) and cloned. That
+/// overlay gets the SELinux file `label`, like the container's root; a tree's files keep
+/// the image label `Store::label_image_files` gave them.
 fn image(
     root: BorrowedFd<'_>,
     target: &str,
@@ -126,11 +140,12 @@ fn image(
     data: Option<&str>,
     stage: &str,
     sub_path: &str,
+    label: Option<&str>,
 ) -> std::io::Result<()> {
     let Some(data) = data else {
         return attach_image(root, target, Path::new(lower), sub_path);
     };
-    let options = std::ffi::CString::new(super::rootfs::image_overlay_options(lower, data))?;
+    let options = std::ffi::CString::new(super::rootfs::image_overlay_options(lower, data, label))?;
     rustix::mount::mount(
         "overlay",
         stage,
