@@ -18,7 +18,7 @@ pub(super) fn child_main(
     status_write: OwnedFd,
     stdio: super::spawn::ContainerStdio,
     joins: &super::spawn::Joins,
-    nfs: &super::mounts::NfsMounts,
+    detached: &super::mounts::Detached,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> ! {
     let mut sync = File::from(sync_read);
@@ -36,9 +36,17 @@ pub(super) fn child_main(
     } else {
         Ok(())
     };
-    let error = match early
-        .and_then(|()| setup_and_exec(spec, rootless, status_fd, stdio.tty_socket, joins, nfs, gpu))
-    {
+    let error = match early.and_then(|()| {
+        setup_and_exec(
+            spec,
+            rootless,
+            status_fd,
+            stdio.tty_socket,
+            joins,
+            detached,
+            gpu,
+        )
+    }) {
         Err(e) => e,
         Ok(never) => match never {},
     };
@@ -83,7 +91,7 @@ fn setup_and_exec(
     status_fd: i32,
     tty_socket: Option<i32>,
     joins: &super::spawn::Joins,
-    nfs: &super::mounts::NfsMounts,
+    detached: &super::mounts::Detached,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> Result<Infallible> {
     // First, while the host's files are in view: the pod's namespaces.
@@ -122,7 +130,7 @@ fn setup_and_exec(
         spec.network != crate::network::NetworkMode::Host,
         rootless,
         &spec.security,
-        nfs,
+        detached,
         gpu,
     )?;
     if let Some(sock) = tty_socket {

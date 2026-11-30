@@ -7,6 +7,9 @@
 - `kubectl attach -it`, `kubectl run -it` and `crictl attach -it` work with containers
   that have a terminal (`tty: true`). Input and size changes reach the terminal, and its
   output comes as it is written. Leaving the session keeps the container running.
+- Mounts with `mountPropagation: Bidirectional` work. A mount that a privileged container
+  makes below such a mount appears on the host and in other pods that mount the same host
+  path. The host path must be on a shared mount, as with containerd and CRI-O.
 
 ## v0.4.1 (2026-11-30)
 

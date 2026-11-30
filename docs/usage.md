@@ -2154,14 +2154,17 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - Security: users and groups, a read-only root, privileged containers, capabilities,
   `allowPrivilegeEscalation: false`, the default seccomp filter, masked and read-only
   paths, kernel settings (sysctls), devices.
-- Mounts, with host-to-container propagation.
+- Mounts, with host-to-container and bidirectional propagation.
+- A `Bidirectional` mount needs a host path on a shared mount (`findmnt -o PROPAGATION`).
+  The kubelet's folder is shared. podbag does not change the host's mounts.
+- A mount that a container makes below a `Bidirectional` mount stays on the host after the
+  container stops, as with runc.
 - Container events (GetContainerEvents).
 
 ### What does not work
 
 - User namespaces for pods (`hostUsers: false`).
 - SELinux labels, AppArmor profiles, and seccomp profiles from files (`Localhost`).
-- Mounts that propagate from the container back to the host (`Bidirectional`).
 - Image volumes, checkpoints, runtime classes other than the default one.
 
 ## macOS

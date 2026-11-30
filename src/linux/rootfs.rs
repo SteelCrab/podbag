@@ -15,13 +15,15 @@ pub(super) fn enter_rootfs(
     own_netns: bool,
     rootless: bool,
     security: &crate::spec::Security,
-    nfs: &super::mounts::NfsMounts,
+    detached: &super::mounts::Detached,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> Result<()> {
     let privileged = security.privileged;
     // Mounts of the host reach the container only through a mount that asks for them:
     // then the copies of the host's mounts stay slaves (they receive, never send), as with
-    // runc's rslave. New mounts made here are private either way.
+    // runc's rslave. A Bidirectional mount is the exception: it is a peer copy taken before
+    // the container was cloned (`prepare_detached`), so it sends as well as receives. New
+    // mounts made here are private either way.
     let receive = mounts.iter().any(|m| {
         matches!(&m.source, crate::volume::MountSource::Bind { propagation, .. } if !propagation.is_private())
     });
@@ -201,11 +203,11 @@ pub(super) fn enter_rootfs(
         )?;
     }
     if let Some(gpu) = gpu {
-        super::mounts::mount_all(rootless, rootfs, &gpu.mounts, nfs)?;
+        super::mounts::mount_all(rootless, rootfs, &gpu.mounts, detached)?;
         gpu.run_hooks(rootfs)?;
     }
     // The container's own mounts come last, as with runc, so they may cover /dev/shm.
-    super::mounts::mount_all(rootless, rootfs, mounts, nfs)?;
+    super::mounts::mount_all(rootless, rootfs, mounts, detached)?;
     // Other kernel paths a caller listed.
     mask(rootless, rootfs, &masked, "")?;
     for rel in read_only
@@ -376,14 +378,10 @@ pub(super) fn enter_files(spec: &crate::spec::ContainerSpec, rootless: bool) -> 
         .mounts
         .iter()
         .filter(|m| !matches!(m.source, crate::volume::MountSource::Tmpfs { .. }))
-        .map(|m| crate::volume::Mount {
-            // A new volume is filled with the image's files at the first start.
-            copy_up: false,
-            ..m.clone()
-        })
+        .map(for_copy)
         .collect();
-    let nfs = super::mounts::prepare_nfs(rootless, &lasting)?;
-    super::mounts::mount_all(rootless, rootfs, &lasting, &nfs)?;
+    let detached = super::mounts::prepare_detached(rootless, &lasting)?;
+    super::mounts::mount_all(rootless, rootfs, &lasting, &detached)?;
     step(
         rootless,
         "enter the root filesystem",
@@ -391,6 +389,27 @@ pub(super) fn enter_files(spec: &crate::spec::ContainerSpec, rootless: bool) -> 
     )?;
     step(rootless, "make it the root", rustix::process::chroot("."))?;
     step(rootless, "enter the root", rustix::process::chdir("/"))
+}
+
+/// A mount as a file copy into a stopped container makes it. A new volume is filled with
+/// the image's files at the first start, not here. A copy needs no propagation, so a bind
+/// becomes private (a Bidirectional bind would need a shared host mount).
+fn for_copy(m: &crate::volume::Mount) -> crate::volume::Mount {
+    let source = match &m.source {
+        crate::volume::MountSource::Bind {
+            path, shallow_ro, ..
+        } => crate::volume::MountSource::Bind {
+            path: path.clone(),
+            propagation: crate::volume::Propagation::Private,
+            shallow_ro: *shallow_ro,
+        },
+        other => other.clone(),
+    };
+    crate::volume::Mount {
+        source,
+        copy_up: false,
+        ..m.clone()
+    }
 }
 
 /// For reading what a container that does not run changed: in a mount namespace of this
@@ -702,5 +721,30 @@ mod tests {
             std::fs::read_to_string(merged.join("b")).map_err(|e| crate::Error::io("read", &e, ""))
         });
         seen.unwrap()
+    }
+
+    #[test]
+    fn a_copy_mounts_volumes_without_propagation() {
+        use crate::volume::{Mount, MountSource, Propagation};
+        // A Bidirectional bind and a new volume, as `podbag cp` of a stopped container sees them.
+        let copied = for_copy(&Mount {
+            source: MountSource::Bind {
+                path: "/x".into(),
+                propagation: Propagation::Bidirectional,
+                shallow_ro: true,
+            },
+            target: "/data".into(),
+            read_only: true,
+            copy_up: true,
+        });
+        assert_eq!(
+            copied.source,
+            MountSource::Bind {
+                path: "/x".into(),
+                propagation: Propagation::Private,
+                shallow_ro: true
+            }
+        );
+        assert!(copied.read_only && !copied.copy_up);
     }
 }

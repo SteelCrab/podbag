@@ -7,6 +7,7 @@ mod common;
 use common::registry::{FakeRegistry, TestImage, alpine_layer};
 use common::*;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -69,15 +70,26 @@ struct Setup {
     // Dropped in this order: the server (and its pods) before the sandbox.
     serve: Serve,
     _reg: FakeRegistry,
-    _sb: Sandbox,
-    dir: std::path::PathBuf,
+    sb: Sandbox,
+    /// The sandbox's `cri` folder: the socket, `net.d`, `logs` and configurations.
+    dir: PathBuf,
     image: String,
-    pod_json: std::path::PathBuf,
+    pod_json: PathBuf,
 }
 
 /// Start `podbag cri serve` in a new sandbox, pull an Alpine image from a fake registry,
 /// and write a pod configuration (`uid` "t-1") on the host's network.
 fn start() -> Setup {
+    start_in(Sandbox::new())
+}
+
+/// The sandbox's folder for `start_in` (the setup's `dir`).
+fn cri_dir(sb: &Sandbox) -> PathBuf {
+    sb.tmp.path().join("cri")
+}
+
+/// `start` in a sandbox of the caller's.
+fn start_in(sb: Sandbox) -> Setup {
     let reg = FakeRegistry::start(false);
     let image = format!("{}/test/cri:v1", reg.host);
     reg.push(
@@ -91,8 +103,7 @@ fn start() -> Setup {
             }),
         },
     );
-    let sb = Sandbox::new();
-    let dir = sb.tmp.path().join("cri");
+    let dir = cri_dir(&sb);
     std::fs::create_dir_all(dir.join("net.d")).unwrap();
     std::fs::create_dir_all(dir.join("logs")).unwrap();
     let socket = dir.join("cri.sock").display().to_string();
@@ -129,7 +140,7 @@ fn start() -> Setup {
     Setup {
         serve,
         _reg: reg,
-        _sb: sb,
+        sb,
         dir,
         image,
         pod_json,
@@ -138,15 +149,77 @@ fn start() -> Setup {
 
 /// Run a pod from the setup's configuration with this `uid`; its ID.
 fn pod(setup: &Setup, uid: &str) -> String {
+    pod_with(setup, uid, |_| {}).0
+}
+
+/// Run a pod from the setup's configuration with this `uid`, changed by `edit`; its ID and
+/// its configuration file (for `create`).
+fn pod_with(
+    setup: &Setup,
+    uid: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> (String, PathBuf) {
     let mut config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&setup.pod_json).unwrap()).unwrap();
     config["metadata"]["uid"] = uid.into();
+    edit(&mut config);
     let file = setup.dir.join(format!("pod-{uid}.json"));
     std::fs::write(&file, config.to_string()).unwrap();
-    ok(&crictl(
+    let id = ok(&crictl(
         &setup.serve.socket,
         &["runp", file.to_str().unwrap()],
-    ))
+    ));
+    (id, file)
+}
+
+/// `crictl create` of a container with `config` (its `metadata.name` names the file) in
+/// `pod`, run from `pod_json`; crictl's output.
+fn create(setup: &Setup, pod: &str, pod_json: &Path, config: serde_json::Value) -> Output {
+    let name = config["metadata"]["name"].as_str().unwrap();
+    let file = setup.dir.join(format!("ctr-{name}.json"));
+    std::fs::write(&file, config.to_string()).unwrap();
+    crictl(
+        &setup.serve.socket,
+        &[
+            "create",
+            pod,
+            file.to_str().unwrap(),
+            pod_json.to_str().unwrap(),
+        ],
+    )
+}
+
+/// Mounts the test made on the host, taken down (recursively, last first) when it ends.
+struct HostMounts(Vec<PathBuf>);
+
+impl Drop for HostMounts {
+    fn drop(&mut self) {
+        for path in self.0.iter().rev() {
+            let _ = Command::new("sudo")
+                .args(["-n", "umount", "-R"])
+                .arg(path)
+                .status();
+        }
+    }
+}
+
+impl HostMounts {
+    /// Bind `path` onto itself with this propagation (`--make-shared`, `--make-private`).
+    fn bind(&mut self, path: &Path, propagation: &str) {
+        let sudo = |args: &[&str]| {
+            let status = Command::new("sudo")
+                .arg("-n")
+                .args(args)
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?} {}", path.display());
+        };
+        std::fs::create_dir_all(path).unwrap();
+        sudo(&["mount", "--bind", path.to_str().unwrap()]);
+        self.0.push(path.to_path_buf());
+        sudo(&["mount", propagation]);
+    }
 }
 
 #[test]
@@ -394,4 +467,102 @@ fn crictl_attaches_to_a_terminal() {
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(stderr(&out).contains("not running"), "{}", stderr(&out));
     drop(setup);
+}
+
+/// A Bidirectional mount sends the container's mounts to the host and to a HostToContainer
+/// reader of the same path; a source that is not shared is refused at start.
+#[test]
+fn crictl_bidirectional_mounts_reach_the_host() {
+    if !ready() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let dir = cri_dir(&sb);
+    let (shared, private) = (dir.join("shared"), dir.join("private"));
+    // Dropped after the setup: the server (and its containers) go first.
+    let mut host = HostMounts(Vec::new());
+    host.bind(&shared, "--make-shared");
+    host.bind(&private, "--make-private");
+    let setup = start_in(sb);
+    let socket = setup.serve.socket.clone();
+    let (pod, pod_json) = pod_with(&setup, "bidir-1", |c| {
+        c["linux"]["security_context"]["privileged"] = true.into();
+    });
+    let start = |name: &str,
+                 host_path: &Path,
+                 propagation: u8,
+                 privileged: bool,
+                 command: &[&str]| {
+        let id = ok(&create(
+            &setup,
+            &pod,
+            &pod_json,
+            serde_json::json!({
+                "metadata": {"name": name},
+                "image": {"image": setup.image},
+                "command": command,
+                "mounts": [{"container_path": "/data", "host_path": host_path, "propagation": propagation}],
+                "linux": {"security_context": {"privileged": privileged}},
+                "log_path": format!("{name}/0.log")
+            }),
+        ));
+        (id.clone(), crictl(&socket, &["start", &id]))
+    };
+    let (reader, started) = start("reader", &shared, 1, false, &["sleep", "300"]);
+    ok(&started);
+    let (writer, started) = start(
+        "writer",
+        &shared,
+        2,
+        true,
+        &[
+            "sh",
+            "-c",
+            "mkdir -p /data/inner && mount -t tmpfs tmpfs /data/inner && echo hello >/data/inner/file && exec sleep 300",
+        ],
+    );
+    ok(&started);
+
+    let file = shared.join("inner/file");
+    let mut seen = String::new();
+    for _ in 0..50 {
+        seen = std::fs::read_to_string(&file).unwrap_or_default();
+        if seen == "hello\n" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(seen, "hello\n", "the host never saw the container's mount");
+    assert_eq!(
+        ok(&crictl(
+            &socket,
+            &["exec", "-s", &reader, "cat", "/data/inner/file"]
+        )),
+        "hello"
+    );
+    // No container's root (or anything else of its setup) reached the host.
+    let data = setup.sb.data().display().to_string();
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let leaked: Vec<&str> = info
+        .lines()
+        .filter(|l| {
+            l.contains(" - overlay ") && l.split(' ').nth(4).is_some_and(|p| p.starts_with(&data))
+        })
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+
+    let (_, started) = start("blocked", &private, 2, true, &["sleep", "300"]);
+    assert!(!started.status.success());
+    assert!(
+        stderr(&started).contains("which is not shared"),
+        "{}",
+        stderr(&started)
+    );
+
+    ok(&crictl(&socket, &["stop", "-t", "1", &writer]));
+    ok(&crictl(&socket, &["rm", &writer]));
+    // The mount stays on the host, as with runc.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello\n");
+    drop(setup);
+    drop(host);
 }
