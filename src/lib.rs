@@ -68,6 +68,9 @@ pub mod netfiles;
 #[doc(hidden)]
 pub mod netlink;
 pub mod network;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod oci;
 #[doc(hidden)]
 pub mod paths;
 pub mod restart;

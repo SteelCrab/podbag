@@ -21,6 +21,8 @@ pub struct Options {
     pub cni_conf_dir: PathBuf,
     pub cni_bin_dirs: Vec<PathBuf>,
     pub cgroup_driver: CgroupDriver,
+    /// The RuntimeClass handlers: `""` and those of `--runtime-handlers`.
+    pub handlers: super::handlers::Handlers,
 }
 
 /// The CRI runtime and image services.
@@ -134,6 +136,12 @@ impl Cri {
                     "cniBinDirs": self.options.cni_bin_dirs,
                     "cgroupDriver": format!("{:?}", self.options.cgroup_driver).to_lowercase(),
                     "cniConfig": network.as_ref().ok(),
+                    "runtimeHandlers": self
+                        .options
+                        .handlers
+                        .iter()
+                        .map(|h| h.name.as_str())
+                        .collect::<Vec<_>>(),
                 })
                 .to_string(),
             );
@@ -146,14 +154,15 @@ impl Cri {
                 ],
             }),
             info,
-            runtime_handlers: vec![pb::RuntimeHandler {
-                name: String::new(),
-                features: Some(pb::RuntimeHandlerFeatures {
-                    // Read-only mounts are recursive unless asked otherwise (mount_setattr).
-                    recursive_read_only_mounts: true,
-                    ..Default::default()
-                }),
-            }],
+            runtime_handlers: self
+                .options
+                .handlers
+                .iter()
+                .map(|h| pb::RuntimeHandler {
+                    name: h.name.clone(),
+                    features: Some(h.features()),
+                })
+                .collect(),
             features: Some(pb::RuntimeFeatures::default()),
         }
     }
@@ -210,7 +219,7 @@ impl Service for Cri {
             }
             "RuntimeService/RunPodSandbox" => call(request, |r: pb::RunPodSandboxRequest| {
                 let config = r.config.unwrap_or_default();
-                let pod_sandbox_id = self.runtime.run_pod_sandbox(config)?;
+                let pod_sandbox_id = self.runtime.run_pod_sandbox(config, &r.runtime_handler)?;
                 Ok(pb::RunPodSandboxResponse { pod_sandbox_id })
             }),
             "RuntimeService/StopPodSandbox" => call(request, |r: pb::StopPodSandboxRequest| {

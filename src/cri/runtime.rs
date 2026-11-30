@@ -76,11 +76,12 @@ impl Runtime {
 
     // ----- Pod sandboxes -----
 
-    pub fn run_pod_sandbox(&self, config: pb::PodSandboxConfig) -> Answer<String> {
+    pub fn run_pod_sandbox(&self, config: pb::PodSandboxConfig, handler: &str) -> Answer<String> {
         let meta = config.metadata.clone().unwrap_or_default();
         if meta.name.is_empty() {
             return Err(Status::new(Code::InvalidArgument, "the pod has no name"));
         }
+        self.options.handlers.find(handler).map_err(err)?;
         // One sandbox per pod and attempt.
         for other in self.records.sandbox_ids() {
             if let Ok((_, c)) = self.records.sandbox(&other)
@@ -141,6 +142,7 @@ impl Runtime {
             uts: held.uts.as_ref().map(|p| p.display().to_string()),
             shm: held.shm.as_ref().map(|p| p.display().to_string()),
             selinux_level: selinux.as_ref().map(|(level, _)| level.clone()),
+            runtime_handler: handler.to_string(),
             ..Default::default()
         };
         let undo = |s: &records::Sandbox| {
@@ -407,7 +409,7 @@ impl Runtime {
                 }),
                 labels: config.labels.clone(),
                 annotations: config.annotations.clone(),
-                runtime_handler: String::new(),
+                runtime_handler: s.runtime_handler.clone(),
             }),
             info,
             containers_statuses: Vec::new(),
@@ -436,13 +438,13 @@ impl Runtime {
                 continue;
             }
             out.push(pb::PodSandbox {
+                runtime_handler: s.runtime_handler,
                 id: s.id,
                 metadata: config.metadata,
                 state,
                 created_at: s.created,
                 labels: config.labels,
                 annotations: config.annotations,
-                runtime_handler: String::new(),
             });
         }
         Ok(out)
@@ -546,6 +548,21 @@ impl Runtime {
         };
         let id = crate::id::new_id().map_err(err)?;
         let driver = self.options.cgroup_driver;
+        let oci = self
+            .options
+            .handlers
+            .find(&sandbox.runtime_handler)
+            .map_err(|e| {
+                Status::new(
+                    Code::FailedPrecondition,
+                    format!(
+                        "pod sandbox {sandbox_id} uses runtime handler {:?}: {e}",
+                        sandbox.runtime_handler
+                    ),
+                )
+            })?
+            .oci_runtime(&self.dirs.runtime, driver, &linux.cgroup_parent, &id)
+            .map_err(err)?;
         // Without a log file from the kubelet (crictl may give none), one of its own: attach
         // reads the output from it.
         let log =
@@ -577,6 +594,7 @@ impl Runtime {
                 }
                 spec.stdin_fifo = fifo.clone();
                 spec.cri_log = Some(log.clone());
+                spec.oci = oci.clone();
                 // Compile the profile now, so that a bad one fails here, not at the start.
                 if spec.security.seccomp_profile.is_some() {
                     let keep =
@@ -925,7 +943,14 @@ impl Runtime {
         let files = mapping::resource_files(&resources);
         let st = state::reconcile(&self.dirs, &id).map_err(err)?;
         if let (RunStatus::Running, Some(path)) = (st.status, &st.cgroup) {
-            crate::cgroup::write_files(Path::new(path), &files).map_err(err)?;
+            // An OCI runtime's container: through the runtime, which keeps its own record.
+            let spec = state::read_config(&self.dirs, &id).ok();
+            match spec.as_ref().and_then(|s| Some((s, s.oci.as_ref()?))) {
+                Some((spec, rt)) => {
+                    crate::oci::run::update(&self.dirs, spec, rt, &files).map_err(err)?
+                }
+                None => crate::cgroup::write_files(Path::new(path), &files).map_err(err)?,
+            }
         }
         // The next start (and the status) use them too.
         let _ = state::change_settings(&self.dirs, &id, |spec| {
@@ -1002,6 +1027,7 @@ impl Runtime {
         };
         let (out, errs) = (read(out_r), read(err_r));
         let helper = running.helper_pid();
+        let command = running.command_pid();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(running.wait());
@@ -1010,8 +1036,12 @@ impl Runtime {
             match rx.recv_timeout(Duration::from_secs(timeout as u64)) {
                 Ok(r) => r,
                 Err(_) => {
-                    // SAFETY: kill has no memory arguments; the helper's command dies with it.
-                    unsafe { libc::kill(helper as libc::pid_t, libc::SIGKILL) };
+                    // The command first: one an OCI runtime started does not die with the
+                    // helper. (podbag's own does; its PID is gone or the same command.)
+                    for pid in command.into_iter().chain([helper]) {
+                        // SAFETY: kill has no memory arguments.
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    }
                     let _ = rx.recv();
                     let _ = (out.join(), errs.join());
                     return Err(Status::new(

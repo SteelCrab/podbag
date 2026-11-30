@@ -338,6 +338,52 @@ pub fn compile(p: &Profile, arch: Arch, caps: u64, kernel: (u32, u32)) -> Result
     Ok(Program { insns, flags })
 }
 
+/// `p` as an OCI runtime's `linux.seccomp` for `arch`, for a container that keeps the
+/// capabilities `caps` on a kernel of version `kernel`, as Docker turns its profiles into
+/// OCI ones: Docker's `includes` and `excludes` are decided here, `name` joins `names`, and
+/// the CPU types come from `architectures` or from the `archMap` entries of `arch`. The
+/// runtime compiles it. `parse` and `compile` have checked it.
+pub fn to_oci(p: &Profile, arch: Arch, caps: u64, kernel: (u32, u32)) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let (scmp, docker) = super::arch_names(arch);
+    let mut arches = p.architectures.clone();
+    for m in &p.arch_map {
+        if m.architecture == scmp || m.sub_architectures.iter().any(|a| a == scmp) {
+            arches.push(m.architecture.clone());
+            arches.extend(m.sub_architectures.iter().cloned());
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    arches.retain(|a| seen.insert(a.clone()));
+    let mut syscalls = Vec::new();
+    for rule in &p.syscalls {
+        if !applies(rule, docker, caps, kernel)? {
+            continue;
+        }
+        let single = (!rule.name.is_empty()).then_some(&rule.name);
+        let names: Vec<&String> = rule.names.iter().chain(single).collect();
+        let mut out = json!({"names": names, "action": rule.action});
+        if let Some(errno) = rule.errno_ret {
+            out["errnoRet"] = json!(errno);
+        }
+        if !rule.args.is_empty() {
+            out["args"] = json!(rule.args);
+        }
+        syscalls.push(out);
+    }
+    let mut out = json!({"defaultAction": p.default_action, "syscalls": syscalls});
+    if let Some(errno) = p.default_errno_ret {
+        out["defaultErrnoRet"] = json!(errno);
+    }
+    if !arches.is_empty() {
+        out["architectures"] = json!(arches);
+    }
+    if !p.flags.is_empty() {
+        out["flags"] = json!(p.flags);
+    }
+    Ok(out)
+}
+
 fn invalid(why: String) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
@@ -503,6 +549,58 @@ mod tests {
     }
 
     const NO_ARGS: [u64; 6] = [0; 6];
+
+    #[test]
+    fn an_oci_runtime_gets_the_rules_that_apply() {
+        let docker = p(r#"{
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "defaultErrnoRet": 1,
+            "archMap": [
+                {"architecture": "SCMP_ARCH_X86_64", "subArchitectures": ["SCMP_ARCH_X86"]},
+                {"architecture": "SCMP_ARCH_AARCH64", "subArchitectures": ["SCMP_ARCH_ARM"]}
+            ],
+            "flags": ["SECCOMP_FILTER_FLAG_LOG"],
+            "syscalls": [
+                {"names": ["read", "write"], "action": "SCMP_ACT_ALLOW"},
+                {"name": "mkdirat", "action": "SCMP_ACT_ERRNO", "errnoRet": 13},
+                {"names": ["bpf"], "action": "SCMP_ACT_ALLOW",
+                 "includes": {"caps": ["CAP_SYS_ADMIN"]}},
+                {"names": ["personality"], "action": "SCMP_ACT_ALLOW",
+                 "args": [{"index": 0, "value": 8, "op": "SCMP_CMP_EQ"}],
+                 "excludes": {"arches": ["amd64"]}}
+            ]
+        }"#);
+        let oci = to_oci(&docker, Arch::Aarch64, crate::caps::DEFAULT, (6, 8)).unwrap();
+        assert_eq!(
+            oci,
+            serde_json::json!({
+                "defaultAction": "SCMP_ACT_ERRNO",
+                "defaultErrnoRet": 1,
+                "architectures": ["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"],
+                "flags": ["SECCOMP_FILTER_FLAG_LOG"],
+                "syscalls": [
+                    {"names": ["read", "write"], "action": "SCMP_ACT_ALLOW"},
+                    {"names": ["mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 13},
+                    {"names": ["personality"], "action": "SCMP_ACT_ALLOW",
+                     "args": [{"index": 0, "value": 8, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]}
+                ]
+            })
+        );
+        // With CAP_SYS_ADMIN, bpf is allowed; on x86_64, personality's rule is left out.
+        let admin = crate::caps::DEFAULT | 1 << crate::caps::number("CAP_SYS_ADMIN").unwrap();
+        let x86 = to_oci(&docker, Arch::X86_64, admin, (6, 8)).unwrap();
+        let names: Vec<&serde_json::Value> = x86["syscalls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["names"][0])
+            .collect();
+        assert_eq!(names, ["read", "mkdirat", "bpf"]);
+        assert_eq!(
+            x86["architectures"],
+            serde_json::json!(["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"])
+        );
+    }
 
     #[test]
     fn parses_oci_and_docker_profiles() {

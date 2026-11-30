@@ -2137,6 +2137,56 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - Images are podbag's images: `podbag images` lists what the node pulled.
 - Logs go where the kubelet says, in its format, so `kubectl logs` works.
 
+### Runtime handlers
+
+- A RuntimeClass names a runtime handler. podbag's handler `""` is the default.
+- `--runtime-handlers <file>` adds handlers from a JSON file.
+- A `podbag` handler is podbag under another name.
+- An `oci` handler runs the containers with an OCI runtime such as runc or crun: `path`
+  (absolute), and `root` (default `/run/podbag/oci/<name>`) and `args` if needed.
+- podbag still makes the pod, its network, the images and the logs. The runtime makes
+  the container's processes, from a bundle in the container's folder.
+- The keeper is the parent of each container's first process. No runtime process stays.
+- A pod with an unknown handler fails to start: `no runtime handler "<name>"`.
+- An `oci` handler's containers get the same security settings in the bundle: the
+  seccomp profile (podbag's default, a `Localhost` profile, or none), the AppArmor profile
+  (`process.apparmorProfile`) and the SELinux labels (`process.selinuxLabel`,
+  `linux.mountLabel`). podbag relabels volumes before the runtime starts.
+- A `Bidirectional` mount reaches the runtime as `rshared`, with `rootfsPropagation`
+  `rshared`, as with containerd. Its host path must be on a shared mount.
+- An image volume is mounted read-only and noexec on the host, in the bundle, and the
+  runtime binds it into the container.
+- `kubectl attach -it` reaches the terminal of an `oci` handler's container too.
+- runsc (gVisor) is not tested. Each container is a sandbox of its own: one-container pods
+  only, and no `kubectl port-forward`.
+
+```sh
+sudo tee /etc/podbag/runtime-handlers.json <<'EOF'
+{"handlers": [
+  {"name": "runc", "kind": "oci", "path": "/usr/sbin/runc"},
+  {"name": "crun", "kind": "oci", "path": "/usr/bin/crun"},
+  {"name": "fast", "kind": "podbag"}
+]}
+EOF
+sudo podbag cri serve --runtime-handlers /etc/podbag/runtime-handlers.json ...
+```
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: runc}
+handler: runc
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: web}
+spec:
+  runtimeClassName: runc
+  containers:
+  - name: web
+    image: docker.io/library/nginx
+```
+
 ### What works
 
 - Pods and containers: create, start, stop, remove, status and lists, with filters.
@@ -2163,6 +2213,7 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
   noexec.
 - An image that an image volume uses stays until its container is removed.
 - Container events (GetContainerEvents).
+- RuntimeClasses: podbag under other names, and OCI runtimes such as runc and crun.
 
 ### Security profiles
 
@@ -2186,6 +2237,8 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
   `RuntimeDefault` or for nothing. The profile is like Docker's `docker-default`.
 - podbag loads `podbag-default` with `apparmor_parser` when `podbag cri serve` creates its
   first container.
+- `podbag-default` takes signals from podbag, and from runc and crun: an `oci` handler
+  stops a container with the runtime's `kill`.
 - A `Localhost` AppArmor profile must be loaded on the node already.
 - Privileged containers run without AppArmor, unless they name a `Localhost` profile.
 - Where AppArmor is off, or `apparmor_parser` is not installed, a container that asks for
@@ -2213,7 +2266,8 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - User namespaces for pods (`hostUsers: false`).
 - seccomp profiles that need a seccomp agent (`SCMP_ACT_NOTIFY`), and the `OCI` seccomp
   profile type.
-- Checkpoints, runtime classes other than the default one.
+- Checkpoints.
+- Recursive read-only mounts and user namespaces with an OCI runtime.
 
 ## macOS
 

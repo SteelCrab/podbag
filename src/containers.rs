@@ -218,6 +218,15 @@ impl ContainerHandle {
     fn kill_in(&self, dirs: &Dirs, signal: i32) -> Result<()> {
         // Before the signal: whoever cleans up after the end must see it.
         crate::restart::mark_stopped(dirs, &self.id);
+        // An OCI runtime knows which process gets it.
+        #[cfg(target_os = "linux")]
+        if let Ok(spec) = state::read_config(dirs, &self.id)
+            && spec.oci.is_some()
+        {
+            crate::oci::run::kill(dirs, &spec, signal)?;
+            pause::thaw_after_signal(dirs, &self.id);
+            return Ok(());
+        }
         match control::send(
             dirs,
             &self.id,
@@ -310,7 +319,7 @@ impl ContainerHandle {
             use std::process::Stdio;
             let mut opts = options.clone();
             opts.interactive = false;
-            let mut helper = self.spawn_exec(
+            let (mut helper, _) = self.spawn_exec(
                 command,
                 &opts,
                 Stdio::null(),
@@ -338,7 +347,7 @@ impl ContainerHandle {
         #[cfg(target_os = "linux")]
         {
             use std::process::Stdio;
-            let helper = self.spawn_exec(
+            let (helper, pid) = self.spawn_exec(
                 command,
                 options,
                 Stdio::inherit(),
@@ -346,7 +355,7 @@ impl ContainerHandle {
                 Stdio::inherit(),
                 None,
             )?;
-            Ok(crate::Running::for_exec(helper))
+            Ok(crate::Running::for_exec(helper, Some(pid)))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -404,7 +413,7 @@ impl ContainerHandle {
                 stderr,
                 crate::helper::ShimMode::Attached,
             )?;
-            Ok(crate::Running::for_exec(helper))
+            Ok(crate::Running::for_exec(helper, None))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -499,8 +508,8 @@ impl ContainerHandle {
     ) -> Result<crate::Running> {
         #[cfg(target_os = "linux")]
         {
-            let helper = self.spawn_exec(command, options, stdin, stdout, stderr, resize)?;
-            Ok(crate::Running::for_exec(helper))
+            let (helper, pid) = self.spawn_exec(command, options, stdin, stdout, stderr, resize)?;
+            Ok(crate::Running::for_exec(helper, Some(pid)))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -518,7 +527,7 @@ impl ContainerHandle {
         stdout: std::process::Stdio,
         stderr: std::process::Stdio,
         resize: Option<std::os::fd::OwnedFd>,
-    ) -> Result<crate::helper::HelperChild> {
+    ) -> Result<(crate::helper::HelperChild, u32)> {
         let info = self.info()?;
         if info.state.status != Status::Running {
             return Err(Error::new(
@@ -573,8 +582,8 @@ impl ContainerHandle {
             scope.as_ref(),
             resize,
         )?;
-        helper.wait_started()?;
-        Ok(helper)
+        let command = helper.wait_started()?;
+        Ok((helper, command))
     }
 
     /// The details of `path` in the container (`docker cp` asks before it copies).
@@ -908,6 +917,14 @@ impl ContainerHandle {
         #[cfg(target_os = "linux")]
         let _quiet = self.quiet(&dirs, force)?;
         let gone = || may_vanish && !dirs.container_dir(&self.id).exists();
+        // A crash may have left an OCI runtime's record and the root mounted: removing
+        // through a mounted overlay must not happen. (The runtime removes its cgroup.)
+        #[cfg(target_os = "linux")]
+        if let Ok(spec) = state::read_config(&dirs, &self.id)
+            && spec.oci.is_some()
+        {
+            crate::oci::run::release(&dirs, &spec);
+        }
         // The last chance to find the container's cgroup: its record goes away now.
         #[cfg(target_os = "linux")]
         match state::read_state(&dirs, &self.id) {

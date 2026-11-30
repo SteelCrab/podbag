@@ -101,6 +101,7 @@ fn shim_reports_unsupported_and_removes_the_container_directory() {
         log_config: Default::default(),
         cri_log: None,
         stdin_fifo: None,
+        oci: None,
     };
     state::write_config(&dirs, &spec).unwrap();
     let mut h = helper::spawn_shim(

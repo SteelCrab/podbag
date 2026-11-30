@@ -256,7 +256,7 @@ pub(super) fn die_with_parent(status_fd: i32) {
 
 /// Start the command like Docker does: no blocked signals, every signal at its default action.
 /// Ignored signals survive execve, and this process inherited podbag's (Rust ignores SIGPIPE).
-pub(super) fn reset_signals() {
+pub(crate) fn reset_signals() {
     // SAFETY: sa and set are initialized before use; SIG_DFL needs no handler code.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -290,7 +290,7 @@ pub(super) fn become_root() -> std::io::Result<()> {
 
 /// The user's credentials with further supplementary groups (sorted, each once), and its
 /// own group among them when the settings ask (Kubernetes runtimes do that).
-pub(super) fn with_groups(
+pub(crate) fn with_groups(
     mut c: crate::credentials::Credentials,
     security: &crate::spec::Security,
 ) -> crate::credentials::Credentials {

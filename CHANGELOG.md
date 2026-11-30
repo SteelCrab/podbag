@@ -20,6 +20,11 @@
 - Label containers and the commands exec'd in them for SELinux where it is enabled:
   `container_t` with categories of the pod's own, and `container_file_t` on their files,
   and relabel the volumes the kubelet asks to relabel.
+- `podbag cri serve --runtime-handlers <file>` adds RuntimeClass handlers. A handler is
+  podbag under another name, or an OCI runtime such as runc or crun. podbag still makes the
+  pod, its network, the images and the logs; the keeper watches the containers. An OCI
+  runtime's containers get the same seccomp, AppArmor and SELinux settings, Bidirectional
+  mounts, image volumes and `attach -it`.
 
 ## v0.4.1 (2026-11-30)
 

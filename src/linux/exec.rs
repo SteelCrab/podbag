@@ -89,6 +89,9 @@ fn start(id: &str, json: &str) -> Result<Started> {
         (Status::Running, Some(pid)) => pid,
         _ => return Err(not_running(&spec.name)),
     };
+    if let Some(rt) = &spec.oci {
+        return start_oci(&dirs, &spec, rt, &req);
+    }
 
     // Open everything first: after joining the mount namespace, /proc paths change meaning.
     // SAFETY: geteuid has no preconditions.
@@ -235,6 +238,24 @@ fn start(id: &str, json: &str) -> Result<Started> {
     Ok(Started {
         pid: child,
         master,
+        relay_stdin: opts.tty && opts.interactive,
+        resize: req.resize,
+    })
+}
+
+/// A command in a container of an OCI runtime: the runtime sets it up (`exec --detach`),
+/// and it comes back to this process (a subreaper) to be waited for.
+fn start_oci(
+    dirs: &paths::Dirs,
+    spec: &crate::spec::ContainerSpec,
+    rt: &crate::spec::OciRuntime,
+    req: &ExecRequest,
+) -> Result<Started> {
+    let opts = &req.options;
+    let exec = crate::oci::run::exec(dirs, spec, rt, &req.command, opts)?;
+    Ok(Started {
+        pid: exec.pid,
+        master: exec.master,
         relay_stdin: opts.tty && opts.interactive,
         resize: req.resize,
     })

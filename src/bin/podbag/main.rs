@@ -997,13 +997,22 @@ fn swarm(_cmd: args::SwarmCmd) -> i32 {
 /// `podbag cri serve`.
 #[cfg(target_os = "linux")]
 fn cri(cmd: args::CriCmd) -> i32 {
+    use podbag::cri::handlers::Handlers;
     use podbag::cri::service::{CgroupDriver, Options};
     let args::CriCmd::Serve {
         socket,
         cni_conf_dir,
         cni_bin_dir,
         cgroup_driver,
+        runtime_handlers,
     } = cmd;
+    let handlers = match runtime_handlers {
+        Some(f) => match Handlers::load(&f) {
+            Ok(h) => h,
+            Err(e) => return image::report(&e),
+        },
+        None => Handlers::builtin(),
+    };
     let options = Options {
         socket,
         cni_conf_dir,
@@ -1016,6 +1025,7 @@ fn cri(cmd: args::CriCmd) -> i32 {
             args::CgroupDriverArg::Cgroupfs => CgroupDriver::Cgroupfs,
             args::CgroupDriverArg::Systemd => CgroupDriver::Systemd,
         },
+        handlers,
     };
     match podbag::cri::server::serve(options) {
         Ok(()) => 0,

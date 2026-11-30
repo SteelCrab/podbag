@@ -129,6 +129,26 @@ pub struct ContainerSpec {
     /// A named pipe the container reads its input from (Kubernetes attach writes to it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_fifo: Option<String>,
+    /// An external OCI runtime makes the container's processes, not podbag (a CRI runtime
+    /// handler).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci: Option<OciRuntime>,
+}
+
+/// An external OCI runtime (runc, crun) that creates the container's process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciRuntime {
+    /// The CRI runtime handler's name, for messages.
+    pub handler: String,
+    pub path: String,
+    /// `--root`: where the runtime keeps its state.
+    pub root: String,
+    /// Global flags before each subcommand.
+    pub args: Vec<String>,
+    /// `linux.cgroupsPath`.
+    pub cgroups_path: String,
+    /// `--systemd-cgroup`: `cgroups_path` is `slice:prefix:name`.
+    pub systemd_cgroup: bool,
 }
 
 /// One namespace of a container.
@@ -525,7 +545,47 @@ impl ContainerSpec {
         check_address_networks(&self.network, &self.extra_networks, &self.fixed_addresses)?;
         self.extra_hosts.iter().try_for_each(|e| e.check())?;
         self.dns.check()?;
+        self.check_oci()?;
         self.check_namespaces()
+    }
+
+    /// An OCI runtime's container has only what podbag passes to the runtime: no bridge
+    /// networks, no published ports, no GPUs, and only bind, tmpfs and image mounts (podbag
+    /// mounts an image on the host, and the runtime binds it).
+    fn check_oci(&self) -> Result<()> {
+        if self.oci.is_none() {
+            return Ok(());
+        }
+        let refuse = |x: &str| {
+            Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid container settings",
+                format!("an OCI runtime's container cannot have {x}"),
+                "remove it, or use podbag's own runtime",
+            ))
+        };
+        if matches!(self.network, crate::network::NetworkMode::Bridge { .. }) {
+            return refuse("a bridge network");
+        }
+        if !self.publish.is_empty() {
+            return refuse("published ports");
+        }
+        if !self.extra_networks.is_empty() {
+            return refuse("extra networks");
+        }
+        if !self.gpu_requests.is_empty() {
+            return refuse("GPU requests");
+        }
+        use crate::volume::MountSource;
+        if let Some(m) = self.mounts.iter().find(|m| {
+            !matches!(
+                m.source,
+                MountSource::Bind { .. } | MountSource::Tmpfs { .. } | MountSource::Image { .. }
+            )
+        }) {
+            return refuse(&format!("the volume mount at {}", m.target));
+        }
+        Ok(())
     }
 
     /// A pod's network is joined with the network mode `None`; the host's is the mode
@@ -645,6 +705,7 @@ pub(crate) fn spec_fixture() -> ContainerSpec {
         log_config: Default::default(),
         cri_log: None,
         stdin_fifo: None,
+        oci: None,
     }
 }
 
@@ -944,6 +1005,83 @@ mod tests {
         assert!(env.contains(&("PATH".to_string(), "/bin".to_string())));
         assert!(env.contains(&("A".to_string(), "2".to_string())));
         assert!(!env.contains(&("A".to_string(), "1".to_string())));
+    }
+
+    #[test]
+    fn an_oci_container_has_no_bridge_ports_or_volumes() {
+        use crate::network::NetworkMode;
+        use crate::volume::{Mount, MountSource};
+        let mut spec = spec_fixture();
+        spec.network = NetworkMode::None;
+        spec.oci = Some(OciRuntime {
+            handler: "runc".into(),
+            path: "/usr/sbin/runc".into(),
+            root: "/run/podbag/oci/runc".into(),
+            args: Vec::new(),
+            cgroups_path: "/podbag/a".into(),
+            systemd_cgroup: false,
+        });
+        let mount = |source| Mount {
+            source,
+            target: "/data".into(),
+            read_only: false,
+            copy_up: false,
+        };
+        spec.mounts = vec![
+            mount(MountSource::Bind {
+                path: "/srv".into(),
+                propagation: Default::default(),
+                shallow_ro: false,
+            }),
+            mount(MountSource::Tmpfs {
+                options: "size=1m".into(),
+            }),
+            crate::volume::ImageView {
+                digest: "sha256:ab".into(),
+                lower: "/s/images/ab".into(),
+                data: None,
+                stage: "/c/image-stage".into(),
+            }
+            .mount("/img", ""),
+        ];
+        spec.validate().unwrap();
+        let refused = |change: &dyn Fn(&mut ContainerSpec)| {
+            let mut s = spec.clone();
+            change(&mut s);
+            s.validate().map_err(|e| e.kind)
+        };
+        let invalid = Err(ErrorKind::InvalidInput);
+        assert_eq!(
+            refused(&|s| s.network = NetworkMode::Bridge {
+                network: "bridge".into()
+            }),
+            invalid
+        );
+        assert_eq!(
+            refused(&|s| s.publish = vec![crate::network::parse_publish_arg("8080:80").unwrap()]),
+            invalid
+        );
+        assert_eq!(
+            refused(&|s| s.mounts.push(mount(MountSource::Volume {
+                name: "v".into(),
+                anonymous: false,
+                path: "/v".into(),
+            }))),
+            invalid
+        );
+        assert_eq!(
+            refused(&|s| s.gpu_requests = vec!["all".parse().unwrap()]),
+            invalid
+        );
+        // podbag's own runtime takes them.
+        let mut own = spec.clone();
+        own.oci = None;
+        own.mounts.push(mount(MountSource::Volume {
+            name: "v".into(),
+            anonymous: false,
+            path: "/v".into(),
+        }));
+        own.validate().unwrap();
     }
 
     #[test]

@@ -505,6 +505,9 @@ pub enum CriCmd {
         /// How the kubelet places cgroups
         #[arg(long, value_enum, default_value_t = CgroupDriverArg::Cgroupfs)]
         cgroup_driver: CgroupDriverArg,
+        /// A JSON file of runtime handlers (RuntimeClass handlers): see docs/usage.md
+        #[arg(long)]
+        runtime_handlers: Option<std::path::PathBuf>,
     },
 }
 

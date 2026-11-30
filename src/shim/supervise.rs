@@ -118,6 +118,22 @@ struct Output {
 impl Io {
     fn prepare(spec: &ContainerSpec) -> Result<Io> {
         let attached = !spec.detach;
+        if spec.tty && spec.oci.is_some() {
+            // The OCI runtime sends the terminal on a console socket of its own; see
+            // `crate::oci::run::start`.
+            return Ok(Io {
+                stdio: linux::ContainerStdio {
+                    fds: [-1; 3],
+                    tty: true,
+                    tty_socket: None,
+                },
+                child_ends: Vec::new(),
+                outputs: Vec::new(),
+                master: None,
+                terminal_slave: None,
+                terminal_from: None,
+            });
+        }
         if spec.tty {
             // The container creates its terminal in its own /dev/pts and sends the
             // controlling side back on this socket; see `Io::receive_terminal`.
@@ -196,13 +212,25 @@ impl Io {
                 "report this bug",
             )
         })?;
-        self.terminal_slave = Some(linux::pty::recv_fd(socket.as_raw_fd()).map_err(|e| {
+        let slave = linux::pty::recv_fd(socket.as_raw_fd()).map_err(|e| {
             Error::io(
                 "cannot receive the container terminal's slave",
                 &e,
                 "report this bug",
             )
-        })?);
+        })?;
+        self.serve_terminal(master, slave, attached, interactive)
+    }
+
+    /// Serve the container's terminal: read its output, and relay input when asked.
+    fn serve_terminal(
+        &mut self,
+        master: OwnedFd,
+        slave: OwnedFd,
+        attached: bool,
+        interactive: bool,
+    ) -> Result<()> {
+        self.terminal_slave = Some(slave);
         // A terminal of the caller's own is the better guess (the container's init set
         // the size the settings ask for).
         if attached {
@@ -454,12 +482,17 @@ pub(super) fn run(
         }
     };
     let budget = memory_budget(config.memory_budget);
-    let group = match crate::keeper::cgroups::create(&spec.cgroup, id, &spec.limits, budget) {
-        Ok(g) => g,
-        Err(e) => {
-            remove_control(dirs, id);
-            return failed(status, e);
-        }
+    // An OCI runtime makes the container's cgroup itself (with its device rules), from
+    // the bundle's `linux.cgroupsPath` and `linux.resources`.
+    let group = match spec.oci {
+        Some(_) => None,
+        None => match crate::keeper::cgroups::create(&spec.cgroup, id, &spec.limits, budget) {
+            Ok(g) => g,
+            Err(e) => {
+                remove_control(dirs, id);
+                return failed(status, e);
+            }
+        },
     };
     // SAFETY: geteuid has no preconditions. (Read before joining a user namespace.)
     let rootless = unsafe { libc::geteuid() } != 0;
@@ -499,8 +532,10 @@ pub(super) fn run(
         (true, Some(_)) => linux::UserNs::Joined,
         (true, None) => linux::UserNs::New,
     };
-    // Undo what a failed start made.
+    // Undo what a failed start made. An OCI runtime's container (started or not) goes
+    // with its record and its root mount; for podbag's own containers this does nothing.
     let undo = |group: Option<cgroup::Group>| {
+        crate::oci::run::release(dirs, spec);
         remove_control(dirs, id);
         if let Some(g) = group {
             g.remove();
@@ -578,19 +613,34 @@ pub(super) fn run(
         }
         Ok(())
     };
-    let child = match linux::spawn_with_gpu(
-        &run_spec,
-        io.stdio,
-        group.as_ref().map(|g| g.fd()),
-        userns,
-        if hand_over {
-            linux::Parent::Grandparent
-        } else {
-            linux::Parent::Caller
-        },
-        &mut attach,
-        gpus.nvidia.as_ref(),
-    ) {
+    let parent = if hand_over {
+        linux::Parent::Grandparent
+    } else {
+        linux::Parent::Caller
+    };
+    // Where an OCI runtime put the container's cgroup.
+    let mut oci_cgroup = None;
+    let spawned = match &spec.oci {
+        Some(rt) => {
+            crate::oci::run::start(dirs, &run_spec, rt, io.stdio.fds, parent).and_then(|started| {
+                oci_cgroup = started.cgroup;
+                if let Some((master, slave)) = started.terminal {
+                    io.serve_terminal(master, slave, !spec.detach, spec.interactive)?;
+                }
+                Ok(linux::Spawned { pid: started.pid })
+            })
+        }
+        None => linux::spawn_with_gpu(
+            &run_spec,
+            io.stdio,
+            group.as_ref().map(|g| g.fd()),
+            userns,
+            parent,
+            &mut attach,
+            gpus.nvidia.as_ref(),
+        ),
+    };
+    let child = match spawned {
         Ok(c) => c,
         Err(e) => {
             drop(resolver);
@@ -648,7 +698,8 @@ pub(super) fn run(
         finished: None,
         cgroup: group
             .as_ref()
-            .map(|g| g.path().to_string_lossy().into_owned()),
+            .map(|g| g.path().to_string_lossy().into_owned())
+            .or(oci_cgroup),
         oom: None,
         ip: addresses.first().map(|(_, ip)| ip.ipv4.to_string()),
         network_inode: if addresses.is_empty() {
@@ -725,7 +776,16 @@ pub(super) fn run(
         relays.close();
     }
     let _ = log.flush_partial();
-    let oom = group.as_ref().and_then(|g| g.oom_reason());
+    let oom = match (&group, &spec.oci, &st.cgroup) {
+        (Some(g), _, _) => g.oom_reason(),
+        // The runtime's cgroup.
+        (None, Some(_), Some(path)) => {
+            std::fs::read_to_string(std::path::Path::new(path).join("memory.events"))
+                .ok()
+                .and_then(|events| cgroup::oom_reason(&events))
+        }
+        _ => None,
+    };
     // Without a PID namespace of its own, its other processes outlive it: they go too.
     if let (Some(g), false) = (&group, own_pid) {
         cgroup::kill_all(g.path());
@@ -847,6 +907,11 @@ pub(crate) fn finish(
         // Under the state lock: a pause that read "running" cannot write it back now.
         let _lock = state::lock_state(dirs, &spec.id);
         let _ = state::write_state(dirs, &spec.id, &st);
+    }
+    // The runtime forgets it and its root is unmounted before anyone hears of the exit: a
+    // removal right after a wait must find no mount.
+    if spec.oci.is_some() {
+        crate::oci::run::release(dirs, spec);
     }
     // Give the address back before anyone hears of the exit: they may reuse it at once.
     super::net::detach(dirs, spec, session);

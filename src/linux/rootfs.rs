@@ -279,7 +279,7 @@ pub(super) fn enter_rootfs(
 /// The kernel paths to hide and to make read-only, relative to the root: the caller's
 /// lists, or Docker's; none for a privileged container (it sees the kernel's files as
 /// they are).
-fn kernel_paths(security: &crate::spec::Security) -> (Vec<String>, Vec<String>) {
+pub(crate) fn kernel_paths(security: &crate::spec::Security) -> (Vec<String>, Vec<String>) {
     if security.privileged {
         return (Vec::new(), Vec::new());
     }

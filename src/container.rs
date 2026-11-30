@@ -617,6 +617,7 @@ impl Container {
             Ok(Running {
                 cleanup: Some(cleanup),
                 helper,
+                command: None,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -702,15 +703,24 @@ pub struct Running {
     cleanup: Option<linux_launch::Cleanup>,
     #[cfg(target_os = "linux")]
     helper: crate::helper::HelperChild,
+    /// The command an exec runs, when the helper reported it.
+    command: Option<u32>,
 }
 
 impl Running {
     #[cfg(target_os = "linux")]
-    pub(crate) fn for_exec(helper: crate::helper::HelperChild) -> Running {
+    pub(crate) fn for_exec(helper: crate::helper::HelperChild, command: Option<u32>) -> Running {
         Running {
             cleanup: None,
             helper,
+            command,
         }
+    }
+
+    /// The PID of the command an exec runs (in the container's runtime's view of the
+    /// host): a command of an OCI runtime does not die with its helper.
+    pub fn command_pid(&self) -> Option<u32> {
+        self.command
     }
 
     /// The PID of the helper process that watches the container.
@@ -1202,6 +1212,7 @@ mod linux_launch {
                     log_config: c.log_config.clone(),
                     cri_log: None,
                     stdin_fifo: None,
+                    oci: None,
                 };
                 spec.validate()?;
                 state::create(&dirs, &spec)?;
@@ -1249,6 +1260,7 @@ mod linux_launch {
                         log_config: c.log_config.clone(),
                         cri_log: None,
                         stdin_fifo: None,
+                        oci: None,
                     })
                 })?;
             }

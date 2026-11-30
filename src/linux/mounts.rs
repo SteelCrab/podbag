@@ -160,6 +160,41 @@ fn image(
     Ok(unmounted?)
 }
 
+/// An image mount for an OCI runtime, made on the host: `sub_path` of the image of
+/// `source` attached read-only and noexec at `name` in the folder `dir` (made as a
+/// folder or a file), as `image` makes it in a container. The runtime binds it.
+pub(crate) fn image_on_host(
+    dir: &Path,
+    name: &str,
+    source: &MountSource,
+    label: Option<&str>,
+) -> std::io::Result<()> {
+    let MountSource::Image {
+        lower,
+        data,
+        stage,
+        sub_path,
+        ..
+    } = source
+    else {
+        return Err(std::io::Error::other("not an image mount"));
+    };
+    let root = rustix::fs::open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    image(
+        root.as_fd(),
+        name,
+        lower,
+        data.as_deref(),
+        stage,
+        sub_path,
+        label,
+    )
+}
+
 /// Clone `sub_path` of the mounted image root onto the target, read-only and noexec.
 fn attach_image(
     root: BorrowedFd<'_>,
@@ -245,6 +280,27 @@ pub(super) fn prepare_detached(rootless: bool, mounts: &[Mount]) -> Result<Detac
 /// its peer group, so mounts made below it later pass both ways. `path` must be on a
 /// shared mount: podbag never changes the propagation of the host's mounts.
 fn clone_shared(path: &str, target: &str) -> Result<OwnedFd> {
+    let source = shared_source(path, target)?;
+    rustix::mount::open_tree(
+        &source,
+        "",
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_RECURSIVE
+            | OpenTreeFlags::AT_EMPTY_PATH,
+    )
+    .map_err(|e| fail(target, e.into()))
+}
+
+/// Check that `path`, the host path of a Bidirectional mount at `target`, is on a shared
+/// mount. An OCI runtime would make the mount anyway, cut off from the host (containerd
+/// checks this too).
+pub(crate) fn require_shared(path: &str, target: &str) -> Result<()> {
+    shared_source(path, target).map(drop)
+}
+
+/// `path` opened (`O_PATH`) after a check that it is on a shared mount.
+fn shared_source(path: &str, target: &str) -> Result<OwnedFd> {
     // Follows links, like the kubelet's view of the path.
     let source = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
         .map_err(|e| fail(target, e.into()))?;
@@ -272,15 +328,7 @@ fn clone_shared(path: &str, target: &str) -> Result<OwnedFd> {
                 "make that mount shared on the host (`mount --make-shared {point}`), or use HostToContainer propagation"
             ),
         )),
-        Some((_, true)) => rustix::mount::open_tree(
-            &source,
-            "",
-            OpenTreeFlags::OPEN_TREE_CLONE
-                | OpenTreeFlags::OPEN_TREE_CLOEXEC
-                | OpenTreeFlags::AT_RECURSIVE
-                | OpenTreeFlags::AT_EMPTY_PATH,
-        )
-        .map_err(|e| fail(target, e.into())),
+        Some((_, true)) => Ok(source),
     }
 }
 

@@ -69,7 +69,7 @@ fn audit_arch(arch: Arch) -> u32 {
 }
 
 /// Capability numbers (linux/capability.h) that lift a rule, as in Docker's profile.
-const SYS_ADMIN: u64 = 1 << 21;
+pub(crate) const SYS_ADMIN: u64 = 1 << 21;
 const SYS_TIME: u64 = 1 << 25;
 const SYS_MODULE: u64 = 1 << 16;
 const SYS_PTRACE: u64 = 1 << 19;
@@ -193,6 +193,23 @@ pub fn arch_names(arch: Arch) -> (&'static str, &'static str) {
     }
 }
 
+/// The refused system calls that exist on `arch`, for a container that keeps the
+/// capabilities `caps` (rules a granted capability lifts are left out): the names for an
+/// OCI runtime's seccomp profile.
+pub fn denied_names(arch: Arch, caps: u64) -> Vec<&'static str> {
+    TABLE
+        .iter()
+        .filter(|&&(_, x86, arm, lifted_by)| {
+            let nr = match arch {
+                Arch::X86_64 => x86,
+                Arch::Aarch64 => arm,
+            };
+            nr.is_some() && caps & lifted_by == 0
+        })
+        .map(|&(name, ..)| name)
+        .collect()
+}
+
 /// `clone3` has the same number everywhere. Its flags sit in memory, out of the filter's
 /// reach, so it gets ENOSYS and the C library falls back to `clone` (as with Docker).
 const CLONE3: u32 = 435;
@@ -204,7 +221,7 @@ fn socket_number(arch: Arch) -> u32 {
     }
 }
 
-const AF_VSOCK: u32 = 40;
+pub(crate) const AF_VSOCK: u32 = 40;
 
 fn clone_number(arch: Arch) -> u32 {
     match arch {
@@ -215,7 +232,7 @@ fn clone_number(arch: Arch) -> u32 {
 
 /// `clone` flags that create namespaces: NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER,
 /// NEWPID, NEWNET.
-const NAMESPACE_FLAGS: u32 =
+pub(crate) const NAMESPACE_FLAGS: u32 =
     0x0002_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x1000_0000 | 0x2000_0000 | 0x4000_0000;
 
 /// On x86_64, numbers from here on are x32 system calls.
@@ -388,6 +405,14 @@ pub(crate) fn eval_args(prog: &[Insn], nr: u32, arch: u32, args: [u64; 6]) -> u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_names_follow_the_cpu_and_the_capabilities() {
+        assert!(denied_names(Arch::X86_64, 0).contains(&"iopl"));
+        assert!(!denied_names(Arch::Aarch64, 0).contains(&"iopl"));
+        assert!(denied_names(Arch::Aarch64, 0).contains(&"mount"));
+        assert!(!denied_names(Arch::Aarch64, 1 << 21).contains(&"mount"));
+    }
 
     const AUDIT_X86_64: u32 = 0xc000003e;
     const AUDIT_AARCH64: u32 = 0xc00000b7;

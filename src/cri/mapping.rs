@@ -58,6 +58,21 @@ pub fn cgroup_path(driver: CgroupDriver, parent: &str, id: &str) -> Result<Strin
     }
 }
 
+/// `linux.cgroupsPath` for an OCI runtime, and whether it takes `--systemd-cgroup`: the
+/// same group as [`cgroup_path`]. cgroupfs: the path under the cgroup root; systemd:
+/// `<slice>:podbag:<id>` (systemd names the scope `podbag-<id>.scope`). Without a parent,
+/// podbag's own group, as a path.
+pub fn oci_cgroups_path(driver: CgroupDriver, parent: &str, id: &str) -> Result<(String, bool)> {
+    if parent.is_empty() {
+        return Ok((format!("/podbag/{id}"), false));
+    }
+    let path = cgroup_path(driver, parent, id)?;
+    Ok(match driver {
+        CgroupDriver::Cgroupfs => (path[CGROUP_ROOT.len()..].to_string(), false),
+        CgroupDriver::Systemd => (format!("{parent}:podbag:{id}"), true),
+    })
+}
+
 /// `a-b-c` (a slice name without `.slice`) → `a.slice/a-b.slice/a-b-c.slice`, as systemd
 /// nests slices; `-` is the root slice.
 fn slice_path(name: &str) -> String {
@@ -388,6 +403,7 @@ pub fn container_spec(
         log_config: Default::default(),
         cri_log: log_file(&pod.log_directory, &config.log_path),
         stdin_fifo: None,
+        oci: None,
     })
 }
 
@@ -762,6 +778,26 @@ pub fn matches_labels<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oci_cgroup_paths_for_both_drivers() {
+        use CgroupDriver::*;
+        assert_eq!(
+            oci_cgroups_path(Cgroupfs, "/kubepods/burstable/pod1", "c1").unwrap(),
+            ("/kubepods/burstable/pod1/c1".into(), false)
+        );
+        assert_eq!(
+            oci_cgroups_path(Systemd, "kubepods-burstable-pod1.slice", "c1").unwrap(),
+            ("kubepods-burstable-pod1.slice:podbag:c1".into(), true)
+        );
+        // Without a parent: podbag's own group, as for its own containers.
+        assert_eq!(
+            oci_cgroups_path(Systemd, "", "c1").unwrap(),
+            ("/podbag/c1".into(), false)
+        );
+        assert!(oci_cgroups_path(Cgroupfs, "/a/../b", "c1").is_err());
+        assert!(oci_cgroups_path(Systemd, "/not/a/slice", "c1").is_err());
+    }
     use crate::image::ImageConfig;
 
     #[test]

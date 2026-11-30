@@ -97,7 +97,7 @@ pub(crate) fn filter(sec: &Security, keep: u64) -> Result<Option<Program>> {
 }
 
 /// The running kernel's version; (0, 0) when it cannot be read.
-fn kernel() -> (u32, u32) {
+pub(crate) fn kernel() -> (u32, u32) {
     crate::envcheck::parse_kernel(&rustix::system::uname().release().to_string_lossy())
         .unwrap_or((0, 0))
 }

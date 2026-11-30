@@ -7,7 +7,8 @@ pub const APPARMOR_DEFAULT: &str = "podbag-default";
 
 /// The text of the default AppArmor profile `name` (containerd's template). `daemon` is
 /// podbag's own profile, if it runs under one: the containers take its signals, so that
-/// podbag can stop them. `tunables` and `base` say whether the node has
+/// podbag can stop them. They take the signals of runc and crun too (an OCI runtime
+/// handler's `kill`): distributions label them `runc` and `crun`, as Docker allows. `tunables` and `base` say whether the node has
 /// `tunables/global` and `abstractions/base`: as containerd does, each is included only
 /// when it exists, and without the tunables the profile defines `@{PROC}` itself.
 pub fn apparmor_default_profile(
@@ -38,7 +39,9 @@ profile {name} flags=(attach_disconnected,mediate_deleted) {{
   file,
   umount,
   signal (receive) peer=unconfined,
-{daemon}  signal (send,receive) peer={name},
+{daemon}  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer={name},
 
   deny @{{PROC}}/* w,
   deny @{{PROC}}/{{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}}/** w,
@@ -287,6 +290,8 @@ mod tests {
         for line in [
             "signal (receive) peer=unconfined,",
             "signal (receive) peer=podbag-dev,",
+            "signal (receive) peer=runc,",
+            "signal (receive) peer=crun,",
             "signal (send,receive) peer=podbag-default,",
             "deny mount,",
             "ptrace (trace,read,tracedby,readby) peer=podbag-default,",
