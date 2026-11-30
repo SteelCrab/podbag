@@ -7,7 +7,7 @@ use super::pb;
 use crate::cgroup::Limits;
 use crate::image::Image;
 use crate::spec::{ContainerSpec, Device, Namespace, Namespaces, Rootfs, Security};
-use crate::volume::{Mount, MountSource, Propagation};
+use crate::volume::{ImageView, Mount, MountSource, Propagation};
 use crate::{Error, ErrorKind, Result};
 
 /// Where cgroup v2 is mounted.
@@ -179,7 +179,8 @@ pub struct Found {
 }
 
 /// The settings of a podbag container for the kubelet's container `config` in `pod`, on
-/// `image`. `rootfs` and `digest` come from the store.
+/// `image`. `rootfs` and `digest` come from the store, and so does `volumes`: one view
+/// per mount of `config` that names an image (an image volume), in their order.
 #[allow(clippy::too_many_arguments)]
 pub fn container_spec(
     id: &str,
@@ -189,6 +190,7 @@ pub fn container_spec(
     image: &Image,
     rootfs: Rootfs,
     digest: String,
+    volumes: &[ImageView],
     driver: CgroupDriver,
     found: &Found,
 ) -> Result<ContainerSpec> {
@@ -280,17 +282,14 @@ pub fn container_spec(
     if let (Some(shm), false) = (&pod.shm, given("/dev/shm")) {
         mounts.push(bind(shm.clone(), "/dev/shm", false));
     }
+    let mut views = volumes.iter();
     for m in &config.mounts {
-        if m.container_path.is_empty() || m.host_path.is_empty() {
+        if m.image.is_some() {
+            mounts.push(image_mount(m, views.next())?);
             continue;
         }
-        if m.image.is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "cannot mount an image",
-                "podbag does not mount images as volumes",
-                "use another kind of volume",
-            ));
+        if m.container_path.is_empty() || m.host_path.is_empty() {
+            continue;
         }
         let private = m.propagation == pb::MountPropagation::PropagationPrivate as i32;
         if m.recursive_read_only && !(m.readonly && private) {
@@ -381,6 +380,47 @@ pub fn container_spec(
         cri_log: log_file(&pod.log_directory, &config.log_path),
         stdin_fifo: None,
     })
+}
+
+/// A Kubernetes image volume: `view` is the image of mount `m`. It is always read-only and
+/// noexec, whatever the kubelet's `readonly` says.
+fn image_mount(m: &pb::Mount, view: Option<&ImageView>) -> Result<Mount> {
+    let what = || format!("cannot mount {}", m.container_path);
+    // Not skipped, as other mounts without a target are: the views follow image mounts.
+    if m.container_path.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "cannot mount an image volume",
+            "the mount has no container path",
+            "give the volume mount a mountPath",
+        ));
+    }
+    if !m.host_path.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            what(),
+            "a mount names both a host path and an image",
+            "give one of them",
+        ));
+    }
+    let sub = &m.image_sub_path;
+    if sub.starts_with('/') || sub.split('/').any(|part| part == "..") {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            what(),
+            "the image sub path must be relative, without ..",
+            "check the volume mount's subPath",
+        ));
+    }
+    let view = view.ok_or_else(|| {
+        Error::new(
+            ErrorKind::Internal,
+            what(),
+            "no image was found for this image volume",
+            "report this bug",
+        )
+    })?;
+    Ok(view.mount(&m.container_path, sub))
 }
 
 /// The user to run as: the kubelet's user (a name or a uid), else the image's; with the
@@ -858,6 +898,7 @@ mod tests {
             &image(),
             rootfs(),
             "sha256:ab".into(),
+            &[],
             CgroupDriver::Cgroupfs,
             &Found::default(),
         )
@@ -908,6 +949,100 @@ mod tests {
         assert_eq!(spec.labels["io.kubernetes.container.name"], "nginx");
     }
 
+    fn view(digest: &str) -> ImageView {
+        ImageView {
+            digest: digest.into(),
+            lower: "/s/images/bb".into(),
+            data: None,
+            stage: "/c/image-stage".into(),
+        }
+    }
+
+    fn image_mount(target: &str, sub_path: &str) -> pb::Mount {
+        pb::Mount {
+            container_path: target.into(),
+            image: Some(pb::ImageSpec {
+                image: "sha256:bb".into(),
+                ..Default::default()
+            }),
+            image_sub_path: sub_path.into(),
+            ..Default::default()
+        }
+    }
+
+    fn spec_with_mounts(mounts: Vec<pb::Mount>, views: &[ImageView]) -> Result<ContainerSpec> {
+        let config = pb::ContainerConfig {
+            command: vec!["sh".into()],
+            mounts,
+            ..Default::default()
+        };
+        container_spec(
+            &"a".repeat(64),
+            "n",
+            &config,
+            &pod(),
+            &image(),
+            rootfs(),
+            "sha256:ab".into(),
+            views,
+            CgroupDriver::Cgroupfs,
+            &Found::default(),
+        )
+    }
+
+    #[test]
+    fn image_mounts_become_read_only_image_views() {
+        let views = [view("sha256:bb"), view("sha256:bb")];
+        let spec = spec_with_mounts(
+            vec![image_mount("/img", ""), image_mount("/conf", "etc")],
+            &views,
+        )
+        .unwrap();
+        spec.validate().unwrap();
+        let last = &spec.mounts[spec.mounts.len() - 2..];
+        let got: Vec<(&str, &str, bool)> = last
+            .iter()
+            .map(|m| match &m.source {
+                MountSource::Image { sub_path, .. } => {
+                    (m.target.as_str(), sub_path.as_str(), m.read_only)
+                }
+                other => panic!("not an image mount: {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, [("/img", "", true), ("/conf", "etc", true)]);
+    }
+
+    #[test]
+    fn bad_image_mounts_are_refused() {
+        let views = [view("sha256:bb")];
+        let both = pb::Mount {
+            host_path: "/x".into(),
+            ..image_mount("/img", "")
+        };
+        for (mount, views, kind) in [
+            (both, &views[..], ErrorKind::InvalidInput),
+            (
+                image_mount("/img", "/etc"),
+                &views[..],
+                ErrorKind::InvalidInput,
+            ),
+            (
+                image_mount("/img", "a/../.."),
+                &views[..],
+                ErrorKind::InvalidInput,
+            ),
+            (image_mount("/img", ""), &[][..], ErrorKind::Internal),
+            (image_mount("", ""), &views[..], ErrorKind::InvalidInput),
+        ] {
+            let what = format!("{mount:?}");
+            assert_eq!(
+                spec_with_mounts(vec![mount], views).unwrap_err().kind,
+                kind,
+                "{what}"
+            );
+        }
+    }
+
     #[test]
     fn recursive_read_only_mounts_need_read_only_and_no_propagation() {
         let id = "f".repeat(64);
@@ -925,6 +1060,7 @@ mod tests {
                 &image(),
                 rootfs(),
                 "sha256:ab".into(),
+                &[],
                 CgroupDriver::Cgroupfs,
                 &Found::default(),
             )
@@ -999,6 +1135,7 @@ mod tests {
                 &image(),
                 rootfs(),
                 "sha256:ab".into(),
+                &[],
                 CgroupDriver::Cgroupfs,
                 found,
             )

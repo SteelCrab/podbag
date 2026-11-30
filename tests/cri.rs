@@ -4,7 +4,7 @@
 //! only (`dev/vm.sh test-root`), with crictl installed; skipped otherwise.
 
 mod common;
-use common::registry::{FakeRegistry, TestImage, alpine_layer};
+use common::registry::{FakeRegistry, TarEntry, TestImage, alpine_layer, layer};
 use common::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -69,7 +69,7 @@ fn ready() -> bool {
 struct Setup {
     // Dropped in this order: the server (and its pods) before the sandbox.
     serve: Serve,
-    _reg: FakeRegistry,
+    reg: FakeRegistry,
     sb: Sandbox,
     /// The sandbox's `cri` folder: the socket, `net.d`, `logs` and configurations.
     dir: PathBuf,
@@ -139,7 +139,7 @@ fn start_in(sb: Sandbox) -> Setup {
     .unwrap();
     Setup {
         serve,
-        _reg: reg,
+        reg,
         sb,
         dir,
         image,
@@ -187,6 +187,35 @@ fn create(setup: &Setup, pod: &str, pod_json: &Path, config: serde_json::Value) 
             pod_json.to_str().unwrap(),
         ],
     )
+}
+
+/// Push and pull an image for image mounts: `data/hello.txt`, an executable
+/// `data/run.sh`, and a link `link` to `/data`. Returns its reference.
+fn volume_image(setup: &Setup) -> String {
+    setup.reg.push(
+        "test/vol",
+        "v1",
+        &TestImage {
+            layers: vec![layer(&[
+                TarEntry::file("data/hello.txt", b"hello\n"),
+                TarEntry::File {
+                    path: "data/run.sh".into(),
+                    data: b"#!/bin/sh\necho ran\n".to_vec(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                },
+                TarEntry::Symlink {
+                    path: "link".into(),
+                    target: "/data".into(),
+                },
+            ])],
+            config: serde_json::json!({}),
+        },
+    );
+    let vol = format!("{}/test/vol:v1", setup.reg.host);
+    ok(&crictl(&setup.serve.socket, &["pull", &vol]));
+    vol
 }
 
 /// Mounts the test made on the host, taken down (recursively, last first) when it ends.
@@ -563,6 +592,192 @@ fn crictl_bidirectional_mounts_reach_the_host() {
     ok(&crictl(&socket, &["rm", &writer]));
     // The mount stays on the host, as with runc.
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello\n");
+    drop(setup);
+    drop(host);
+}
+
+/// A Kubernetes image volume: an image mounted read-only and noexec, whole or a part
+/// (a folder through a link, a file), and kept while a container uses it. With composefs
+/// and with hard-link trees.
+#[test]
+fn crictl_mounts_an_image_read_only() {
+    if !ready() {
+        return;
+    }
+    for sb in [
+        Sandbox::new(),
+        Sandbox::with_env("PODBAG_IMAGE_MOUNT", "hardlink"),
+    ] {
+        let method = sb
+            .env
+            .iter()
+            .find(|(k, _)| k == "PODBAG_IMAGE_MOUNT")
+            .map_or("default", |(_, v)| v.as_str())
+            .to_string();
+        let setup = start_in(sb);
+        let socket = setup.serve.socket.clone();
+        let vol = volume_image(&setup);
+        let pod = pod(&setup, "img-1");
+        let make = |name: &str, mounts: serde_json::Value| {
+            create(
+                &setup,
+                &pod,
+                &setup.pod_json,
+                serde_json::json!({
+                    "metadata": {"name": name},
+                    "image": {"image": setup.image},
+                    "command": ["sleep", "300"],
+                    "mounts": mounts,
+                }),
+            )
+        };
+        // A host path first: the kubelet sends mounts in the pod's order, mixed.
+        let host = setup.dir.join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let ctr = ok(&make(
+            "c",
+            serde_json::json!([
+                {"container_path": "/host", "host_path": host},
+                {"container_path": "/img", "image": {"image": vol}},
+                {"container_path": "/sub", "image": {"image": vol}, "image_sub_path": "link"},
+                {"container_path": "/hello", "image": {"image": vol},
+                    "image_sub_path": "data/hello.txt"},
+            ]),
+        ));
+        ok(&crictl(&socket, &["start", &ctr]));
+        let exec = |cmd: &str| stdout(&crictl(&socket, &["exec", "-s", &ctr, "sh", "-c", cmd]));
+        for file in ["/img/data/hello.txt", "/sub/hello.txt", "/hello"] {
+            assert_eq!(exec(&format!("cat {file}")), "hello", "{method}: {file}");
+        }
+        let touched = exec("touch /img/x 2>&1; echo rc=$?");
+        assert!(
+            touched.contains("Read-only file system"),
+            "{method}: {touched}"
+        );
+        let ran = exec("/img/data/run.sh; echo rc=$?");
+        assert!(ran.contains("rc=126"), "{method}: {ran}");
+        let line = exec("grep ' /img ' /proc/mounts");
+        assert!(
+            line.contains("ro,") && line.contains("noexec"),
+            "{method}: {line}"
+        );
+
+        let info: serde_json::Value =
+            serde_json::from_str(&ok(&crictl(&socket, &["inspecti", "-o", "json", &vol]))).unwrap();
+        let digest = info["status"]["id"].as_str().unwrap().to_string();
+        let inspect = ok(&crictl(&socket, &["inspect", "-o", "json", &ctr]));
+        let status: serde_json::Value = serde_json::from_str(&inspect).unwrap();
+        // Each image mount names the digest of its own image.
+        let refs: Vec<&str> = status["status"]["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["image"].is_object())
+            .map(|m| m["image"]["imageRef"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(refs, [digest.as_str(); 3], "{method}: {inspect}");
+
+        let refused = crictl(&socket, &["rmi", &vol]);
+        assert!(
+            !refused.status.success(),
+            "{method}: rmi of a mounted image"
+        );
+        assert!(stderr(&refused).contains("uses it"), "{}", stderr(&refused));
+
+        ok(&crictl(&socket, &["stop", "-t", "1", &ctr]));
+        ok(&crictl(&socket, &["rm", &ctr]));
+        ok(&crictl(&socket, &["rmi", &vol]));
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!mountinfo.contains("image-stage"), "{method}: {mountinfo}");
+
+        ok(&crictl(&socket, &["pull", &vol]));
+        let out = make(
+            "m",
+            serde_json::json!([
+                {"container_path": "/x", "image": {"image": vol}, "image_sub_path": "missing"},
+            ]),
+        );
+        assert!(!out.status.success(), "{method}: a missing sub path");
+        assert!(stderr(&out).contains("missing"), "{}", stderr(&out));
+
+        ok(&crictl(&socket, &["stopp", &pod]));
+        ok(&crictl(&socket, &["rmp", &pod]));
+        drop(setup);
+    }
+}
+
+/// A Bidirectional bind and an image mount in one container: both work while it runs, and
+/// a copy out of the stopped container (`docker cp`, through podbag's API) reads both.
+#[test]
+fn crictl_mixes_a_bidirectional_bind_and_an_image_mount() {
+    if !ready() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let shared = cri_dir(&sb).join("shared");
+    // Dropped after the setup: the server (and its containers) go first.
+    let mut host = HostMounts(Vec::new());
+    host.bind(&shared, "--make-shared");
+    std::fs::write(shared.join("top.txt"), "from the host\n").unwrap();
+    let setup = start_in(sb);
+    let socket = setup.serve.socket.clone();
+    let vol = volume_image(&setup);
+    let (pod, pod_json) = pod_with(&setup, "mixed-1", |c| {
+        c["linux"]["security_context"]["privileged"] = true.into();
+    });
+    let ctr = ok(&create(
+        &setup,
+        &pod,
+        &pod_json,
+        serde_json::json!({
+            "metadata": {"name": "mixed"},
+            "image": {"image": setup.image},
+            "command": [
+                "sh",
+                "-c",
+                "mkdir -p /data/inner && mount -t tmpfs tmpfs /data/inner && echo hello >/data/inner/file && exec sleep 300",
+            ],
+            "mounts": [
+                {"container_path": "/data", "host_path": shared, "propagation": 2},
+                {"container_path": "/img", "image": {"image": vol}},
+            ],
+            "linux": {"security_context": {"privileged": true}},
+        }),
+    ));
+    ok(&crictl(&socket, &["start", &ctr]));
+
+    let file = shared.join("inner/file");
+    let mut seen = String::new();
+    for _ in 0..50 {
+        seen = std::fs::read_to_string(&file).unwrap_or_default();
+        if seen == "hello\n" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(seen, "hello\n", "the host never saw the container's mount");
+    let exec = |cmd: &str| ok(&crictl(&socket, &["exec", "-s", &ctr, "sh", "-c", cmd]));
+    assert_eq!(exec("cat /img/data/hello.txt"), "hello");
+    assert_eq!(exec("cat /data/top.txt"), "from the host");
+    let line = exec("grep ' /img ' /proc/mounts");
+    assert!(line.contains("ro,") && line.contains("noexec"), "{line}");
+
+    // A copy out of the stopped container mounts both again, without propagation.
+    ok(&crictl(&socket, &["stop", "-t", "1", &ctr]));
+    let api = common::api::Service::start(&setup.sb, &["--timeout", "0"]);
+    for (path, text) in [
+        ("/img/data/hello.txt", "hello\n"),
+        ("/data/top.txt", "from the host\n"),
+    ] {
+        let (body, head) = common::api::curl(
+            &api.socket,
+            &[&format!("/containers/{ctr}/archive?path={path}")],
+        );
+        assert!(head.contains(" 200 "), "{path}: {head}\n{body}");
+        assert!(body.contains(text), "{path}: {body:?}");
+    }
+    drop(api);
+    ok(&crictl(&socket, &["rm", &ctr]));
     drop(setup);
     drop(host);
 }

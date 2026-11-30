@@ -2159,13 +2159,16 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
   The kubelet's folder is shared. podbag does not change the host's mounts.
 - A mount that a container makes below a `Bidirectional` mount stays on the host after the
   container stops, as with runc.
+- Image volumes (`volumes[].image`), with or without `subPath`. They are read-only and
+  noexec.
+- An image that an image volume uses stays until its container is removed.
 - Container events (GetContainerEvents).
 
 ### What does not work
 
 - User namespaces for pods (`hostUsers: false`).
 - SELinux labels, AppArmor profiles, and seccomp profiles from files (`Localhost`).
-- Image volumes, checkpoints, runtime classes other than the default one.
+- Checkpoints, runtime classes other than the default one.
 
 ## macOS
 

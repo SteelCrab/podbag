@@ -770,7 +770,7 @@ mod linux_launch {
     use crate::spec::{ContainerSpec, Rootfs};
     use crate::store::ops::StoreOp;
     use crate::store::{ImageRoot, Store};
-    use crate::volume::{self, Access, Mount, MountRequest, MountSource};
+    use crate::volume::{self, Access, ImageView, Mount, MountRequest, MountSource};
     use crate::{Error, ErrorKind, Result, id, paths, state};
 
     /// Removes the container directory when dropped. Files that container users created
@@ -1211,7 +1211,7 @@ mod linux_launch {
                     command_line(&image.config, c.entrypoint.as_deref(), c.command.as_deref())?;
                 let mut env = image.config.env.clone();
                 env.extend(c.env);
-                create_on_image(&dirs, image, &id.clone(), |rootfs, digest| {
+                create_on_image(&dirs, image, &id.clone(), &[], |rootfs, digest, _| {
                     Ok(ContainerSpec {
                         rootfs,
                         id,
@@ -1258,15 +1258,17 @@ mod linux_launch {
     }
 
     /// Record container `id` on `image`: `build` makes its settings from its root (the
-    /// image below a writable layer in the container directory) and the image's digest.
-    /// The store's shared lock is held until the record names the image: prune and rmi
+    /// image below a writable layer in the container directory), the image's digest, and
+    /// a view of each image in `volumes` for its image mounts (Kubernetes image volumes).
+    /// The store's shared lock is held until the record names the images: prune and rmi
     /// skip images that a container record names. The caller removes the container
     /// directory when this fails.
     pub(crate) fn create_on_image(
         dirs: &Dirs,
         image: &crate::image::Image,
         id: &str,
-        build: impl FnOnce(Rootfs, String) -> Result<ContainerSpec>,
+        volumes: &[crate::image::Image],
+        build: impl FnOnce(Rootfs, String, Vec<ImageView>) -> Result<ContainerSpec>,
     ) -> Result<()> {
         // SAFETY: geteuid has no preconditions.
         let rootless = unsafe { libc::geteuid() } != 0;
@@ -1290,36 +1292,58 @@ mod linux_launch {
         store.use_mount_method(rootless, config.image_mount);
         let _ = store.touch(&image.name);
         let lock = store.lock_shared()?;
-        let (_, record) = store.find(&image.digest)?;
-        // A compressed image has no tree; only the store helper can build it rootless.
-        if rootless && !store.has_artifact(&record.digest) {
-            crate::image::ensure_artifact_with_helper(&record.digest)?;
-        }
-        if config.image_compression != crate::config::ImageCompression::Off {
-            let _ = store.note_use(&record.digest);
-        }
-        let (lower, data) = match store.image_root(&record.digest)? {
-            ImageRoot::Tree(tree) => (tree, None),
-            ImageRoot::Composefs { lower, objects } => (lower, Some(objects)),
-        };
         let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // The lower layer of an image (and the object store under EROFS metadata).
+        let root_of = |digest: &str| -> Result<(String, Option<String>)> {
+            // A compressed image has no tree; only the store helper can build it rootless.
+            if rootless && !store.has_artifact(digest) {
+                crate::image::ensure_artifact_with_helper(digest)?;
+            }
+            if config.image_compression != crate::config::ImageCompression::Off {
+                let _ = store.note_use(digest);
+            }
+            Ok(match store.image_root(digest)? {
+                ImageRoot::Tree(tree) => (text(&tree), None),
+                ImageRoot::Composefs { lower, objects } => (text(&lower), Some(text(&objects))),
+            })
+        };
+        let (_, record) = store.find(&image.digest)?;
+        let (lower, data) = root_of(&record.digest)?;
         let dir = dirs.container_dir(id);
         let sub = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let views = volumes
+            .iter()
+            .map(|volume| {
+                let (_, record) = store.find(&volume.digest)?;
+                let (lower, data) = root_of(&record.digest)?;
+                Ok(ImageView {
+                    digest: record.digest,
+                    lower,
+                    data,
+                    stage: sub("image-stage"),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let rootfs = Rootfs::Overlay {
-            lower: text(&lower),
+            lower,
             upper: sub("upper"),
             work: sub("work"),
             merged: sub("merged"),
-            data: data.as_deref().map(text),
+            data,
         };
-        let spec = build(rootfs, record.digest)?;
+        let spec = build(rootfs, record.digest, views)?;
         spec.validate()?;
         state::create(dirs, &spec)?;
-        for name in ["upper", "work", "merged"] {
+        let mut made = vec![("upper", 0o755), ("work", 0o755), ("merged", 0o755)];
+        if !volumes.is_empty() {
+            // Where image mounts of composefs images are put together, for a moment.
+            made.push(("image-stage", 0o700));
+        }
+        for (name, mode) in made {
             use std::os::unix::fs::DirBuilderExt;
             let path = dir.join(name);
             std::fs::DirBuilder::new()
-                .mode(0o755)
+                .mode(mode)
                 .create(&path)
                 .map_err(|e| {
                     Error::io(

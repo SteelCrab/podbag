@@ -427,6 +427,13 @@ impl Runtime {
             .map(|i| i.image.clone())
             .unwrap_or_default();
         let image = super::service::find_image(&wanted)?;
+        // The images of its image volumes, in the order of their mounts.
+        let volumes = config
+            .mounts
+            .iter()
+            .filter_map(|m| m.image.as_ref())
+            .map(|spec| super::service::find_image(&spec.image))
+            .collect::<Result<Vec<_>, _>>()?;
         let name = mapping::container_name(&pod_config.metadata.clone().unwrap_or_default(), &meta);
         let ns = config
             .linux
@@ -477,14 +484,25 @@ impl Runtime {
                 .display()
                 .to_string()
         });
-        let made = crate::container::create_on_image(&self.dirs, &image, &id, |rootfs, digest| {
-            let mut spec = mapping::container_spec(
-                &id, &name, &config, &view, &image, rootfs, digest, driver, &found,
-            )?;
-            spec.stdin_fifo = fifo.clone();
-            spec.cri_log = Some(log.clone());
-            Ok(spec)
-        })
+        let made = crate::container::create_on_image(
+            &self.dirs,
+            &image,
+            &id,
+            &volumes,
+            |rootfs, digest, views| {
+                let mut spec = mapping::container_spec(
+                    &id, &name, &config, &view, &image, rootfs, digest, &views, driver, &found,
+                )?;
+                // The image and its EROFS metadata are mounted: a missing sub path fails
+                // now, with the kubelet's CreateContainerError, not at start.
+                for m in &spec.mounts {
+                    check_sub_path(m)?;
+                }
+                spec.stdin_fifo = fifo.clone();
+                spec.cri_log = Some(log.clone());
+                Ok(spec)
+            },
+        )
         .and_then(|()| match &fifo {
             Some(path) => rustix::fs::mkfifoat(
                 rustix::fs::CWD,
@@ -511,6 +529,14 @@ impl Runtime {
             resources: config.linux.as_ref().and_then(|l| l.resources.clone()),
             start_error: None,
         };
+        // Each image volume names the digest of its image, as the image of the container
+        // does: crictl and the kubelet see which image a volume uses.
+        // `volumes` follows the image mounts only, not the other mounts between them.
+        let mut config = config;
+        let image_mounts = config.mounts.iter_mut().filter_map(|m| m.image.as_mut());
+        for (spec, volume) in image_mounts.zip(&volumes) {
+            spec.image_ref = volume.digest.clone();
+        }
         if let Err(e) = self.records.save_container(&record, Some(&config)) {
             let _ = ContainerHandle::from_id(id.clone()).remove(true);
             return Err(err(e));
@@ -1107,6 +1133,34 @@ impl Runtime {
         let (_, config) = self.records.container(&id).map_err(err)?;
         Ok((id, config))
     }
+}
+
+/// An image mount's sub path must exist in its image (the CRI asks runtimes to fail).
+/// The image's lower layer (its tree, or its mounted EROFS metadata) holds every folder
+/// and file name, so no overlay is needed to look.
+fn check_sub_path(m: &crate::volume::Mount) -> crate::Result<()> {
+    let crate::volume::MountSource::Image {
+        digest,
+        lower,
+        sub_path,
+        ..
+    } = &m.source
+    else {
+        return Ok(());
+    };
+    if sub_path.is_empty() {
+        return Ok(());
+    }
+    crate::linux::open_in_image(Path::new(lower), sub_path)
+        .map(drop)
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("cannot mount image {digest} at {}", m.target),
+                format!("{sub_path} does not exist in the image"),
+                "check the volume mount's subPath",
+            )
+        })
 }
 
 fn sandbox_state(s: &records::Sandbox) -> i32 {

@@ -480,6 +480,13 @@ pub(crate) fn overlay_options(
     options
 }
 
+/// overlayfs options for an image mount (a Kubernetes image volume) of an image kept as
+/// EROFS metadata over the object store. overlayfs needs two layers without an upper one,
+/// so the data-only layer is the second, as libcomposefs mounts it. It is only read.
+pub(crate) fn image_overlay_options(lower: &str, data: &str) -> String {
+    format!("lowerdir={lower}::{data},metacopy=on,redirect_dir=on")
+}
+
 /// `prefix` "" takes the paths outside /proc and /sys.
 fn mask(rootless: bool, root: &Path, masked: &[String], prefix: &str) -> Result<()> {
     let wanted = |p: &&String| match prefix {
@@ -625,6 +632,14 @@ mod tests {
     }
 
     #[test]
+    fn image_overlay_options_have_no_upper_layer() {
+        assert_eq!(
+            image_overlay_options("/r/images/ab", "/s/objects"),
+            "lowerdir=/r/images/ab::/s/objects,metacopy=on,redirect_dir=on"
+        );
+    }
+
+    #[test]
     fn overlay_options_for_both_methods() {
         assert_eq!(
             overlay_options("/s/img", None, "/c/upper", "/c/work", false),
@@ -746,5 +761,18 @@ mod tests {
             }
         );
         assert!(copied.read_only && !copied.copy_up);
+    }
+
+    #[test]
+    fn a_copy_keeps_image_mounts() {
+        // An image mount needs no propagation: a copy mounts it as the start does.
+        let image = crate::volume::ImageView {
+            digest: "sha256:ab".into(),
+            lower: "/s/images/ab".into(),
+            data: Some("/s/objects".into()),
+            stage: "/c/image-stage".into(),
+        }
+        .mount("/img", "data");
+        assert_eq!(for_copy(&image), image);
     }
 }

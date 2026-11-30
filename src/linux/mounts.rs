@@ -9,7 +9,10 @@
 use crate::volume::{Mount, MountSource, NfsOptions};
 use crate::{Error, ErrorKind, Result};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
-use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags};
+use rustix::mount::{
+    FsMountFlags, FsOpenFlags, MountAttrFlags, MountFlags, MoveMountFlags, OpenTreeFlags,
+    UnmountFlags,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
@@ -99,7 +102,88 @@ fn mount_one(
             let target = open_target(root, &m.target, false)?;
             tmpfs(options, m.read_only, target.as_fd())
         }
+        MountSource::Image {
+            lower,
+            data,
+            stage,
+            sub_path,
+            ..
+        } => image(root, &m.target, lower, data.as_deref(), stage, sub_path),
     }
+}
+
+/// Mount attributes of every image mount: the image is only read, and never runs.
+const IMAGE_ATTRS: u64 =
+    MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
+
+/// An image mount: `sub_path` of the image at the target. A hard-link tree (`data` None)
+/// is the image root itself. EROFS metadata needs an overlay with the object store, which
+/// is mounted at `stage` for a moment (in this private mount namespace) and cloned.
+fn image(
+    root: BorrowedFd<'_>,
+    target: &str,
+    lower: &str,
+    data: Option<&str>,
+    stage: &str,
+    sub_path: &str,
+) -> std::io::Result<()> {
+    let Some(data) = data else {
+        return attach_image(root, target, Path::new(lower), sub_path);
+    };
+    let options = std::ffi::CString::new(super::rootfs::image_overlay_options(lower, data))?;
+    rustix::mount::mount(
+        "overlay",
+        stage,
+        "overlay",
+        MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        options.as_c_str(),
+    )?;
+    let attached = attach_image(root, target, Path::new(stage), sub_path);
+    // The clone stays; the stage is free for the next image mount.
+    let unmounted = rustix::mount::unmount(stage, UnmountFlags::DETACH);
+    attached?;
+    Ok(unmounted?)
+}
+
+/// Clone `sub_path` of the mounted image root onto the target, read-only and noexec.
+fn attach_image(
+    root: BorrowedFd<'_>,
+    target: &str,
+    image_root: &Path,
+    sub_path: &str,
+) -> std::io::Result<()> {
+    let source = open_in_image(image_root, sub_path)?;
+    let is_file =
+        FileType::from_raw_mode(rustix::fs::fstat(&source)?.st_mode) != FileType::Directory;
+    let target = open_target(root, target, is_file)?;
+    let tree = rustix::mount::open_tree(
+        &source,
+        "",
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_EMPTY_PATH
+            | OpenTreeFlags::AT_RECURSIVE,
+    )?;
+    set_attrs(tree.as_fd(), IMAGE_ATTRS, true)?;
+    attach(tree.as_fd(), target.as_fd())
+}
+
+/// `sub_path` (the root when empty) inside the image at `root`, as an `O_PATH` descriptor.
+/// The image is untrusted: its links resolve as if `root` were `/`, and never leave it.
+pub(crate) fn open_in_image(root: &Path, sub_path: &str) -> std::io::Result<OwnedFd> {
+    let root = rustix::fs::open(
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let sub_path = if sub_path.is_empty() { "." } else { sub_path };
+    Ok(rustix::fs::openat2(
+        &root,
+        sub_path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )?)
 }
 
 /// Mounts opened in the engine's namespaces before the container is cloned, by target: NFS
@@ -514,8 +598,18 @@ fn attach(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> std::io::Result<()> 
     )?)
 }
 
+const MOUNT_ATTR_RDONLY: u64 = 0x1;
+const MOUNT_ATTR_NOSUID: u64 = 0x2;
+const MOUNT_ATTR_NODEV: u64 = 0x4;
+const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+
 /// mount_setattr(AT_EMPTY_PATH | AT_RECURSIVE, MOUNT_ATTR_RDONLY) on a detached tree.
 fn set_read_only(tree: BorrowedFd<'_>, recursive: bool) -> std::io::Result<()> {
+    set_attrs(tree, MOUNT_ATTR_RDONLY, recursive)
+}
+
+/// mount_setattr(AT_EMPTY_PATH [| AT_RECURSIVE]) setting `attrs` on a detached tree.
+fn set_attrs(tree: BorrowedFd<'_>, attrs: u64, recursive: bool) -> std::io::Result<()> {
     let recursive = if recursive { libc::AT_RECURSIVE } else { 0 };
     #[repr(C)]
     struct MountAttr {
@@ -525,7 +619,7 @@ fn set_read_only(tree: BorrowedFd<'_>, recursive: bool) -> std::io::Result<()> {
         userns_fd: u64,
     }
     let attr = MountAttr {
-        attr_set: 0x1, // MOUNT_ATTR_RDONLY
+        attr_set: attrs,
         attr_clr: 0,
         propagation: 0,
         userns_fd: 0,
@@ -666,6 +760,35 @@ mod tests {
 
     fn open_dir(path: &Path) -> OwnedFd {
         rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap()
+    }
+
+    /// The path a descriptor names, read back from /proc.
+    fn path_of(fd: &OwnedFd) -> std::path::PathBuf {
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap()
+    }
+
+    /// Links in an untrusted image resolve inside it, never on the host.
+    #[test]
+    fn open_in_image_stays_in_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/hello.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink("/data", root.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../../../..", root.join("up")).unwrap();
+        std::os::unix::fs::symlink("/", root.join("etc")).unwrap();
+
+        assert_eq!(path_of(&open_in_image(&root, "").unwrap()), root);
+        assert_eq!(path_of(&open_in_image(&root, "up").unwrap()), root);
+        assert_eq!(
+            path_of(&open_in_image(&root, "abs/hello.txt").unwrap()),
+            root.join("data/hello.txt")
+        );
+        assert_eq!(path_of(&open_in_image(&root, "etc").unwrap()), root);
+        assert_eq!(
+            open_in_image(&root, "missing").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     /// Another container sharing the volume planted links where the copy will write.

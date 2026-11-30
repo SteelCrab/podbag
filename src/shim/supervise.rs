@@ -441,8 +441,8 @@ pub(super) fn run(
         }
     };
 
-    // After a reboot the image's mount is gone (it lives in the runtime directory).
-    if let Err(e) = crate::store::ensure_image_mount(dirs, &spec.rootfs) {
+    // After a reboot the mounts of its images are gone (they live in the runtime directory).
+    if let Err(e) = crate::store::ensure_image_mounts(dirs, spec) {
         remove_control(dirs, id);
         return failed(status, e);
     }

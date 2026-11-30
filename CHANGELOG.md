@@ -10,6 +10,8 @@
 - Mounts with `mountPropagation: Bidirectional` work. A mount that a privileged container
   makes below such a mount appears on the host and in other pods that mount the same host
   path. The host path must be on a shared mount, as with containerd and CRI-O.
+- Mount images as volumes in pods (`volumes[].image`), with or without `subPath`. The
+  mount is read-only and noexec, and podbag keeps the image while a container uses it.
 
 ## v0.4.1 (2026-11-30)
 

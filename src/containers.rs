@@ -53,9 +53,9 @@ pub struct ContainerInfo {
 /// One mount of a container, as `inspect` shows it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct MountInfo {
-    /// `bind`, `volume` or `tmpfs`.
+    /// `bind`, `volume`, `tmpfs` or `image`.
     pub kind: String,
-    /// The host path, the volume name, or `tmpfs`.
+    /// The host path, the volume name, `tmpfs`, or the image's digest.
     pub source: String,
     pub target: String,
     pub read_only: bool,
@@ -70,6 +70,7 @@ impl From<&crate::volume::Mount> for MountInfo {
             | MountSource::Nfs { name, .. }
             | MountSource::Driver { name, .. } => ("volume", name.clone()),
             MountSource::Tmpfs { .. } => ("tmpfs", "tmpfs".to_string()),
+            MountSource::Image { digest, .. } => ("image", digest.clone()),
         };
         let read_only = m.read_only
             || matches!(&m.source, MountSource::Nfs { options, .. } if options.read_only())
@@ -1023,6 +1024,20 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn an_image_mount_shows_its_digest() {
+        let view = crate::volume::ImageView {
+            digest: "sha256:ab".into(),
+            lower: "/s/images/ab".into(),
+            data: None,
+            stage: "/c/image-stage".into(),
+        };
+        let info = MountInfo::from(&view.mount("/img", ""));
+        assert_eq!(info.kind, "image");
+        assert_eq!(info.source, "sha256:ab");
+        assert!(info.read_only);
     }
 
     // The shim refuses kill while it reads the last output of a container that has just
