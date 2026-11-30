@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Mga benchmark
 
-<img src="docs/images/perf-fil.svg" alt="Paghahambing ng podbag sa Docker, Podman at Kiri sa isang Linux VM: nagsisimula ang container sa 5.9 ms (Docker 73.7 ms); 109 MiB para sa 100 container (Docker 576 MiB); walang tumatakbo kapag walang container (Docker 202 MiB); 903 MiB na disk para sa 8 Spring service sa 2 release (Docker 2,970 MiB) at 342 MiB na page cache (Docker 983 MiB). Sa isang kind cluster, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 285 MiB)." width="800">
+<img src="docs/images/perf-fil.svg" alt="Paghahambing ng podbag sa Docker, Podman at Kiri sa isang Linux VM: nagsisimula ang container sa 5.9 ms (Docker 73.7 ms); 109 MiB para sa 100 container (Docker 576 MiB); walang tumatakbo kapag walang container (Docker 202 MiB); 903 MiB na disk para sa 8 Spring service sa 2 release (Docker 2,970 MiB) at 342 MiB na page cache (Docker 983 MiB). Sa isang kind cluster, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 200 MiB)." width="800">
 
 <sub>Ang parehong paghahambing bilang video: [perf-fil.mp4](docs/media/perf-fil.mp4).</sub>
 
-<img src="docs/images/kind-fil.svg" alt="kind sa podbag: sa isang kind cluster na may isang node, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 285 MiB); Ready ang node sa 23.9 s (Docker 24.7 s); 1,907 MiB ang store (Docker 2,240 MiB)." width="800">
+<img src="docs/images/kind-fil.svg" alt="kind sa podbag: sa isang kind cluster na may isang node, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 200 MiB); 1,402 MiB ang page cache sa pagsisimula (Docker 1,841 MiB); 1,907 MiB ang store (Docker 2,240 MiB)." width="800">
 
 <sub>Ang benchmark ng kind bilang video: [kind-fil.mp4](docs/media/kind-fil.mp4).</sub>
 
@@ -180,7 +180,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Mga bersyon: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Lahat ng numero at kung paano sinukat: [docs/benchmarks.md](docs/benchmarks.md) at [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (Ingles).
 - Bilang runtime ng isang Kubernetes node sa k3s, na may 30 pod: 2 proseso sa 3.5 MiB ang podbag, laban sa 63 ng containerd (276 MiB) at 32 ng CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (Ingles).
-- Sa isang lokal na kind cluster na may isang node: 7.2 MiB ang hawak ng mga proseso ng podbag, laban sa 8.4 MiB ng Kiri, 18.0 MiB ng Podman at 284.7 MiB ng Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (Ingles).
+- Sa isang lokal na kind cluster na may isang node: 7.2 MiB ang hawak ng mga proseso ng podbag, laban sa 8.4 MiB ng Kiri, 18.0 MiB ng Podman at 199.7 MiB ng Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (Ingles).
 
 ## Paghahambing sa ibang tool
 

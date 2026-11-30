@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Benchmarks
 
-<img src="docs/images/perf.svg" alt="How podbag compares with Docker, Podman and Kiri on one Linux VM: a container starts in 5.9 ms (Docker 73.7 ms); 100 containers hold 109 MiB (Docker 576 MiB); nothing runs with no containers (Docker 202 MiB); 8 Spring services in 2 releases take 903 MiB of disk (Docker 2,970 MiB) and 342 MiB of page cache (Docker 983 MiB). With a kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 285 MiB)." width="800">
+<img src="docs/images/perf.svg" alt="How podbag compares with Docker, Podman and Kiri on one Linux VM: a container starts in 5.9 ms (Docker 73.7 ms); 100 containers hold 109 MiB (Docker 576 MiB); nothing runs with no containers (Docker 202 MiB); 8 Spring services in 2 releases take 903 MiB of disk (Docker 2,970 MiB) and 342 MiB of page cache (Docker 983 MiB). With a kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 200 MiB)." width="800">
 
 <sub>The same comparison as a video: [perf.mp4](docs/media/perf.mp4).</sub>
 
-<img src="docs/images/kind.svg" alt="kind on podbag: with a one-node kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 285 MiB); the node is Ready in 23.9 s (Docker 24.7 s); the store takes 1,907 MiB (Docker 2,240 MiB)." width="800">
+<img src="docs/images/kind.svg" alt="kind on podbag: with a one-node kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 200 MiB); its start fills 1,402 MiB of page cache (Docker 1,841 MiB); the store takes 1,907 MiB (Docker 2,240 MiB)." width="800">
 
 <sub>The kind benchmark as a video: [kind.mp4](docs/media/kind.mp4).</sub>
 
@@ -183,7 +183,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - As a Kubernetes node's runtime under k3s, with 30 pods: 2 processes in 3.5 MiB, against
   containerd's 63 (276 MiB) and CRI-O's 32 (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md).
 - With a local kind cluster of one node: podbag's processes hold 7.2 MiB, against Kiri's
-  8.4 MiB, Podman's 18.0 MiB and Docker's 284.7 MiB: [docs/benchmarks-kind.md](docs/benchmarks-kind.md).
+  8.4 MiB, Podman's 18.0 MiB and Docker's 199.7 MiB: [docs/benchmarks-kind.md](docs/benchmarks-kind.md).
 
 ## Compared with other tools
 

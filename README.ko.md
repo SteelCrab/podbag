@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## 벤치마크
 
-<img src="docs/images/perf-ko.svg" alt="podbag과 Docker, Podman, Kiri 비교(Linux VM 한 대): 컨테이너 시작 5.9 ms(Docker 73.7 ms), 컨테이너 100개의 메모리 109 MiB(Docker 576 MiB), 컨테이너가 없을 때 실행 중인 것 없음(Docker 202 MiB), Spring 서비스 8개·릴리스 2개의 디스크 903 MiB(Docker 2,970 MiB), 페이지 캐시 342 MiB(Docker 983 MiB). kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 285 MiB)." width="800">
+<img src="docs/images/perf-ko.svg" alt="podbag과 Docker, Podman, Kiri 비교(Linux VM 한 대): 컨테이너 시작 5.9 ms(Docker 73.7 ms), 컨테이너 100개의 메모리 109 MiB(Docker 576 MiB), 컨테이너가 없을 때 실행 중인 것 없음(Docker 202 MiB), Spring 서비스 8개·릴리스 2개의 디스크 903 MiB(Docker 2,970 MiB), 페이지 캐시 342 MiB(Docker 983 MiB). kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 200 MiB)." width="800">
 
 <sub>같은 비교를 영상으로: [perf-ko.mp4](docs/media/perf-ko.mp4).</sub>
 
-<img src="docs/images/kind-ko.svg" alt="podbag에서 kind: 노드 하나짜리 kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 285 MiB), 노드 Ready까지 23.9초(Docker 24.7초), 저장소 1,907 MiB(Docker 2,240 MiB)." width="800">
+<img src="docs/images/kind-ko.svg" alt="podbag에서 kind: 노드 하나짜리 kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 200 MiB), 시작할 때 페이지 캐시 1,402 MiB(Docker 1,841 MiB), 저장소 1,907 MiB(Docker 2,240 MiB)." width="800">
 
 <sub>kind 벤치마크를 영상으로: [kind-ko.mp4](docs/media/kind-ko.mp4).</sub>
 
@@ -180,7 +180,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - 버전: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - 모든 수치와 측정 방법: [docs/benchmarks.md](docs/benchmarks.md), [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (영문).
 - k3s 노드의 런타임으로 pod 30개를 실행할 때: podbag은 프로세스 2개, 3.5 MiB입니다. containerd는 63개(276 MiB), CRI-O는 32개(85 MiB)입니다. [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (영문).
-- 노드 하나짜리 로컬 kind 클러스터에서: podbag 프로세스는 7.2 MiB입니다. Kiri는 8.4 MiB, Podman은 18.0 MiB, Docker는 284.7 MiB입니다. [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (영문).
+- 노드 하나짜리 로컬 kind 클러스터에서: podbag 프로세스는 7.2 MiB입니다. Kiri는 8.4 MiB, Podman은 18.0 MiB, Docker는 199.7 MiB입니다. [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (영문).
 
 ## 다른 도구와 비교
 

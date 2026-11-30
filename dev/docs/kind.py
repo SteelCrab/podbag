@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from motion import (DARK as C, FILL_BOX_CENTRE, FILL_BOX_LEFT, MONO, REPO, Motion,  # noqa: E402
-                    counter, icon_chip, icon_disk, icon_stopwatch, logo, named, number,
+                    counter, icon_chip, icon_disk, icon_ram, logo, named, number,
                     render_video, shine, svg_doc, text, typed)
 from perf import KIND as ENGINE, PODBAG, best, langs, less, mib, shown, times, value_of  # noqa: E402
 
@@ -26,10 +26,12 @@ OUTPUT = ['Creating cluster "kind" ...', "✓ Ensuring node image (kindest/node:
           "✓ Preparing nodes", "✓ Writing configuration", "✓ Starting control-plane",
           "✓ Installing CNI", "✓ Installing StorageClass", 'Set kubectl context to "kind-kind"']
 # docs/benchmarks-kind.md: (tool, value, podbag's?).
-START = [("podbag (root)", 23.9, True), ("Docker", 24.7, False), ("Podman", 25.2, False),
-         ("Kiri", 25.4, False)]
+# Page cache the start fills, and the store with the cluster running (Kiri's: its first run,
+# from an empty store).
+CACHE = [("podbag (root)", 1401.8, True), ("Kiri", 1801.9, False), ("Docker", 1840.54, False),
+         ("Podman", 1886.4, False)]
 DISK = [("podbag (root)", 1906.9, True), ("Podman", 1911.1, False), ("Kiri", 2231.6, False),
-        ("Docker", 2240.4, False)]
+        ("Docker", 2240.5, False)]
 
 WORDS = {
     "en": {
@@ -39,20 +41,18 @@ WORDS = {
         "mem_t": "The engine's memory with the cluster running",
         "mem_s": "MiB its own processes hold (PSS); the node itself is the same with all",
         "mem_call": "About {x}× less engine memory than Docker",
-        "start_t": "Until the node is Ready",
-        "start_s": "s, kind create cluster --wait 5m, median of 3 runs",
-        "start_call": "Ready first: {v} s",
+        "cache_t": "Page cache the cluster's start fills",
+        "cache_s": "MiB read into memory until the node is Ready",
+        "cache_call": "−{pct} page cache against Docker",
         "disk_t": "Disk with the cluster running",
         "disk_s": "MiB of the tool's store: the node image and the node",
         "disk_call": "−{pct} disk against Docker",
         "summary": "kind on podbag, measured",
         "card_mem": "engine memory",
-        "card_start": "to a Ready node",
+        "card_cache": "page cache at start",
         "card_disk": "disk with the cluster",
         "docker_was": "Docker: {v}",
-        "aria": "kind on podbag: with a one-node kind cluster, the engine's processes hold {mem} "
-                "MiB (Docker {mem_docker} MiB); the node is Ready in {start} s (Docker "
-                "{start_docker} s); the store takes {disk} MiB (Docker {disk_docker} MiB).",
+        "aria": "kind on podbag: with a one-node kind cluster, the engine's processes hold {mem} MiB (Docker {mem_docker} MiB); its start fills {cache} MiB of page cache (Docker {cache_docker} MiB); the store takes {disk} MiB (Docker {disk_docker} MiB).",
     },
     "ko": {
         "title": "podbag에서 kind",
@@ -61,20 +61,18 @@ WORDS = {
         "mem_t": "클러스터 실행 중 엔진 메모리",
         "mem_s": "엔진 자체 프로세스가 차지한 MiB (PSS). 노드 자체는 모든 도구에서 같습니다",
         "mem_call": "엔진 메모리는 Docker의 약 {x}분의 1",
-        "start_t": "노드가 Ready가 될 때까지",
-        "start_s": "초, kind create cluster --wait 5m, 3번의 중앙값",
-        "start_call": "가장 먼저 Ready: {v}초",
+        "cache_t": "클러스터 시작이 채운 페이지 캐시",
+        "cache_s": "노드가 Ready가 될 때까지 메모리에 읽어 들인 MiB",
+        "cache_call": "Docker보다 페이지 캐시 −{pct}",
         "disk_t": "클러스터 실행 중 디스크",
         "disk_s": "도구 저장소의 MiB: 노드 이미지와 노드",
         "disk_call": "Docker보다 디스크 −{pct}",
         "summary": "측정한 podbag의 kind",
         "card_mem": "엔진 메모리",
-        "card_start": "노드 Ready까지",
+        "card_cache": "시작 시 페이지 캐시",
         "card_disk": "클러스터 디스크",
         "docker_was": "Docker: {v}",
-        "aria": "podbag에서 kind: 노드 하나짜리 kind 클러스터에서 엔진 프로세스는 {mem} MiB(Docker "
-                "{mem_docker} MiB), 노드 Ready까지 {start}초(Docker {start_docker}초), 저장소 "
-                "{disk} MiB(Docker {disk_docker} MiB).",
+        "aria": "podbag에서 kind: 노드 하나짜리 kind 클러스터에서 엔진 프로세스는 {mem} MiB(Docker {mem_docker} MiB), 시작할 때 페이지 캐시 {cache} MiB(Docker {cache_docker} MiB), 저장소 {disk} MiB(Docker {disk_docker} MiB).",
     },
     "ja": {
         "title": "podbag で kind",
@@ -83,20 +81,18 @@ WORDS = {
         "mem_t": "クラスター実行中のエンジンのメモリ",
         "mem_s": "エンジン自身のプロセスが使う MiB（PSS）。ノード自体はどのツールでも同じです",
         "mem_call": "エンジンのメモリは Docker の約{x}分の1",
-        "start_t": "ノードが Ready になるまで",
-        "start_s": "秒、kind create cluster --wait 5m、3回の中央値",
-        "start_call": "最初に Ready: {v} 秒",
+        "cache_t": "クラスターの起動で使うページキャッシュ",
+        "cache_s": "ノードが Ready になるまでにメモリへ読み込んだ MiB",
+        "cache_call": "Docker よりページキャッシュ −{pct}",
         "disk_t": "クラスター実行中のディスク",
         "disk_s": "ツールのストアの MiB: ノードイメージとノード",
         "disk_call": "Docker よりディスク −{pct}",
         "summary": "podbag の kind 測定結果",
         "card_mem": "エンジンのメモリ",
-        "card_start": "ノード Ready まで",
+        "card_cache": "起動時のページキャッシュ",
         "card_disk": "クラスターのディスク",
         "docker_was": "Docker: {v}",
-        "aria": "podbag で kind: ノード1つの kind クラスターで、エンジンのプロセスは {mem} MiB"
-                "（Docker {mem_docker} MiB）、ノードは {start} 秒で Ready（Docker {start_docker} "
-                "秒）、ストアは {disk} MiB（Docker {disk_docker} MiB）。",
+        "aria": "podbag で kind: ノード1つの kind クラスターで、エンジンのプロセスは {mem} MiB（Docker {mem_docker} MiB）、起動時のページキャッシュは {cache} MiB（Docker {cache_docker} MiB）、ストアは {disk} MiB（Docker {disk_docker} MiB）。",
     },
     "zh-CN": {
         "title": "在 podbag 上运行 kind",
@@ -105,20 +101,18 @@ WORDS = {
         "mem_t": "集群运行时的引擎内存",
         "mem_s": "引擎自身进程占用的 MiB（PSS）；节点本身对所有工具都一样",
         "mem_call": "引擎内存约为 Docker 的 {x} 分之一",
-        "start_t": "直到节点 Ready",
-        "start_s": "秒，kind create cluster --wait 5m，3 次的中位数",
-        "start_call": "最先 Ready：{v} 秒",
+        "cache_t": "集群启动填充的页缓存",
+        "cache_s": "节点 Ready 之前读入内存的 MiB",
+        "cache_call": "页缓存比 Docker 少 {pct}",
         "disk_t": "集群运行时的磁盘",
         "disk_s": "工具存储的 MiB：节点镜像和节点",
         "disk_call": "磁盘比 Docker 少 {pct}",
         "summary": "podbag 上的 kind 实测",
         "card_mem": "引擎内存",
-        "card_start": "到节点 Ready",
+        "card_cache": "启动时的页缓存",
         "card_disk": "集群磁盘",
         "docker_was": "Docker：{v}",
-        "aria": "在 podbag 上运行 kind：单节点 kind 集群中，引擎进程占用 {mem} MiB（Docker "
-                "{mem_docker} MiB）；节点 {start} 秒 Ready（Docker {start_docker} 秒）；存储占用 "
-                "{disk} MiB（Docker {disk_docker} MiB）。",
+        "aria": "在 podbag 上运行 kind：单节点 kind 集群中，引擎进程占用 {mem} MiB（Docker {mem_docker} MiB）；启动时页缓存 {cache} MiB（Docker {cache_docker} MiB）；存储占用 {disk} MiB（Docker {disk_docker} MiB）。",
     },
     "fil": {
         "title": "kind sa podbag",
@@ -128,20 +122,18 @@ WORDS = {
         "mem_t": "Memory ng engine habang tumatakbo ang cluster",
         "mem_s": "MiB na hawak ng sariling proseso nito (PSS); pareho ang node sa lahat",
         "mem_call": "Mga {x}× mas kaunting memory ng engine kaysa Docker",
-        "start_t": "Hanggang maging Ready ang node",
-        "start_s": "s, kind create cluster --wait 5m, median ng 3 run",
-        "start_call": "Unang naging Ready: {v} s",
+        "cache_t": "Page cache na napuno sa pagsisimula ng cluster",
+        "cache_s": "MiB na binasa sa memory hanggang maging Ready ang node",
+        "cache_call": "−{pct} page cache kumpara sa Docker",
         "disk_t": "Disk habang tumatakbo ang cluster",
         "disk_s": "MiB ng store ng tool: ang node image at ang node",
         "disk_call": "−{pct} disk kumpara sa Docker",
         "summary": "kind sa podbag, sinukat",
         "card_mem": "memory ng engine",
-        "card_start": "hanggang Ready ang node",
+        "card_cache": "page cache sa pagsisimula",
         "card_disk": "disk ng cluster",
         "docker_was": "Docker: {v}",
-        "aria": "kind sa podbag: sa isang kind cluster na may isang node, {mem} MiB ang hawak ng "
-                "mga proseso ng engine (Docker {mem_docker} MiB); Ready ang node sa {start} s "
-                "(Docker {start_docker} s); {disk} MiB ang store (Docker {disk_docker} MiB).",
+        "aria": "kind sa podbag: sa isang kind cluster na may isang node, {mem} MiB ang hawak ng mga proseso ng engine (Docker {mem_docker} MiB); {cache} MiB ang page cache sa pagsisimula (Docker {cache_docker} MiB); {disk} MiB ang store (Docker {disk_docker} MiB).",
     },
     "es": {
         "title": "kind sobre podbag",
@@ -150,20 +142,18 @@ WORDS = {
         "mem_t": "Memoria del motor con el clúster en marcha",
         "mem_s": "MiB que ocupan sus propios procesos (PSS); el nodo es igual con todos",
         "mem_call": "Unas {x} veces menos memoria del motor que Docker",
-        "start_t": "Hasta que el nodo está Ready",
-        "start_s": "s, kind create cluster --wait 5m, mediana de 3 ejecuciones",
-        "start_call": "El primero en estar Ready: {v} s",
+        "cache_t": "Caché de páginas al arrancar el clúster",
+        "cache_s": "MiB leídos en memoria hasta que el nodo está Ready",
+        "cache_call": "−{pct} de caché de páginas frente a Docker",
         "disk_t": "Disco con el clúster en marcha",
         "disk_s": "MiB del almacén de la herramienta: la imagen del nodo y el nodo",
         "disk_call": "−{pct} de disco frente a Docker",
         "summary": "kind sobre podbag, medido",
         "card_mem": "memoria del motor",
-        "card_start": "hasta el nodo Ready",
+        "card_cache": "caché de páginas al arrancar",
         "card_disk": "disco del clúster",
         "docker_was": "Docker: {v}",
-        "aria": "kind sobre podbag: con un clúster de kind de un nodo, los procesos del motor "
-                "ocupan {mem} MiB (Docker {mem_docker} MiB); el nodo está Ready en {start} s "
-                "(Docker {start_docker} s); el almacén ocupa {disk} MiB (Docker {disk_docker} MiB).",
+        "aria": "kind sobre podbag: con un clúster de kind de un nodo, los procesos del motor ocupan {mem} MiB (Docker {mem_docker} MiB); al arrancar llena {cache} MiB de caché de páginas (Docker {cache_docker} MiB); el almacén ocupa {disk} MiB (Docker {disk_docker} MiB).",
     },
     "vi": {
         "title": "kind trên podbag",
@@ -172,20 +162,18 @@ WORDS = {
         "mem_t": "Bộ nhớ của công cụ khi cụm đang chạy",
         "mem_s": "MiB các tiến trình của chính nó giữ (PSS); node thì như nhau với mọi công cụ",
         "mem_call": "Bộ nhớ công cụ ít hơn Docker khoảng {x} lần",
-        "start_t": "Đến khi node Ready",
-        "start_s": "giây, kind create cluster --wait 5m, trung vị của 3 lần",
-        "start_call": "Ready đầu tiên: {v} giây",
+        "cache_t": "Page cache khi khởi động cụm",
+        "cache_s": "MiB đọc vào bộ nhớ đến khi node Ready",
+        "cache_call": "−{pct} page cache so với Docker",
         "disk_t": "Đĩa khi cụm đang chạy",
         "disk_s": "MiB kho của công cụ: image của node và node",
         "disk_call": "−{pct} đĩa so với Docker",
         "summary": "kind trên podbag, số đo thực tế",
         "card_mem": "bộ nhớ công cụ",
-        "card_start": "đến khi node Ready",
+        "card_cache": "page cache khi khởi động",
         "card_disk": "đĩa của cụm",
         "docker_was": "Docker: {v}",
-        "aria": "kind trên podbag: với cụm kind một node, các tiến trình của công cụ giữ {mem} MiB "
-                "(Docker {mem_docker} MiB); node Ready sau {start} giây (Docker {start_docker} "
-                "giây); kho chiếm {disk} MiB (Docker {disk_docker} MiB).",
+        "aria": "kind trên podbag: với cụm kind một node, các tiến trình của công cụ giữ {mem} MiB (Docker {mem_docker} MiB); khi khởi động dùng {cache} MiB page cache (Docker {cache_docker} MiB); kho chiếm {disk} MiB (Docker {disk_docker} MiB).",
     },
 }
 
@@ -193,7 +181,7 @@ WORDS = {
 def figures(lang):
     return {
         "mem": mib(best(ENGINE), lang), "mem_docker": mib(value_of(ENGINE, "Docker"), lang),
-        "start": number(best(START), 1, lang), "start_docker": number(value_of(START, "Docker"), 1, lang),
+        "cache": number(best(CACHE), 0, lang), "cache_docker": number(value_of(CACHE, "Docker"), 0, lang),
         "disk": number(best(DISK), 0, lang), "disk_docker": number(value_of(DISK, "Docker"), 0, lang),
     }
 
@@ -242,7 +230,7 @@ def build(lang):
                   width=720))
     o.append(text(400, 212, w["sub"], 16, C["muted"], None, "middle", cls=m.rise(0.9, t1),
                   width=720))
-    icons = [icon_chip, icon_stopwatch, icon_disk]
+    icons = [icon_chip, icon_ram, icon_disk]
     for i, icon in enumerate(icons):
         x = 400 - (len(icons) * 64 - 20) / 2 + i * 64
         o.append(icon(x, 252, 44, PODBAG, cls=m.pop(1.2 + i * 0.12, t1), style=FILL_BOX_CENTRE))
@@ -276,10 +264,8 @@ def build(lang):
     f = figures(lang)
     bar_scene(9.1, 14.6, icon_chip, w["mem_t"], w["mem_s"], shown(ENGINE), "MiB", 1,
               w["mem_call"].format(x=times(value_of(ENGINE, "Docker") / best(ENGINE), lang)))
-    hand = m.spin(15.2, 17.2, 2)
-    bar_scene(14.6, 20.1, lambda x, y, s, c, cls, style: icon_stopwatch(x, y, s, c, hand, cls, style),
-              w["start_t"], w["start_s"], shown(START), "s", 1,
-              w["start_call"].format(v=f["start"]))
+    bar_scene(14.6, 20.1, icon_ram, w["cache_t"], w["cache_s"], shown(CACHE), "MiB", 0,
+              w["cache_call"].format(pct=less(best(CACHE), value_of(CACHE, "Docker"))))
     bar_scene(20.1, 25.6, icon_disk, w["disk_t"], w["disk_s"], shown(DISK), "MiB", 0,
               w["disk_call"].format(pct=less(best(DISK), value_of(DISK, "Docker"))))
 
@@ -289,7 +275,7 @@ def build(lang):
     o.append(text(400, 72, w["summary"], 30, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, T),
                   width=720))
     cards = [(icon_chip, f"{f['mem']} MiB", w["card_mem"], f"{f['mem_docker']} MiB"),
-             (icon_stopwatch, f"{f['start']} s", w["card_start"], f"{f['start_docker']} s"),
+             (icon_ram, f"{f['cache']} MiB", w["card_cache"], f"{f['cache_docker']} MiB"),
              (icon_disk, f"{f['disk']} MiB", w["card_disk"], f"{f['disk_docker']} MiB")]
     for i, (icon, value, what, docker) in enumerate(cards):
         x = 70 + i * 230

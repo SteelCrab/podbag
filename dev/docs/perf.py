@@ -37,7 +37,7 @@ CACHE = [("podbag (root)", 341.9, True), ("podbag (rootless)", 685.1, True),
          ("Kiri", 964.0, False), ("Podman", 971.0, False), ("Docker", 983.1, False)]
 # The tool's own processes with a one-node kind cluster, MiB (PSS).
 KIND = [("podbag (root)", 7.2, True), ("Kiri", 8.4, False), ("Podman", 18.0, False),
-        ("Docker", 284.7, False)]
+        ("Docker", 199.7, False)]
 # podbag's keeper with 50 containers, MiB (PSS), for dev/docs/intro.py.
 KEEPER = 3.7
 

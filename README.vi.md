@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Đo hiệu năng
 
-<img src="docs/images/perf-vi.svg" alt="So sánh podbag với Docker, Podman và Kiri trên một VM Linux: container khởi động trong 5,9 ms (Docker 73,7 ms); 100 container chiếm 109 MiB (Docker 576 MiB); không có gì chạy khi không có container (Docker 202 MiB); 8 dịch vụ Spring ở 2 bản phát hành chiếm 903 MiB đĩa (Docker 2.970 MiB) và 342 MiB page cache (Docker 983 MiB). Với một cụm kind, các tiến trình của công cụ giữ 7,2 MiB (Docker 285 MiB)." width="800">
+<img src="docs/images/perf-vi.svg" alt="So sánh podbag với Docker, Podman và Kiri trên một VM Linux: container khởi động trong 5,9 ms (Docker 73,7 ms); 100 container chiếm 109 MiB (Docker 576 MiB); không có gì chạy khi không có container (Docker 202 MiB); 8 dịch vụ Spring ở 2 bản phát hành chiếm 903 MiB đĩa (Docker 2.970 MiB) và 342 MiB page cache (Docker 983 MiB). Với một cụm kind, các tiến trình của công cụ giữ 7,2 MiB (Docker 200 MiB)." width="800">
 
 <sub>Cùng phép so sánh dưới dạng video: [perf-vi.mp4](docs/media/perf-vi.mp4).</sub>
 
-<img src="docs/images/kind-vi.svg" alt="kind trên podbag: với cụm kind một node, các tiến trình của công cụ giữ 7,2 MiB (Docker 285 MiB); node Ready sau 23,9 giây (Docker 24,7 giây); kho chiếm 1.907 MiB (Docker 2.240 MiB)." width="800">
+<img src="docs/images/kind-vi.svg" alt="kind trên podbag: với cụm kind một node, các tiến trình của công cụ giữ 7,2 MiB (Docker 200 MiB); khi khởi động dùng 1.402 MiB page cache (Docker 1.841 MiB); kho chiếm 1.907 MiB (Docker 2.240 MiB)." width="800">
 
 <sub>Phép đo kind dưới dạng video: [kind-vi.mp4](docs/media/kind-vi.mp4).</sub>
 
@@ -180,7 +180,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Phiên bản: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Tất cả số liệu và cách đo: [docs/benchmarks.md](docs/benchmarks.md) và [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (tiếng Anh).
 - Làm runtime cho một node Kubernetes trên k3s, với 30 pod: podbag có 2 tiến trình, 3,5 MiB; containerd có 63 (276 MiB) và CRI-O có 32 (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (tiếng Anh).
-- Với một cụm kind cục bộ một node: các tiến trình của podbag giữ 7,2 MiB, so với 8,4 MiB của Kiri, 18,0 MiB của Podman và 284,7 MiB của Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (tiếng Anh).
+- Với một cụm kind cục bộ một node: các tiến trình của podbag giữ 7,2 MiB, so với 8,4 MiB của Kiri, 18,0 MiB của Podman và 199,7 MiB của Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (tiếng Anh).
 
 ## So sánh với các công cụ khác
 

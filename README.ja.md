@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## ベンチマーク
 
-<img src="docs/images/perf-ja.svg" alt="podbag と Docker、Podman、Kiri の比較（Linux VM 1台）: コンテナの起動 5.9 ms（Docker 73.7 ms）、コンテナ100個のメモリ 109 MiB（Docker 576 MiB）、コンテナがないときに動くものはなし（Docker 202 MiB）、Spring サービス8個・2リリースのディスク 903 MiB（Docker 2,970 MiB）、ページキャッシュ 342 MiB（Docker 983 MiB）。kind クラスターでは、エンジンのプロセスが 7.2 MiB（Docker 285 MiB）。" width="800">
+<img src="docs/images/perf-ja.svg" alt="podbag と Docker、Podman、Kiri の比較（Linux VM 1台）: コンテナの起動 5.9 ms（Docker 73.7 ms）、コンテナ100個のメモリ 109 MiB（Docker 576 MiB）、コンテナがないときに動くものはなし（Docker 202 MiB）、Spring サービス8個・2リリースのディスク 903 MiB（Docker 2,970 MiB）、ページキャッシュ 342 MiB（Docker 983 MiB）。kind クラスターでは、エンジンのプロセスが 7.2 MiB（Docker 200 MiB）。" width="800">
 
 <sub>同じ比較を動画で: [perf-ja.mp4](docs/media/perf-ja.mp4).</sub>
 
-<img src="docs/images/kind-ja.svg" alt="podbag で kind: ノード1つの kind クラスターで、エンジンのプロセスは 7.2 MiB（Docker 285 MiB）、ノードは 23.9 秒で Ready（Docker 24.7 秒）、ストアは 1,907 MiB（Docker 2,240 MiB）。" width="800">
+<img src="docs/images/kind-ja.svg" alt="podbag で kind: ノード1つの kind クラスターで、エンジンのプロセスは 7.2 MiB（Docker 200 MiB）、起動時のページキャッシュは 1,402 MiB（Docker 1,841 MiB）、ストアは 1,907 MiB（Docker 2,240 MiB）。" width="800">
 
 <sub>kind のベンチマークを動画で: [kind-ja.mp4](docs/media/kind-ja.mp4).</sub>
 
@@ -180,7 +180,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - バージョン: podbag 0.4.1、Podman 5.7.0、Docker 29.1.3、Kiri 0.2.1。
 - すべての数値と測り方: [docs/benchmarks.md](docs/benchmarks.md)、[docs/benchmarks-msa.md](docs/benchmarks-msa.md)（英語）。
 - k3s のノードのランタイムとして pod を 30 個動かすと、podbag はプロセス 2 個で 3.5 MiB です。containerd は 63 個（276 MiB）、CRI-O は 32 個（85 MiB）です。[docs/benchmarks-k8s.md](docs/benchmarks-k8s.md)（英語）。
-- ノード1つのローカル kind クラスターでは、podbag のプロセスは 7.2 MiB です。Kiri は 8.4 MiB、Podman は 18.0 MiB、Docker は 284.7 MiB です。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英語）。
+- ノード1つのローカル kind クラスターでは、podbag のプロセスは 7.2 MiB です。Kiri は 8.4 MiB、Podman は 18.0 MiB、Docker は 199.7 MiB です。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英語）。
 
 ## 他のツールとの比較
 

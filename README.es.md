@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Rendimiento
 
-<img src="docs/images/perf-es.svg" alt="Comparación de podbag con Docker, Podman y Kiri en una VM Linux: un contenedor arranca en 5,9 ms (Docker 73,7 ms); 100 contenedores ocupan 109 MiB (Docker 576 MiB); sin contenedores no queda nada en marcha (Docker 202 MiB); 8 servicios Spring en 2 versiones ocupan 903 MiB de disco (Docker 2.970 MiB) y 342 MiB de caché de páginas (Docker 983 MiB). Con un clúster de kind, los procesos del motor ocupan 7,2 MiB (Docker 285 MiB)." width="800">
+<img src="docs/images/perf-es.svg" alt="Comparación de podbag con Docker, Podman y Kiri en una VM Linux: un contenedor arranca en 5,9 ms (Docker 73,7 ms); 100 contenedores ocupan 109 MiB (Docker 576 MiB); sin contenedores no queda nada en marcha (Docker 202 MiB); 8 servicios Spring en 2 versiones ocupan 903 MiB de disco (Docker 2.970 MiB) y 342 MiB de caché de páginas (Docker 983 MiB). Con un clúster de kind, los procesos del motor ocupan 7,2 MiB (Docker 200 MiB)." width="800">
 
 <sub>La misma comparación en vídeo: [perf-es.mp4](docs/media/perf-es.mp4).</sub>
 
-<img src="docs/images/kind-es.svg" alt="kind sobre podbag: con un clúster de kind de un nodo, los procesos del motor ocupan 7,2 MiB (Docker 285 MiB); el nodo está Ready en 23,9 s (Docker 24,7 s); el almacén ocupa 1.907 MiB (Docker 2.240 MiB)." width="800">
+<img src="docs/images/kind-es.svg" alt="kind sobre podbag: con un clúster de kind de un nodo, los procesos del motor ocupan 7,2 MiB (Docker 200 MiB); al arrancar llena 1.402 MiB de caché de páginas (Docker 1.841 MiB); el almacén ocupa 1.907 MiB (Docker 2.240 MiB)." width="800">
 
 <sub>La prueba de kind en vídeo: [kind-es.mp4](docs/media/kind-es.mp4).</sub>
 
@@ -180,7 +180,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Versiones: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Todos los números y cómo se midieron: [docs/benchmarks.md](docs/benchmarks.md) y [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (en inglés).
 - Como runtime de un nodo de Kubernetes con k3s, con 30 pods: 2 procesos en 3,5 MiB, frente a los 63 de containerd (276 MiB) y los 32 de CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (en inglés).
-- Con un clúster local de kind de un nodo: los procesos de podbag ocupan 7,2 MiB, frente a 8,4 MiB de Kiri, 18,0 MiB de Podman y 284,7 MiB de Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (en inglés).
+- Con un clúster local de kind de un nodo: los procesos de podbag ocupan 7,2 MiB, frente a 8,4 MiB de Kiri, 18,0 MiB de Podman y 199,7 MiB de Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (en inglés).
 
 ## Comparación con otras herramientas
 

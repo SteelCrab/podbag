@@ -157,11 +157,11 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## 基准测试
 
-<img src="docs/images/perf-zh-CN.svg" alt="podbag 与 Docker、Podman、Kiri 的比较（一台 Linux 虚拟机）：启动容器 5.9 毫秒（Docker 73.7 毫秒）；100 个容器的内存 109 MiB（Docker 576 MiB）；没有容器时不运行任何进程（Docker 202 MiB）；8 个 Spring 服务、2 个版本的磁盘 903 MiB（Docker 2,970 MiB），页缓存 342 MiB（Docker 983 MiB）。kind 集群中，引擎进程占用 7.2 MiB（Docker 285 MiB）。" width="800">
+<img src="docs/images/perf-zh-CN.svg" alt="podbag 与 Docker、Podman、Kiri 的比较（一台 Linux 虚拟机）：启动容器 5.9 毫秒（Docker 73.7 毫秒）；100 个容器的内存 109 MiB（Docker 576 MiB）；没有容器时不运行任何进程（Docker 202 MiB）；8 个 Spring 服务、2 个版本的磁盘 903 MiB（Docker 2,970 MiB），页缓存 342 MiB（Docker 983 MiB）。kind 集群中，引擎进程占用 7.2 MiB（Docker 200 MiB）。" width="800">
 
 <sub>同样的比较，视频版: [perf-zh-CN.mp4](docs/media/perf-zh-CN.mp4).</sub>
 
-<img src="docs/images/kind-zh-CN.svg" alt="在 podbag 上运行 kind：单节点 kind 集群中，引擎进程占用 7.2 MiB（Docker 285 MiB）；节点 23.9 秒 Ready（Docker 24.7 秒）；存储占用 1,907 MiB（Docker 2,240 MiB）。" width="800">
+<img src="docs/images/kind-zh-CN.svg" alt="在 podbag 上运行 kind：单节点 kind 集群中，引擎进程占用 7.2 MiB（Docker 200 MiB）；启动时页缓存 1,402 MiB（Docker 1,841 MiB）；存储占用 1,907 MiB（Docker 2,240 MiB）。" width="800">
 
 <sub>kind 基准测试，视频版: [kind-zh-CN.mp4](docs/media/kind-zh-CN.mp4).</sub>
 
@@ -180,7 +180,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - 版本：podbag 0.4.1，Podman 5.7.0，Docker 29.1.3，Kiri 0.2.1。
 - 所有数据和测量方法：[docs/benchmarks.md](docs/benchmarks.md)、[docs/benchmarks-msa.md](docs/benchmarks-msa.md)（英文）。
 - 作为 k3s 节点的运行时运行 30 个 pod：podbag 只有 2 个进程，共 3.5 MiB；containerd 有 63 个（276 MiB），CRI-O 有 32 个（85 MiB）。[docs/benchmarks-k8s.md](docs/benchmarks-k8s.md)（英文）。
-- 单节点的本地 kind 集群：podbag 的进程占用 7.2 MiB；Kiri 8.4 MiB，Podman 18.0 MiB，Docker 284.7 MiB。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英文）。
+- 单节点的本地 kind 集群：podbag 的进程占用 7.2 MiB；Kiri 8.4 MiB，Podman 18.0 MiB，Docker 199.7 MiB。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英文）。
 
 ## 与其他工具比较
 
