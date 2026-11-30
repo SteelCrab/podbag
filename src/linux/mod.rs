@@ -17,11 +17,11 @@ pub mod userns;
 
 pub(crate) use init::{reset_signals, with_groups};
 pub(crate) use mounts::{image_on_host, open_in_image, require_shared};
-pub(crate) use rootfs::{kernel_paths, overlay_options};
+pub(crate) use rootfs::{kernel_paths, mount_restore_root, overlay_options};
 pub(crate) use security::filter as seccomp_filter;
 pub(crate) use security::kernel as kernel_version;
-pub(crate) use spawn::spawn_with_gpu;
 pub use spawn::{ContainerStdio, Parent, Spawned, UserNs, spawn, wait};
+pub(crate) use spawn::{fork_as, spawn_with_gpu};
 
 use crate::{Error, ErrorKind};
 

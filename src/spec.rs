@@ -133,6 +133,17 @@ pub struct ContainerSpec {
     /// handler).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci: Option<OciRuntime>,
+    /// Restore the processes of the checkpoint unpacked in `dir` on the first start,
+    /// instead of running the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreFrom>,
+}
+
+/// A checkpoint to restore a container from (`podbag cri`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreFrom {
+    /// The folder the checkpoint archive is unpacked in.
+    pub dir: String,
 }
 
 /// An external OCI runtime (runc, crun) that creates the container's process.
@@ -714,6 +725,7 @@ pub(crate) fn spec_fixture() -> ContainerSpec {
         cri_log: None,
         stdin_fifo: None,
         oci: None,
+        restore: None,
     }
 }
 

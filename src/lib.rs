@@ -15,6 +15,10 @@ pub mod build;
 pub mod caps;
 #[doc(hidden)]
 pub mod cgroup;
+/// Container checkpoints with CRIU (`podbag cri`): the archive, the dump and the restore.
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod checkpoint;
 /// A client for the Docker API on podbag's socket (the TUI and the desktop app).
 pub mod client;
 #[doc(hidden)]

@@ -114,6 +114,26 @@ fn host_mode_sees_host_interfaces() {
 }
 
 #[test]
+fn host_mode_as_root_gets_a_sysfs_of_its_own() {
+    if !root_mode() {
+        eprintln!("skipped: a sysfs of its own is the root rule");
+        return;
+    }
+    let sb = Sandbox::new();
+    let out = ok(&sb.run_with(
+        &["--network", "host"],
+        &[
+            "sh",
+            "-c",
+            r#"awk '{for(i=7;$i!="-";i++);if($5 ~ /^\/sys/)print $5, $(i+1)}' /proc/self/mountinfo"#,
+        ],
+    ));
+    assert_eq!(out.lines().next(), Some("/sys sysfs"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("/sys/kernel/")), "{out}");
+    assert!(out.lines().any(|l| l == "/sys/fs/cgroup cgroup2"), "{out}");
+}
+
+#[test]
 fn bridge_container_gets_an_address() {
     let sb = Sandbox::new();
     start(&sb, "a", &[], &["sleep", "30"]);

@@ -635,6 +635,7 @@ fn dispatch(cmd: Cmd) -> i32 {
         Cmd::Update(a) => manage::update(&a),
         Cmd::ExecHelper { id, request } => exec_helper(&id, &request),
         Cmd::ArchiveHelper { id, request } => archive_helper(&id, &request),
+        Cmd::CheckpointHelper { id, request } => checkpoint_helper(&id, &request),
         #[cfg(target_os = "linux")]
         Cmd::VmAgent => podbag::vm::agent::vm_agent_main(),
         #[cfg(not(target_os = "linux"))]
@@ -791,6 +792,16 @@ fn archive_helper(id: &str, request: &str) -> i32 {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn archive_helper(_id: &str, _request: &str) -> i32 {
+    unsupported()
+}
+
+#[cfg(target_os = "linux")]
+fn checkpoint_helper(id: &str, request: &str) -> i32 {
+    podbag::checkpoint::dump::dump_main(id, request)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn checkpoint_helper(_id: &str, _request: &str) -> i32 {
     unsupported()
 }
 

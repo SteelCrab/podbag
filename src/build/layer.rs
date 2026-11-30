@@ -46,8 +46,9 @@ impl XattrSpace {
     }
 }
 
-/// A file tree that paths cannot leave: every path is resolved inside it.
-struct Root(OwnedFd);
+/// A file tree that paths cannot leave: every path is resolved inside it (and, with
+/// `RESOLVE_NO_XDEV` in `.1`, inside its mount).
+struct Root(OwnedFd, ResolveFlags);
 
 impl Root {
     /// Open the tree at `path`, a path the caller trusts (not one inside a container).
@@ -57,15 +58,23 @@ impl Root {
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        Ok(Root(fd))
+        Ok(Root(fd, ResolveFlags::empty()))
+    }
+
+    /// As `open`, and paths do not cross into other mounts (a running container's root,
+    /// whose mounts are not its files).
+    fn open_one_mount(path: &Path) -> std::io::Result<Root> {
+        Ok(Root(Root::open(path)?.0, ResolveFlags::NO_XDEV))
     }
 
     /// Open `rel` inside the tree, through no link. A link as the last part is opened
     /// itself with `O_PATH | O_NOFOLLOW`; other flags refuse it.
     fn at(&self, rel: &str, flags: OFlags) -> std::io::Result<OwnedFd> {
         let path = if rel.is_empty() { "." } else { rel };
-        let resolve =
-            ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+        let resolve = ResolveFlags::IN_ROOT
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | self.1;
         let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut tries = 0;
         loop {
@@ -198,6 +207,31 @@ pub fn write_layer(
     w.tar.finish()
 }
 
+/// The changes in `upper` as a plain tar (no `.wh.` markers, as CRI-O's
+/// `rootfs-diff.tar`), contents read from `merged`, which may be a running container's
+/// root: its mount points are written as the upper directory has them, without what is
+/// mounted there. Returns the deleted container paths (`/etc/gone`): each
+/// whiteout, and for an opaque or renamed directory each child of `lower` there that
+/// `merged` lacks. A renamed directory is written whole, as in [`write_layer`].
+pub fn write_diff(
+    upper: &Path,
+    merged: &Path,
+    lower: &Path,
+    space: XattrSpace,
+    out: &mut dyn Write,
+) -> std::io::Result<Vec<String>> {
+    let (upper, merged) = (Root::open(upper)?, Root::open_one_mount(merged)?);
+    let lower = Root::open(lower)?;
+    let mut w = Writer {
+        tar: tar::Builder::new(out),
+        links: HashMap::new(),
+    };
+    let mut deleted = Vec::new();
+    w.upper_diff(&upper, &merged, &lower, "", space, &mut deleted)?;
+    w.tar.finish()?;
+    Ok(deleted)
+}
+
 /// All of a container's files under `root` as a tar (`export`). The directories in `skip`
 /// (relative paths: the mounts of a running container) are written empty.
 pub fn write_tree(root: &Path, skip: &[String], out: &mut dyn Write) -> std::io::Result<()> {
@@ -288,6 +322,55 @@ impl Writer<'_> {
                     self.marker(&format!("{child}/.wh..wh..opq"))?;
                 }
                 self.upper_dir(upper, merged, &child, space)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries below `rel` in the upper directory, without markers; deleted paths go
+    /// to `deleted`.
+    fn upper_diff(
+        &mut self,
+        upper: &Root,
+        merged: &Root,
+        lower: &Root,
+        rel: &str,
+        space: XattrSpace,
+        deleted: &mut Vec<String>,
+    ) -> std::io::Result<()> {
+        for (name, st) in upper.children(rel)? {
+            let child = join(rel, &name);
+            if is_whiteout(&st) {
+                deleted.push(format!("/{child}"));
+                continue;
+            }
+            // A mount point of the running container (its /proc, a volume): the mount
+            // point itself, from the upper directory, but not what is mounted there.
+            if merged.stat(&child).is_none() {
+                self.entry(upper, &child, None)?;
+                continue;
+            }
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+                self.entry(merged, &child, Some(&st))?;
+                continue;
+            }
+            let opaque = upper
+                .xattr(&child, &space.name("opaque"))
+                .is_some_and(|v| v == b"y");
+            let renamed = upper.xattr(&child, &space.name("redirect")).is_some();
+            self.entry(merged, &child, None)?;
+            if opaque || renamed {
+                for (gone, _) in lower.children(&child)? {
+                    let path = join(&child, &gone);
+                    if merged.stat(&path).is_none() {
+                        deleted.push(format!("/{path}"));
+                    }
+                }
+            }
+            if renamed {
+                self.tree(merged, &child, &[])?;
+            } else {
+                self.upper_diff(upper, merged, lower, &child, space, deleted)?;
             }
         }
         Ok(())
@@ -711,6 +794,76 @@ mod tests {
             .collect();
         assert!(got.contains(&("/d/secret".to_string(), 1)), "{got:?}");
         assert!(got.contains(&("/r/secret".to_string(), 1)), "{got:?}");
+    }
+
+    #[test]
+    fn diff_writes_changes_without_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (up, lower) = (tmp.path().join("up"), tmp.path().join("lower"));
+        std::fs::create_dir_all(up.join("etc")).unwrap();
+        std::fs::write(up.join("etc/new"), "n").unwrap();
+        std::fs::create_dir_all(up.join("cache")).unwrap();
+        std::fs::write(up.join("cache/kept"), "k").unwrap();
+        std::fs::create_dir_all(lower.join("cache")).unwrap();
+        std::fs::write(lower.join("cache/old"), "o").unwrap();
+        std::fs::write(lower.join("cache/kept"), "k0").unwrap();
+        let (p, k) = (
+            c_path(&up.join("cache")).unwrap(),
+            CString::new("user.overlay.opaque").unwrap(),
+        );
+        // SAFETY: valid C strings and buffer.
+        if unsafe { libc::lsetxattr(p.as_ptr(), k.as_ptr(), b"y".as_ptr().cast(), 1, 0) } != 0 {
+            eprintln!("user xattrs are not supported here: skipped");
+            return;
+        }
+        let mut out = Vec::new();
+        let deleted = write_diff(&up, &up, &lower, XattrSpace::User, &mut out).unwrap();
+        let names: Vec<String> = entries(&out).into_iter().map(|e| e.0).collect();
+        assert_eq!(names, ["cache", "cache/kept", "etc", "etc/new"]);
+        assert_eq!(deleted, ["/cache/old"]);
+    }
+
+    #[test]
+    #[ignore = "needs root to make a whiteout: dev/vm.sh test-root"]
+    fn diff_lists_whiteouts_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (up, lower) = (tmp.path().join("up"), tmp.path().join("lower"));
+        std::fs::create_dir_all(up.join("etc")).unwrap();
+        std::fs::create_dir_all(lower.join("etc")).unwrap();
+        std::fs::write(lower.join("etc/gone"), "").unwrap();
+        let wh = c_path(&up.join("etc/gone")).unwrap();
+        // SAFETY: a valid path; a 0/0 character device is overlayfs's whiteout.
+        assert_eq!(unsafe { libc::mknod(wh.as_ptr(), libc::S_IFCHR, 0) }, 0);
+        let mut out = Vec::new();
+        let deleted = write_diff(&up, &up, &lower, XattrSpace::Trusted, &mut out).unwrap();
+        let names: Vec<String> = entries(&out).into_iter().map(|e| e.0).collect();
+        assert_eq!(names, ["etc"]);
+        assert_eq!(deleted, ["/etc/gone"]);
+    }
+
+    #[test]
+    #[ignore = "needs root to mount: dev/vm.sh test-root"]
+    fn diff_keeps_mount_points_not_their_contents_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (up, lower) = (tmp.path().join("up"), tmp.path().join("lower"));
+        std::fs::create_dir_all(up.join("proc")).unwrap();
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(up.join("note"), "n").unwrap();
+        rustix::mount::mount(
+            "tmpfs",
+            up.join("proc"),
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None,
+        )
+        .unwrap();
+        std::fs::write(up.join("proc/inside"), "mounted").unwrap();
+        let mut out = Vec::new();
+        let written = write_diff(&up, &up, &lower, XattrSpace::Trusted, &mut out);
+        rustix::mount::unmount(up.join("proc"), rustix::mount::UnmountFlags::DETACH).unwrap();
+        assert!(written.unwrap().is_empty());
+        let names: Vec<String> = entries(&out).into_iter().map(|e| e.0).collect();
+        assert_eq!(names, ["note", "proc"]);
     }
 
     #[test]

@@ -552,6 +552,7 @@ pub fn container_spec(
         cri_log: log_file(&pod.log_directory, &config.log_path),
         stdin_fifo: None,
         oci: None,
+        restore: None,
     })
 }
 
@@ -927,6 +928,47 @@ pub fn matches_labels<'a>(
     })
 }
 
+/// The annotations of a checkpoint's `spec.dump`: CRI-O's keys, with
+/// `io.container.manager=cri-o`, because checkpointctl names the container, its pod and
+/// namespace only for the managers it knows. The archive has CRI-O's layout.
+pub fn checkpoint_annotations(
+    record: &super::records::Container,
+    config: &pb::ContainerConfig,
+    sandbox: &super::records::Sandbox,
+    pod: &pb::PodSandboxConfig,
+) -> BTreeMap<String, String> {
+    let meta = config.metadata.clone().unwrap_or_default();
+    let pod_meta = pod.metadata.clone().unwrap_or_default();
+    let name = serde_json::Value::String(meta.name.clone());
+    let mut out = BTreeMap::from([
+        ("io.container.manager", "cri-o".to_string()),
+        (
+            "io.kubernetes.cri-o.Metadata",
+            format!(r#"{{"name":{name},"attempt":{}}}"#, meta.attempt),
+        ),
+        (
+            "io.kubernetes.cri-o.Created",
+            crate::checkpoint::archive::time_of(record.created),
+        ),
+        ("io.kubernetes.cri-o.SandboxID", sandbox.id.clone()),
+        ("io.kubernetes.cri-o.ContainerID", record.id.clone()),
+        ("io.kubernetes.cri-o.Image", record.image.clone()),
+        ("io.kubernetes.cri-o.ImageRef", record.image_ref.clone()),
+        ("io.kubernetes.cri-o.TTY", config.tty.to_string()),
+        ("io.kubernetes.pod.name", pod_meta.name),
+        ("io.kubernetes.pod.namespace", pod_meta.namespace),
+        ("io.kubernetes.pod.uid", pod_meta.uid),
+        ("io.kubernetes.container.name", meta.name),
+    ]);
+    if let Some(ip) = sandbox.ips.first() {
+        out.insert("io.kubernetes.cri-o.IP.0", ip.clone());
+    }
+    if let Some(log) = &record.log_path {
+        out.insert("io.kubernetes.cri-o.LogPath", log.clone());
+    }
+    out.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +994,50 @@ mod tests {
         assert!(oci_cgroups_path(Systemd, "/not/a/slice", "c1").is_err());
     }
     use crate::image::ImageConfig;
+
+    #[test]
+    fn checkpoint_annotations_name_the_pod_and_container() {
+        let record = super::super::records::Container {
+            id: "ctr".into(),
+            sandbox: "sb".into(),
+            created: 1_700_000_000_000_000_000,
+            image: "busybox:1.36".into(),
+            image_ref: "sha256:1".into(),
+            ..Default::default()
+        };
+        let config = pb::ContainerConfig {
+            metadata: Some(pb::ContainerMetadata {
+                name: "c".into(),
+                attempt: 2,
+            }),
+            ..Default::default()
+        };
+        let sandbox = super::super::records::Sandbox {
+            id: "sb".into(),
+            ips: vec!["10.42.0.5".into()],
+            ..Default::default()
+        };
+        let pod = pb::PodSandboxConfig {
+            metadata: Some(pb::PodSandboxMetadata {
+                name: "p".into(),
+                namespace: "ns".into(),
+                uid: "uid-1".into(),
+                attempt: 0,
+            }),
+            ..Default::default()
+        };
+        let a = checkpoint_annotations(&record, &config, &sandbox, &pod);
+        assert_eq!(a["io.container.manager"], "cri-o");
+        assert_eq!(
+            a["io.kubernetes.cri-o.Metadata"],
+            "{\"name\":\"c\",\"attempt\":2}"
+        );
+        assert_eq!(a["io.kubernetes.cri-o.IP.0"], "10.42.0.5");
+        assert_eq!(a["io.kubernetes.pod.namespace"], "ns");
+        assert_eq!(a["io.kubernetes.pod.name"], "p");
+        assert_eq!(a["io.kubernetes.container.name"], "c");
+        assert!(!a.contains_key("io.kubernetes.cri-o.LogPath"));
+    }
 
     #[test]
     fn cgroup_paths_for_both_drivers() {

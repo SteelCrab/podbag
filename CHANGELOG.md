@@ -28,6 +28,17 @@
 - Run pods with `hostUsers: false` in a user namespace of their own, with the IDs the
   kubelet chose. Image files, volumes and image volumes keep their owners through
   idmapped mounts. This needs Linux 6.15 or later, and podbag's own runtime handler.
+- As root, containers on the host's network or on a pod's network mount a `/sys` of
+  their own, as with runc, instead of the host's `/sys` with all its mounts.
+- Checkpoint running containers with CRIU, through the kubelet's checkpoint API or
+  `crictl checkpoint`. The container keeps running, and the archive has CRI-O's layout,
+  so `checkpointctl` reads it.
+- Restore a container from a checkpoint archive: give the archive's path as the
+  container's image. A restore trusts the archive, so it must belong to root. The
+  restored processes keep their AppArmor profile and seccomp filter, image volumes come
+  from the new container, and `attach -it` reaches a restored terminal. Containers of an
+  OCI runtime handler, pods with `hostUsers: false` and mounts with propagation are
+  refused.
 
 ## v0.4.1 (2026-11-30)
 

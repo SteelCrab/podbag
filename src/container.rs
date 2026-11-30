@@ -1213,6 +1213,7 @@ mod linux_launch {
                     cri_log: None,
                     stdin_fifo: None,
                     oci: None,
+                    restore: None,
                 };
                 spec.validate()?;
                 state::create(&dirs, &spec)?;
@@ -1261,6 +1262,7 @@ mod linux_launch {
                         cri_log: None,
                         stdin_fifo: None,
                         oci: None,
+                        restore: None,
                     })
                 })?;
             }

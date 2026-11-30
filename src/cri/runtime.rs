@@ -510,7 +510,33 @@ impl Runtime {
             .as_ref()
             .map(|i| i.image.clone())
             .unwrap_or_default();
-        let image = super::service::find_image(&wanted)?;
+        // An archive's path as the image: a restore, on the image the archive was made on.
+        let archive = crate::checkpoint::restore::archive_path(&wanted);
+        let checkpoint = match &archive {
+            Some(path) => {
+                // Opened once and checked as opened: what is read is what was checked.
+                let file = crate::checkpoint::restore::open_trusted(path).map_err(err)?;
+                let meta = crate::checkpoint::archive::read_meta(&file, path).map_err(err)?;
+                crate::checkpoint::restore::stdio_inherits(&meta.podbag.descriptors, [-1; 3])
+                    .map_err(err)?;
+                Some((file, meta))
+            }
+            None => None,
+        };
+        let image = match &checkpoint {
+            Some((_, m)) => super::service::find_image(&m.config.rootfs_image_ref)
+                .or_else(|_| super::service::find_image(&m.config.rootfs_image_name))
+                .map_err(|_| {
+                    Status::new(
+                        Code::NotFound,
+                        format!(
+                            "image {:?} of the checkpoint not found: pull {} first",
+                            m.config.rootfs_image_name, m.config.rootfs_image_name
+                        ),
+                    )
+                })?,
+            None => super::service::find_image(&wanted)?,
+        };
         // The images of its image volumes, in the order of their mounts.
         let volumes = config
             .mounts
@@ -603,8 +629,9 @@ impl Runtime {
                 let own = self.dirs.container_dir(&id).join("console.log");
                 own.display().to_string()
             });
-        // Input without a terminal comes through a named pipe (attach writes to it).
-        let fifo = (config.stdin && !config.tty).then(|| {
+        // Input without a terminal comes through a named pipe (attach writes to it). A
+        // restored container reads none.
+        let fifo = (config.stdin && !config.tty && checkpoint.is_none()).then(|| {
             self.dirs
                 .container_dir(&id)
                 .join("stdin")
@@ -649,9 +676,31 @@ impl Runtime {
                         crate::linux::lsm::relabel(Path::new(path), label)?;
                     }
                 }
+                if let Some((_, meta)) = &checkpoint {
+                    use crate::checkpoint::restore;
+                    let dir = self.dirs.container_dir(&id);
+                    restore::check_target(&spec)?;
+                    restore::check_namespaces(&meta.podbag, &spec)?;
+                    let given = restore::with_image_binds(&spec, &dir);
+                    restore::plan_mounts(&meta.podbag, &restore::with_start_files(&given, &dir))?;
+                    // The restored processes keep the AppArmor profile they had, most
+                    // often podbag's default, whatever this container asks for.
+                    if found.apparmor {
+                        crate::linux::lsm::ensure_apparmor(crate::lsm::APPARMOR_DEFAULT)?;
+                    }
+                    spec.tty = meta.podbag.tty;
+                    spec.interactive = false;
+                    spec.restore = Some(crate::spec::RestoreFrom {
+                        dir: dir.join("restore").display().to_string(),
+                    });
+                }
                 Ok(spec)
             },
         )
+        .and_then(|()| match (&archive, &checkpoint) {
+            (Some(path), Some((file, _))) => self.unpack_checkpoint(file, path, &id, &log),
+            _ => Ok(()),
+        })
         .and_then(|()| match &fifo {
             Some(path) => rustix::fs::mkfifoat(
                 rustix::fs::CWD,
@@ -672,7 +721,12 @@ impl Runtime {
             id: id.clone(),
             sandbox: sandbox_id,
             created: now_ns(),
-            image: wanted,
+            // A restored container's image is the archive's base image.
+            image: if checkpoint.is_some() {
+                image.name.clone()
+            } else {
+                wanted
+            },
             image_ref: image.digest.clone(),
             log_path: mapping::log_file(&pod_config.log_directory, &config.log_path),
             resources: config.linux.as_ref().and_then(|l| l.resources.clone()),
@@ -693,6 +747,36 @@ impl Runtime {
         self.events
             .send(&id, pb::ContainerEventType::ContainerCreatedEvent);
         Ok(id)
+    }
+
+    /// Unpack a checkpoint archive into the new container's `restore` folder, and start
+    /// its log with the old container's (as CRI-O does). The archive is only read.
+    fn unpack_checkpoint(
+        &self,
+        file: &std::fs::File,
+        archive: &Path,
+        id: &str,
+        log: &str,
+    ) -> crate::Result<()> {
+        use crate::checkpoint::archive;
+        let dir = self.dirs.container_dir(id).join("restore");
+        archive::unpack(file, archive, &dir)?;
+        let old_log = dir.join(archive::LOG_FILE);
+        let log = Path::new(log);
+        if old_log.is_file() && !log.exists() {
+            let copied = log
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::copy(&old_log, log).map(drop));
+            copied.map_err(|e| {
+                Error::io(
+                    format!("cannot write {}", log.display()),
+                    &e,
+                    "check that the pod's log folder is writable",
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub fn start_container(&self, given: &str) -> Answer<()> {
@@ -786,6 +870,58 @@ impl Runtime {
         self.events
             .send(id, pb::ContainerEventType::ContainerStoppedEvent);
         Ok(())
+    }
+
+    /// Checkpoint a running container to `location` (an archive in CRI-O's layout); the
+    /// container keeps running. No event: the CRI has none for it.
+    pub fn checkpoint_container(&self, given: &str, location: &str, timeout: i64) -> Answer<()> {
+        let id = self.container_id(given)?;
+        let lock = self.lock(&id);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let st = state::reconcile(&self.dirs, &id).map_err(err)?;
+        if st.status != RunStatus::Running {
+            return Err(Status::new(
+                Code::FailedPrecondition,
+                format!("container {id} is not running"),
+            ));
+        }
+        if !Path::new(location).is_absolute() {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                "the checkpoint location must be an absolute path",
+            ));
+        }
+        let (record, config) = self.records.container(&id).map_err(err)?;
+        let (sandbox, pod_config) = self.records.sandbox(&record.sandbox).map_err(err)?;
+        #[cfg(target_os = "linux")]
+        {
+            let request = crate::checkpoint::dump::DumpRequest {
+                location: location.to_string(),
+                timeout: u32::try_from(timeout.max(0)).unwrap_or(u32::MAX),
+                created_ns: record.created,
+                rootfs_image: record.image.clone(),
+                rootfs_image_ref: record.image_ref.clone(),
+                annotations: mapping::checkpoint_annotations(
+                    &record,
+                    &config,
+                    &sandbox,
+                    &pod_config,
+                ),
+            };
+            ContainerHandle::from_id(id)
+                .checkpoint(&request)
+                .map_err(|e| match e.what.as_str() {
+                    crate::checkpoint::criu::TOO_SLOW => {
+                        Status::new(Code::DeadlineExceeded, e.to_string())
+                    }
+                    _ => err(e),
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (timeout, config, sandbox, pod_config);
+            Err(err(Error::unsupported_os()))
+        }
     }
 
     pub fn remove_container(&self, given: &str) -> Answer<()> {

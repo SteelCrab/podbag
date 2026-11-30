@@ -2125,6 +2125,7 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 ```
 
 - `crictl` works too: `crictl --runtime-endpoint unix:///run/podbag/cri.sock ps`.
+- Checkpoints need CRIU 4 (`criu`) on the node.
 
 ### How pods run
 
@@ -2230,6 +2231,7 @@ spec:
 - Container events (GetContainerEvents).
 - RuntimeClasses: podbag under other names, and OCI runtimes such as runc and crun.
 - User namespaces for pods (`hostUsers: false`), on Linux 6.15 or later.
+- Checkpoints of running containers, and restores from them (see below).
 
 ### Security profiles
 
@@ -2277,12 +2279,42 @@ spec:
   mount is refused.
 - Where SELinux is off, the labels are ignored, as with containerd.
 
+### Checkpoints
+
+- Checkpoints of running containers (`crictl checkpoint`, and the kubelet's checkpoint
+  API), with CRIU. The container keeps running.
+- The archive has CRI-O's layout: `checkpointctl show` reads it.
+- podbag writes CRI-O's checkpoint archive format, so checkpointctl names the engine CRI-O.
+- A new container restores a checkpoint when its image is the archive's path
+  (`crictl create`). Its log starts with the old container's log.
+- A restore closes established TCP connections: the new pod has a new address.
+- A restore trusts the archive. The restored processes keep the checkpointed
+  credentials, capabilities and security settings, not the new container's
+  `securityContext`. Restore only archives from a source you trust.
+- The archive must be a file of root's that only root may write. A path that ends in a
+  symbolic link is refused.
+- The restored processes keep their AppArmor profile and their seccomp filter
+  (`podbag-default`, podbag's default filter, or a `Localhost` profile). podbag loads
+  `podbag-default` before a restore. Another AppArmor profile must be loaded on the node.
+- Image volumes are not in the archive. A restore mounts the new container's image
+  volumes at the same paths.
+- `kubectl attach -it` and `crictl attach -it` reach the terminal of a restored container.
+- The containers of an `oci` handler cannot be checkpointed, and a pod of an `oci` handler
+  takes no restore. The error names the handler.
+- In a pod with `hostUsers: false`, containers cannot be checkpointed, and the pod takes
+  no restore: CRIU would not keep the pod's user namespace and idmapped mounts.
+- A restored container's mounts have no propagation: a restore that asks for
+  `mountPropagation` is refused.
+
 ### What does not work
 
 - Mount propagation (`mountPropagation`) in a pod with `hostUsers: false`.
 - seccomp profiles that need a seccomp agent (`SCMP_ACT_NOTIFY`), and the `OCI` seccomp
   profile type.
-- Checkpoints.
+- Checkpoints of containers that read input (`stdin: true`), share a PID namespace
+  (`shareProcessNamespace`, `hostPID`), or have mounts with propagation.
+- Checkpoints and restores of `oci` handler containers and of pods with `hostUsers: false`.
+- Restores from OCI checkpoint images, and pod checkpoints (`CheckpointPod`, `RestorePod`).
 - Recursive read-only mounts and user namespaces with an OCI runtime.
 
 ## macOS

@@ -169,10 +169,11 @@ pub(super) fn enter_rootfs(
         mount_fs("mqueue", &mqueue, "mqueue", mqueue_flags, None)?;
     }
 
-    // A new sysfs shows the container's own network devices, and needs a network namespace
-    // of its own (owned by its user namespace). Without one, bind the host's.
+    // A new sysfs shows the network devices of the namespace it is mounted in. Root can
+    // mount one in any network namespace (as runc does); rootless only in one its user
+    // namespace owns, so without one it binds the host's.
     let sys = at("sys");
-    if own_netns {
+    if own_netns || !rootless {
         let writable = if privileged {
             MountFlags::empty()
         } else {
@@ -331,6 +332,12 @@ const READ_ONLY: [&str; 5] = [
     "proc/sys",
     "proc/sysrq-trigger",
 ];
+
+/// Mount the root filesystem of `spec` as root, with the SELinux file label `label`, for a
+/// restore from a checkpoint (`checkpoint::restore`): nothing was made before a clone.
+pub(crate) fn mount_restore_root(spec: &Rootfs, label: Option<&str>) -> Result<()> {
+    mount_root(spec, false, None, label).map(drop)
+}
 
 /// Mount the container's root filesystem (the image overlay, or bind its directory onto
 /// itself, as pivot_root needs a mount). Returns where it is. A `root` made before the

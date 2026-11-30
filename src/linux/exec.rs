@@ -9,7 +9,7 @@
 use super::init::{
     connect_stdio, die_with_parent, exec, os_error, reset_signals, resolve, switch_user,
 };
-use super::spawn::{ContainerStdio, fork_into, wait};
+use super::spawn::{ContainerStdio, Parent, fork_as, wait};
 use crate::containers::ExecOptions;
 use crate::helper::{StatusChannel, StatusMessage};
 use crate::state::{self, Status};
@@ -197,12 +197,12 @@ fn start(id: &str, json: &str) -> Result<Started> {
     })?;
 
     use std::os::fd::AsFd;
-    let forked = match fork_into(cgroup.as_ref().map(|c| c.as_fd())) {
+    let forked = match fork_as(cgroup.as_ref().map(|c| c.as_fd()), Parent::Caller) {
         // The container's processes moved into a group below its own and turned on a
         // controller for the groups below (BuildKit, docker-in-docker): no process may join
         // the top any more. Join its main process's group instead, as runc does.
         Err(e) if e.raw_os_error() == Some(libc::EBUSY) => match &main_group {
-            Some(below) => fork_into(Some(below.as_fd())),
+            Some(below) => fork_as(Some(below.as_fd()), Parent::Caller),
             None => Err(e),
         },
         forked => forked,

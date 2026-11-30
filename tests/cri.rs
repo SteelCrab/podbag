@@ -2193,3 +2193,838 @@ fn crictl_user_namespace_pods_meet_the_other_features() {
         drop(setup);
     }
 }
+
+/// A pod `name` (uid `<name>-1`) from the setup's configuration, with its logs in
+/// `logs/<name>`: its ID and its configuration file.
+fn run_pod(setup: &Setup, name: &str) -> (String, PathBuf) {
+    let logs = setup.dir.join("logs").join(name);
+    pod_with(setup, &format!("{name}-1"), |c| {
+        c["metadata"]["name"] = name.into();
+        c["log_directory"] = logs.display().to_string().into();
+    })
+}
+
+/// A file only root can read (the archive is mode 0600).
+fn read_as_root(path: &std::path::Path) -> Vec<u8> {
+    let out = Command::new("sudo")
+        .args(["-n", "cat"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    out.stdout
+}
+
+/// The entry names of a tar, and the contents of one entry.
+fn tar_names(tar: &[u8]) -> Vec<String> {
+    tar::Archive::new(tar)
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.path().unwrap().display().to_string();
+            name.trim_end_matches('/').to_string()
+        })
+        .collect()
+}
+
+fn tar_file(tar: &[u8], name: &str) -> Vec<u8> {
+    use std::io::Read;
+    let mut a = tar::Archive::new(tar);
+    for e in a.entries().unwrap() {
+        let mut e = e.unwrap();
+        if e.path().unwrap().to_str() == Some(name) {
+            let mut out = Vec::new();
+            e.read_to_end(&mut out).unwrap();
+            return out;
+        }
+    }
+    panic!("{name} is not in the archive: {:?}", tar_names(tar));
+}
+
+/// The lines of a container's log (crictl logs).
+fn log_lines(socket: &str, ctr: &str) -> Vec<String> {
+    stdout(&crictl(socket, &["logs", ctr]))
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Wait until the log has more than `n` lines; its length.
+fn log_grows_past(socket: &str, ctr: &str, n: usize) -> usize {
+    for _ in 0..100 {
+        let now = log_lines(socket, ctr).len();
+        if now > n {
+            return now;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("the log of {ctr} stays at {n} lines");
+}
+
+fn criu_found() -> bool {
+    let found = Command::new("sudo")
+        .args(["-n", "criu", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !found {
+        eprintln!("skipped: criu is not installed");
+    }
+    found
+}
+
+/// A counter in a pod on the host's network, checkpointed to `<dir>/checkpoints/<pod>.tar`.
+struct Counter {
+    pod: String,
+    pod_json: PathBuf,
+    ctr: String,
+    archive: PathBuf,
+}
+
+const COUNTER: &str = "rm /etc/motd; echo kept > /root/note; i=0; while :; do echo $i; echo $i > /tmp/count; i=$((i+1)); sleep 0.1; done";
+
+fn counter_config(
+    image: &str,
+    dir: &std::path::Path,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut config = serde_json::json!({
+        "metadata": {"name": "counter"},
+        "image": {"image": image},
+        "command": ["sh", "-c", COUNTER],
+        "log_path": "counter/0.log",
+        "mounts": [{"container_path": "/data", "host_path": dir.join("data")}]
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        config[k] = v.clone();
+    }
+    config
+}
+
+/// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`. A restore trusts only archives of
+/// root's; they are kept in a folder of root's too.
+fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> PathBuf {
+    let folder = setup.dir.join("checkpoints");
+    let made = Command::new("sudo")
+        .args(["-n", "install", "-d", "-m", "0755"])
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let archive = folder.join(format!("{name}.tar"));
+    let export = format!("--export={}", archive.display());
+    ok(&crictl(&setup.serve.socket, &["checkpoint", &export, ctr]));
+    archive
+}
+
+/// A counter (with `extra` settings) in a new pod `pod`, checkpointed while it counts.
+fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> Counter {
+    let socket = &setup.serve.socket;
+    std::fs::create_dir_all(setup.dir.join("data")).unwrap();
+    let (pod_id, pod_json) = run_pod(setup, pod);
+    let config = counter_config(&setup.image, &setup.dir, extra);
+    let ctr = ok(&create(setup, &pod_id, &pod_json, config));
+    ok(&crictl(socket, &["start", &ctr]));
+    log_grows_past(socket, &ctr, 10);
+    let archive = checkpoint(setup, &ctr, pod);
+    Counter {
+        pod: pod_id,
+        pod_json,
+        ctr,
+        archive,
+    }
+}
+
+/// The configuration of a counter restored from `archive`, with these mounts.
+fn restored_counter(archive: &Path, mounts: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {"name": "counter"},
+        "image": {"image": archive},
+        "log_path": "counter/0.log",
+        "mounts": mounts,
+    })
+}
+
+#[test]
+fn crictl_checkpoints_a_running_container() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let setup = start();
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    let socket = setup.serve.socket.clone();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&c.archive).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let tar = read_as_root(&c.archive);
+    let names = tar_names(&tar);
+    for name in [
+        "checkpoint/inventory.img",
+        "config.dump",
+        "spec.dump",
+        "dump.log",
+        "podbag.json",
+        "rootfs-diff.tar",
+        "deleted.files",
+        "io.kubernetes.cri-o.LogPath",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
+    }
+    let config: serde_json::Value = serde_json::from_slice(&tar_file(&tar, "config.dump")).unwrap();
+    assert_eq!(config["id"], c.ctr.as_str());
+    assert_eq!(config["runtime"], "podbag");
+    let deleted: Vec<String> = serde_json::from_slice(&tar_file(&tar, "deleted.files")).unwrap();
+    assert!(deleted.contains(&"/etc/motd".to_string()), "{deleted:?}");
+    let diff = tar_file(&tar, "rootfs-diff.tar");
+    let changed = tar_names(&diff);
+    for name in ["root/note", "tmp/count"] {
+        assert!(changed.iter().any(|n| n == name), "{name}: {changed:?}");
+    }
+    let podbag: serde_json::Value = serde_json::from_slice(&tar_file(&tar, "podbag.json")).unwrap();
+    assert!(
+        podbag["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["key"] == "/data" && m["from_spec"] == true),
+        "{podbag}"
+    );
+
+    // It still runs.
+    let inspect = ok(&crictl(&socket, &["inspect", &c.ctr]));
+    assert!(inspect.contains("CONTAINER_RUNNING"), "{inspect}");
+    let lines = log_lines(&socket, &c.ctr).len();
+    log_grows_past(&socket, &c.ctr, lines);
+
+    // A location that cannot be written: it fails, and the container runs on, thawed.
+    let failed = crictl(
+        &socket,
+        &["checkpoint", "--export=/proc/podbag-none/ck.tar", &c.ctr],
+    );
+    assert!(!failed.status.success(), "{}", stdout(&failed));
+    let lines = log_lines(&socket, &c.ctr).len();
+    log_grows_past(&socket, &c.ctr, lines);
+    let info: serde_json::Value =
+        serde_json::from_str(&ok(&crictl(&socket, &["inspect", &c.ctr]))).unwrap();
+    let cgroup = std::path::Path::new(info["info"]["cgroup"].as_str().unwrap());
+    let freeze = std::fs::read_to_string(cgroup.join("cgroup.freeze")).unwrap();
+    assert_eq!(freeze.trim(), "0");
+
+    // A container that reads input cannot be checkpointed.
+    let reader = ok(&create(
+        &setup,
+        &c.pod,
+        &c.pod_json,
+        serde_json::json!({
+            "metadata": {"name": "reader"},
+            "image": {"image": setup.image},
+            "command": ["sh", "-c", "cat"],
+            "stdin": true,
+            "log_path": "reader/0.log"
+        }),
+    ));
+    ok(&crictl(&socket, &["start", &reader]));
+    let refused = crictl(
+        &socket,
+        &[
+            "checkpoint",
+            &format!("--export={}", setup.dir.join("reader.tar").display()),
+            &reader,
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("Unimplemented"),
+        "{}",
+        stderr(&refused)
+    );
+    drop(setup);
+}
+
+fn sha256_as_root(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(read_as_root(path));
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn crictl_restores_a_checkpoint_into_a_new_pod() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let setup = start();
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    let socket = setup.serve.socket.clone();
+    let sum = sha256_as_root(&c.archive);
+    let tar = read_as_root(&c.archive);
+    let at: i64 = String::from_utf8(tar_file(&tar_file(&tar, "rootfs-diff.tar"), "tmp/count"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (pod2, pod2_json) = run_pod(&setup, "t2");
+    std::fs::create_dir_all(setup.dir.join("data2")).unwrap();
+    let restored_config = |mounts: bool| {
+        let mut config = serde_json::json!({
+            "metadata": {"name": "counter"},
+            "image": {"image": c.archive},
+            "log_path": "counter/0.log",
+        });
+        if mounts {
+            config["mounts"] = serde_json::json!([{"container_path": "/data", "host_path": setup.dir.join("data2")}]);
+        }
+        config
+    };
+    // A link to it in a folder the test user owns is not trusted: the link could be
+    // turned to another file between the check and the read. The archive itself is.
+    let link = setup.dir.join("link.tar");
+    std::os::unix::fs::symlink(&c.archive, &link).unwrap();
+    let mut untrusted = restored_config(true);
+    untrusted["image"]["image"] = link.display().to_string().into();
+    let refused = create(&setup, &pod2, &pod2_json, untrusted);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("symbolic link"),
+        "{}",
+        stderr(&refused)
+    );
+    let refused = create(&setup, &pod2, &pod2_json, restored_config(false));
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("needs mounts at: /data"),
+        "{}",
+        stderr(&refused)
+    );
+    let restored = ok(&create(&setup, &pod2, &pod2_json, restored_config(true)));
+    let inspect = ok(&crictl(&socket, &["inspect", &restored]));
+    assert!(inspect.contains("CONTAINER_CREATED"), "{inspect}");
+
+    ok(&crictl(&socket, &["start", &restored]));
+    wait_running(&socket, &restored);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let counts: Vec<i64> = log_lines(&socket, &restored)
+        .iter()
+        .map(|l| {
+            l.trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("not a count: {l:?}"))
+        })
+        .collect();
+    assert_eq!(counts.first(), Some(&0), "the old log comes first");
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
+    assert!(*counts.last().unwrap() > at, "{counts:?} stays at {at}");
+    let exec = |args: &[&str]| {
+        let mut all = vec!["exec", "-s", restored.as_str()];
+        all.extend_from_slice(args);
+        crictl(&socket, &all)
+    };
+    assert_eq!(ok(&exec(&["cat", "/root/note"])), "kept");
+    assert!(!exec(&["test", "-e", "/etc/motd"]).status.success());
+    let now: i64 = ok(&exec(&["cat", "/tmp/count"])).parse().unwrap();
+    assert!(now > at, "{now} <= {at}");
+
+    // The archive is only read: the same again works.
+    assert_eq!(sha256_as_root(&c.archive), sum);
+    let mut again = restored_config(true);
+    again["metadata"]["name"] = "again".into();
+    again["log_path"] = "again/0.log".into();
+    let second = ok(&create(&setup, &pod2, &pod2_json, again));
+    ok(&crictl(&socket, &["rm", &second]));
+
+    ok(&crictl(&socket, &["stop", "-t", "1", &restored]));
+    let inspect = ok(&crictl(&socket, &["inspect", &restored]));
+    assert!(inspect.contains("CONTAINER_EXITED"), "{inspect}");
+    ok(&crictl(&socket, &["rm", &restored]));
+    for pod in [&c.pod, &pod2] {
+        ok(&crictl(&socket, &["stopp", pod]));
+        ok(&crictl(&socket, &["rmp", pod]));
+    }
+    assert_eq!(ok(&crictl(&socket, &["pods", "-q"])), "");
+    drop(setup);
+}
+
+fn wait_running(socket: &str, ctr: &str) {
+    for _ in 0..100 {
+        if ok(&crictl(socket, &["inspect", ctr])).contains("CONTAINER_RUNNING") {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!(
+        "{ctr} does not run: {}",
+        ok(&crictl(socket, &["inspect", ctr]))
+    );
+}
+
+#[test]
+fn crictl_restores_a_container_with_a_terminal() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let setup = start();
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({"tty": true}));
+    let socket = setup.serve.socket.clone();
+    let tar = read_as_root(&c.archive);
+    let at: i64 = String::from_utf8(tar_file(&tar_file(&tar, "rootfs-diff.tar"), "tmp/count"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (pod2, pod2_json) = run_pod(&setup, "t2");
+    std::fs::create_dir_all(setup.dir.join("data2")).unwrap();
+    let restored = ok(&create(
+        &setup,
+        &pod2,
+        &pod2_json,
+        serde_json::json!({
+            "metadata": {"name": "counter"},
+            "image": {"image": c.archive},
+            "log_path": "counter/0.log",
+            "mounts": [{"container_path": "/data", "host_path": setup.dir.join("data2")}]
+        }),
+    ));
+    ok(&crictl(&socket, &["start", &restored]));
+    wait_running(&socket, &restored);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let last: i64 = log_lines(&socket, &restored)
+        .last()
+        .map(|l| l.trim().parse().unwrap())
+        .unwrap();
+    assert!(last > at, "the log stays at {last}, the archive had {at}");
+    ok(&crictl(&socket, &["stop", "-t", "1", &restored]));
+    let inspect = ok(&crictl(&socket, &["inspect", &restored]));
+    assert!(inspect.contains("CONTAINER_EXITED"), "{inspect}");
+    drop(setup);
+}
+
+/// A shell on a terminal, checkpointed while it waits for input and restored into a new
+/// pod: `crictl attach -it` reaches the restored terminal, which the keeper holds.
+#[test]
+fn crictl_attaches_to_a_restored_terminal() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let setup = start();
+    let socket = setup.serve.socket.clone();
+    let shell = |image: &str| {
+        serde_json::json!({
+            "metadata": {"name": "term"},
+            "image": {"image": image},
+            "command": ["sh"],
+            "stdin": true,
+            "tty": true,
+            "log_path": "term/0.log"
+        })
+    };
+    let (pod, pod_json) = run_pod(&setup, "t");
+    let ctr = ok(&create(&setup, &pod, &pod_json, shell(&setup.image)));
+    ok(&crictl(&socket, &["start", &ctr]));
+    let (mut child, mut term) =
+        on_terminal(crictl_command(&socket, &["attach", "-it", &ctr]), 30, 100);
+    term.write_all(b"cd /tmp; echo before-$((6*7))\r").unwrap();
+    read_until(&mut term, "before-42", Duration::from_secs(10));
+    child.kill().unwrap();
+    let _ = child.wait();
+    drop(term);
+    let archive = checkpoint(&setup, &ctr, "term");
+
+    let (pod2, pod2_json) = run_pod(&setup, "t2");
+    let restored = ok(&create(
+        &setup,
+        &pod2,
+        &pod2_json,
+        shell(&archive.display().to_string()),
+    ));
+    ok(&crictl(&socket, &["start", &restored]));
+    wait_running(&socket, &restored);
+    // The same shell: its working folder, input, output and the terminal's size.
+    let (mut child, mut term) = on_terminal(
+        crictl_command(&socket, &["attach", "-it", &restored]),
+        30,
+        100,
+    );
+    term.write_all(b"\r").unwrap();
+    read_until(&mut term, "# ", Duration::from_secs(10));
+    term.write_all(b"echo hi-$((6*7)) $(pwd)\r").unwrap();
+    read_until(&mut term, "hi-42 /tmp", Duration::from_secs(10));
+    term.write_all(b"stty size\r").unwrap();
+    read_until(&mut term, "30 100", Duration::from_secs(10));
+    // Leaving keeps it running; a new attach reaches the same terminal.
+    child.kill().unwrap();
+    let _ = child.wait();
+    drop(term);
+    std::thread::sleep(Duration::from_secs(1));
+    let inspect = ok(&crictl(&socket, &["inspect", &restored]));
+    assert!(inspect.contains("CONTAINER_RUNNING"), "{inspect}");
+    let (mut child, mut term) = on_terminal(
+        crictl_command(&socket, &["attach", "-it", &restored]),
+        40,
+        120,
+    );
+    term.write_all(b"stty size\r").unwrap();
+    read_until(&mut term, "40 120", Duration::from_secs(10));
+    term.write_all(b"exit\r").unwrap();
+    assert_eq!(
+        wait_with_timeout(&mut child, Duration::from_secs(20)),
+        Some(0)
+    );
+    assert!(wait_for(
+        &|| ok(&crictl(&socket, &["inspect", &restored])).contains("CONTAINER_EXITED")
+    ));
+    drop(setup);
+}
+
+/// The host PID of a container's first process.
+fn host_pid(socket: &str, ctr: &str) -> u64 {
+    let info: serde_json::Value =
+        serde_json::from_str(&ok(&crictl(socket, &["inspect", "-o", "json", ctr]))).unwrap();
+    info["info"]["pid"].as_u64().unwrap()
+}
+
+/// Checkpoints of containers under podbag's default seccomp filter and AppArmor profile
+/// (what every pod gets on an AppArmor host with the kubelet's seccompDefault), and under
+/// a `Localhost` seccomp profile: the restored processes keep their profiles, whatever the
+/// new container asks for.
+#[test]
+fn crictl_restores_the_security_profiles_of_a_checkpoint() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let apparmor = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+        .is_ok_and(|v| v.starts_with('Y'));
+    if !apparmor {
+        eprintln!("AppArmor is off: only the seccomp checks run");
+    }
+    let setup = start();
+    let socket = setup.serve.socket.clone();
+    let deny_mkdir = setup.dir.join("deny-mkdir.json");
+    std::fs::write(
+        &deny_mkdir,
+        r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+    )
+    .unwrap();
+    let mut defaults = serde_json::json!({"seccomp": {"profile_type": 0}});
+    if apparmor {
+        defaults["apparmor"] = serde_json::json!({"profile_type": 0});
+    }
+    let confined = checkpointed_counter(
+        &setup,
+        "confined",
+        serde_json::json!({"linux": {"security_context": defaults}}),
+    );
+    // Each round tries a mkdir, which the profile denies.
+    let probe = "i=0; while :; do if mkdir /tmp/m 2>/dev/null; then echo made; rmdir /tmp/m; \
+                 else echo denied; fi; echo $i > /tmp/count; i=$((i+1)); sleep 0.1; done";
+    let localhost = checkpointed_counter(
+        &setup,
+        "localhost",
+        serde_json::json!({
+            "command": ["sh", "-c", probe],
+            "linux": {"security_context": {"seccomp": {"profile_type": 2,
+                "localhost_ref": deny_mkdir.display().to_string()}}}
+        }),
+    );
+    // The new containers ask for no profiles at all.
+    let mut unconfined = serde_json::json!({"seccomp": {"profile_type": 1}});
+    if apparmor {
+        unconfined["apparmor"] = serde_json::json!({"profile_type": 1});
+    }
+    let restore = |c: &Counter, pod: &str| {
+        let (pod, pod_json) = run_pod(&setup, pod);
+        let mut config = restored_counter(
+            &c.archive,
+            serde_json::json!([{"container_path": "/data", "host_path": setup.dir.join("data")}]),
+        );
+        config["linux"] = serde_json::json!({"security_context": unconfined});
+        let ctr = ok(&create(&setup, &pod, &pod_json, config));
+        ok(&crictl(&socket, &["start", &ctr]));
+        wait_running(&socket, &ctr);
+        let n = log_lines(&socket, &ctr).len();
+        log_grows_past(&socket, &ctr, n);
+        ctr
+    };
+
+    let restored = restore(&confined, "confined-r");
+    let pid = host_pid(&socket, &restored);
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert!(status.contains("Seccomp:\t2"), "{status}");
+    if apparmor {
+        let label = read_as_root(Path::new(&format!("/proc/{pid}/attr/current")));
+        let label = String::from_utf8(label).unwrap();
+        assert_eq!(
+            label.trim_end_matches(['\n', '\0']),
+            "podbag-default (enforce)"
+        );
+    }
+    // The keeper's signals reach the confined processes.
+    ok(&crictl(&socket, &["stop", "-t", "1", &restored]));
+    assert!(ok(&crictl(&socket, &["inspect", &restored])).contains("CONTAINER_EXITED"));
+
+    let restored = restore(&localhost, "localhost-r");
+    let pid = host_pid(&socket, &restored);
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert!(status.contains("Seccomp:\t2"), "{status}");
+    let n = log_lines(&socket, &restored).len();
+    log_grows_past(&socket, &restored, n + 5);
+    let lines = log_lines(&socket, &restored);
+    assert!(lines.iter().all(|l| l == "denied"), "{lines:?}");
+    // An exec gets the new container's settings: no filter, so its mkdir works.
+    ok(&crictl(
+        &socket,
+        &["exec", "-s", &restored, "mkdir", "/tmp/e"],
+    ));
+    ok(&crictl(&socket, &["stop", "-t", "1", &restored]));
+    drop(setup);
+}
+
+/// Image volumes are external mounts at the checkpoint (a composefs one is mounted nowhere
+/// on the host); a restore mounts the new container's image volumes for CRIU. Mounts with
+/// propagation are refused on both sides.
+#[test]
+fn crictl_restores_image_volumes_from_the_new_container() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    for sb in [
+        Sandbox::new(),
+        Sandbox::with_env("PODBAG_IMAGE_MOUNT", "hardlink"),
+    ] {
+        let method = sb
+            .env
+            .iter()
+            .find(|(k, _)| k == "PODBAG_IMAGE_MOUNT")
+            .map_or("default", |(_, v)| v.as_str())
+            .to_string();
+        let setup = start_in(sb);
+        let socket = setup.serve.socket.clone();
+        let vol = volume_image(&setup);
+        let data =
+            serde_json::json!({"container_path": "/data", "host_path": setup.dir.join("data")});
+        let img = serde_json::json!({"container_path": "/img", "image": {"image": vol}});
+        let c = checkpointed_counter(
+            &setup,
+            "t",
+            serde_json::json!({"mounts": [data.clone(), img.clone()]}),
+        );
+        let tar = read_as_root(&c.archive);
+        let podbag: serde_json::Value =
+            serde_json::from_slice(&tar_file(&tar, "podbag.json")).unwrap();
+        assert!(
+            podbag["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["key"] == "/img" && m["from_spec"] == true),
+            "{method}: {podbag}"
+        );
+
+        let (pod2, pod2_json) = run_pod(&setup, "t2");
+        // The archive has no image: the new container must name one.
+        let refused = create(
+            &setup,
+            &pod2,
+            &pod2_json,
+            restored_counter(&c.archive, serde_json::json!([data.clone()])),
+        );
+        assert!(!refused.status.success(), "{method}");
+        assert!(
+            stderr(&refused).contains("needs mounts at: /img"),
+            "{method}: {}",
+            stderr(&refused)
+        );
+        // A restored mount is a private copy: propagation is refused.
+        let mut shared = data.clone();
+        shared["propagation"] = 2.into();
+        let mut config = restored_counter(&c.archive, serde_json::json!([shared, img.clone()]));
+        config["linux"] = serde_json::json!({"security_context": {"privileged": true}});
+        let refused = create(&setup, &pod2, &pod2_json, config);
+        assert!(!refused.status.success(), "{method}");
+        assert!(
+            stderr(&refused).contains("/data has propagation"),
+            "{method}: {}",
+            stderr(&refused)
+        );
+
+        let restored = ok(&create(
+            &setup,
+            &pod2,
+            &pod2_json,
+            restored_counter(&c.archive, serde_json::json!([data.clone(), img.clone()])),
+        ));
+        ok(&crictl(&socket, &["start", &restored]));
+        wait_running(&socket, &restored);
+        let n = log_lines(&socket, &restored).len();
+        log_grows_past(&socket, &restored, n);
+        let exec = |cmd: &str| {
+            stdout(&crictl(
+                &socket,
+                &["exec", "-s", &restored, "sh", "-c", cmd],
+            ))
+        };
+        assert_eq!(exec("cat /img/data/hello.txt"), "hello", "{method}");
+        let touched = exec("touch /img/x 2>&1; echo rc=$?");
+        assert!(
+            touched.contains("Read-only file system"),
+            "{method}: {touched}"
+        );
+        let line = exec("grep ' /img ' /proc/mounts");
+        assert!(
+            line.contains("ro,") && line.contains("noexec"),
+            "{method}: {line}"
+        );
+        // The restore mounted the image in a mount namespace of its own: not on the host.
+        assert!(!mounted(&format!("{restored}/restore-images")), "{method}");
+        ok(&crictl(&socket, &["stop", "-t", "1", &restored]));
+        ok(&crictl(&socket, &["rm", &restored]));
+
+        if method == "default" {
+            // A mount that receives the host's mounts cannot be checkpointed.
+            let mut slave = data.clone();
+            slave["propagation"] = 1.into();
+            let ctr = ok(&create(
+                &setup,
+                &c.pod,
+                &c.pod_json,
+                serde_json::json!({
+                    "metadata": {"name": "slave"},
+                    "image": {"image": setup.image},
+                    "command": ["sleep", "300"],
+                    "log_path": "slave/0.log",
+                    "mounts": [slave],
+                }),
+            ));
+            ok(&crictl(&socket, &["start", &ctr]));
+            let refused = crictl(
+                &socket,
+                &[
+                    "checkpoint",
+                    &format!("--export={}", setup.dir.join("slave.tar").display()),
+                    &ctr,
+                ],
+            );
+            assert!(!refused.status.success());
+            let err = stderr(&refused);
+            assert!(
+                err.contains("Unimplemented") && err.contains("/data has propagation"),
+                "{err}"
+            );
+        }
+        drop(setup);
+    }
+}
+
+/// runc and crun have a checkpoint of their own: podbag refuses both sides for the
+/// containers of an `oci` handler, and names the handler.
+#[test]
+fn crictl_refuses_checkpoints_with_an_oci_runtime() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let Some((setup, _, _)) = start_oci(Sandbox::new()) else {
+        return;
+    };
+    let socket = setup.serve.socket.clone();
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    let (pod, pod_json) = pod_on(&setup, "runc", "oci-1", |c| {
+        c["metadata"]["name"] = "oci".into();
+    });
+    let ctr = ok(&create(
+        &setup,
+        &pod,
+        &pod_json,
+        oci_ctr(&setup.image, "first", &["sleep", "300"], false),
+    ));
+    ok(&crictl(&socket, &["start", &ctr]));
+    let archive = setup.dir.join("oci.tar");
+    let refused = crictl(
+        &socket,
+        &[
+            "checkpoint",
+            &format!("--export={}", archive.display()),
+            &ctr,
+        ],
+    );
+    assert!(!refused.status.success());
+    let err = stderr(&refused);
+    assert!(
+        err.contains("Unimplemented") && err.contains("runtime handler \"runc\""),
+        "{err}"
+    );
+    assert!(!archive.exists());
+    assert!(ok(&crictl(&socket, &["inspect", &ctr])).contains("CONTAINER_RUNNING"));
+    let refused = create(
+        &setup,
+        &pod,
+        &pod_json,
+        restored_counter(
+            &c.archive,
+            serde_json::json!([{"container_path": "/data", "host_path": setup.dir.join("data")}]),
+        ),
+    );
+    assert!(!refused.status.success());
+    let err = stderr(&refused);
+    assert!(err.contains("runtime handler \"runc\""), "{err}");
+    ok(&crictl(&socket, &["stop", "-t", "1", &ctr]));
+    drop(setup);
+}
+
+/// A pod with `hostUsers: false`: CRIU would not keep the pod's user namespace and its
+/// idmapped mounts, so both sides are refused.
+#[test]
+fn crictl_refuses_checkpoints_in_user_namespace_pods() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let setup = start_userns(Sandbox::new(), &[]);
+    let socket = setup.serve.socket.clone();
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    std::fs::create_dir_all(setup.dir.join("logs/sleeper")).unwrap();
+    // A PID namespace per container, as a checkpoint needs.
+    let (out, pod_json) = runp_userns(&setup, "", "u", 1);
+    let pod = ok(&out);
+    let ctr = ok(&create(
+        &setup,
+        &pod,
+        &pod_json,
+        serde_json::json!({
+            "metadata": {"name": "sleeper"},
+            "image": {"image": setup.image},
+            "command": ["sleep", "300"],
+            "log_path": "sleeper/0.log",
+        }),
+    ));
+    ok(&crictl(&socket, &["start", &ctr]));
+    let refused = crictl(
+        &socket,
+        &[
+            "checkpoint",
+            &format!("--export={}", setup.dir.join("userns.tar").display()),
+            &ctr,
+        ],
+    );
+    assert!(!refused.status.success());
+    let err = stderr(&refused);
+    assert!(
+        err.contains("Unimplemented") && err.contains("hostUsers: false"),
+        "{err}"
+    );
+    assert!(ok(&crictl(&socket, &["inspect", &ctr])).contains("CONTAINER_RUNNING"));
+    // The kubelet maps the IDs of a pod's volumes into its user namespace.
+    let refused = create(
+        &setup,
+        &pod,
+        &pod_json,
+        restored_counter(
+            &c.archive,
+            serde_json::json!([{"container_path": "/data", "host_path": setup.dir.join("data"),
+                                "uid_mappings": userns_range(), "gid_mappings": userns_range()}]),
+        ),
+    );
+    assert!(!refused.status.success());
+    let err = stderr(&refused);
+    assert!(err.contains("hostUsers: false"), "{err}");
+    ok(&crictl(&socket, &["stop", "-t", "1", &ctr]));
+    drop(setup);
+}

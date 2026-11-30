@@ -410,13 +410,23 @@ fn set_namespace(file: &File, flag: i32) -> Result<()> {
     Ok(())
 }
 
-/// Fork with clone3, directly into `cgroup` when given. Returns 0 in the child and the
-/// child's PID in the parent. The caller must be single-threaded, as with fork.
-pub(super) fn fork_into(cgroup: Option<std::os::fd::BorrowedFd<'_>>) -> std::io::Result<u32> {
+/// Fork with clone3, directly into `cgroup` when given, as a child of `parent`. Returns 0
+/// in the child and the child's PID in the parent. The caller must be single-threaded, as
+/// with fork.
+pub(crate) fn fork_as(
+    cgroup: Option<std::os::fd::BorrowedFd<'_>>,
+    parent: Parent,
+) -> std::io::Result<u32> {
     let mut args = clone_args(0);
     if let Some(fd) = cgroup {
         args.flags |= CLONE_INTO_CGROUP;
         args.cgroup = std::os::fd::AsRawFd::as_raw_fd(&fd) as u64;
+    }
+    if parent == Parent::Grandparent {
+        // The kernel takes the exit signal from this process (SIGCHLD); asking for one
+        // here is an error.
+        args.flags |= libc::CLONE_PARENT as u64;
+        args.exit_signal = 0;
     }
     // SAFETY: clone3 without CLONE_VM behaves like fork; the caller is single-threaded.
     let ret = unsafe {

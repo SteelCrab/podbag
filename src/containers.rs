@@ -701,6 +701,48 @@ impl ContainerHandle {
         }
     }
 
+    /// Checkpoint the running container with CRIU into an archive (`podbag cri`); the
+    /// container keeps running.
+    #[cfg(target_os = "linux")]
+    pub fn checkpoint(&self, request: &crate::checkpoint::dump::DumpRequest) -> Result<()> {
+        let json = serde_json::to_string(request).map_err(|e| {
+            Error::new(
+                ErrorKind::Internal,
+                "cannot encode a checkpoint request",
+                e.to_string(),
+                "report this bug",
+            )
+        })?;
+        let mut helper = crate::helper::spawn_with_args(
+            &["__checkpoint", &self.id, &json],
+            std::process::Stdio::null(),
+            std::process::Stdio::null(),
+            std::process::Stdio::inherit(),
+            None,
+        )?;
+        // The helper stops CRIU at its own limit; this one catches a helper that hangs
+        // elsewhere, or dies without thawing the container.
+        use crate::checkpoint::dump;
+        let limit = dump::limit(request.timeout) + dump::MARGIN;
+        let pid = helper.pid();
+        let (result, killed) = dump::run_with_deadline(pid, limit, || helper.wait_done());
+        if killed {
+            dump::clean_after_timeout(&self.id, &request.location);
+            return Err(Error::new(
+                ErrorKind::Runtime,
+                crate::checkpoint::criu::TOO_SLOW,
+                format!(
+                    "container {} was not checkpointed within {} seconds: the checkpoint \
+                     was stopped, and the container thawed",
+                    self.id,
+                    limit.as_secs()
+                ),
+                "give the checkpoint a longer timeout",
+            ));
+        }
+        result.map(drop)
+    }
+
     /// A new image of the container's image plus its changes (`docker commit`).
     pub fn commit(&self, options: &crate::build::CommitOptions) -> Result<crate::build::Built> {
         #[cfg(target_os = "linux")]

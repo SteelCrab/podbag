@@ -145,6 +145,7 @@ impl Cri {
                 })
                 .to_string(),
             );
+            info.insert("checkpoint".to_string(), checkpoint_info().to_string());
         }
         pb::StatusResponse {
             status: Some(pb::RuntimeStatus {
@@ -254,6 +255,13 @@ impl Service for Cri {
                 self.runtime.stop_container(&r.container_id, r.timeout)?;
                 Ok(pb::StopContainerResponse {})
             }),
+            "RuntimeService/CheckpointContainer" => {
+                call(request, |r: pb::CheckpointContainerRequest| {
+                    self.runtime
+                        .checkpoint_container(&r.container_id, &r.location, r.timeout)?;
+                    Ok(pb::CheckpointContainerResponse {})
+                })
+            }
             "RuntimeService/RemoveContainer" => call(request, |r: pb::RemoveContainerRequest| {
                 self.runtime.remove_container(&r.container_id)?;
                 Ok(pb::RemoveContainerResponse {})
@@ -470,6 +478,18 @@ pub fn find_image(wanted: &str) -> Result<Image, Status> {
         .filter(|i| i.digest == found.id)
         .find(|i| tag.as_ref().is_none_or(|t| &i.name == t))
         .ok_or_else(|| Status::new(Code::NotFound, format!("image {wanted:?} not found")))
+}
+
+/// For `crictl info`: the CRIU version that checkpoints use, or why there is none.
+fn checkpoint_info() -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    let version = crate::checkpoint::criu::version();
+    #[cfg(not(target_os = "linux"))]
+    let version: Result<String, Error> = Err(Error::unsupported_os());
+    match version {
+        Ok(v) => serde_json::json!({ "criu": v }),
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
 }
 
 /// A podbag error as a gRPC status.
