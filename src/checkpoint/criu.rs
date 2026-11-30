@@ -13,6 +13,25 @@ use std::path::{Path, PathBuf};
 /// The largest message CRIU sends (its own receive buffer is the same size).
 const MAX_MESSAGE: usize = 40960;
 
+/// Make CRIU's log file `path` (in its work folder) before CRIU runs, with the container's
+/// SELinux file `label`. CRIU hands its log to code that runs as the container's processes
+/// (a dump's parasite; a restore's restorer, after the label switch), and SELinux lets them
+/// write only to files of their own label. CRIU truncates the file and keeps its label.
+/// Nothing to do without a label (SELinux off).
+pub fn labelled_log(path: &Path, label: Option<&str>) -> Result<()> {
+    let Some(label) = label else {
+        return Ok(());
+    };
+    std::fs::File::create(path).map_err(|e| {
+        Error::io(
+            format!("cannot make {}", path.display()),
+            &e,
+            "check the free disk space",
+        )
+    })?;
+    crate::linux::lsm::label_file(path, label)
+}
+
 /// Where the CRIU binary is: `PODBAG_CRIU`, then `criu` in `PATH`, then the usual places.
 pub fn binary() -> Result<PathBuf> {
     let env = std::env::var("PODBAG_CRIU").ok();
@@ -408,6 +427,20 @@ pub fn version() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs root: dev/root-lib-tests.sh"]
+    fn criu_logs_get_the_container_file_label_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("dump.log");
+        labelled_log(&log, None).unwrap();
+        assert!(!log.exists());
+        let label = "system_u:object_r:container_file_t:s0:c1,c2";
+        labelled_log(&log, Some(label)).unwrap();
+        let mut buf = [0u8; 128];
+        let n = rustix::fs::lgetxattr(&log, c"security.selinux", &mut buf).unwrap();
+        assert_eq!(&buf[..n], label.as_bytes());
+    }
 
     #[test]
     fn log_errors_keeps_errors_and_what_led_to_them() {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The CRI validation suite (critest from cri-tools) against `podbag cri serve`, with the
-# tests of features podbag does not have skipped (each with its reason below). Runs on
+# tests podbag fails by design skipped (each with its reason below). Runs on
 # Linux as root; needs critest, the CNI plugins (bridge, host-local, portmap) and network.
 #
 # usage: sudo dev/cri/critest.sh PODBAG CRITEST [CNI_BIN_DIR] [extra critest flags...]
@@ -39,10 +39,17 @@ i=0
 while [ ! -S "$sock" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 
 # Skipped, and why:
-# - user namespaces (hostUsers: false): not supported for pods yet.
-# - checkpoint and restore: not supported.
-# - image volumes (mounts of an image): not supported.
-# - runtime handlers other than the default.
-skip='[Uu]ser[ _]?[Nn]amespace|[Cc]heckpoint|[Ii]mage [Vv]olume|image volume|runtime handler'
+# - UserNamespaces "runtime should support NamespaceMode_POD": critest maps the pod to
+#   host IDs below 65536. podbag refuses those (they belong to the host's users); the
+#   kubelet maps pods from 65536 up.
+# - Image Volume "should correctly mount image and enforce read-only": critest wants a
+#   program in the image volume to run. podbag mounts image volumes noexec.
+# - SELinux "privileged ... should error on create with wrong options": podbag does not
+#   check the SELinux options of a container in a privileged pod (it runs as spc_t).
+# critest v1.37.0 has no specs for checkpoints or runtime handlers (its --runtime-handler
+# flag runs every spec with one handler), and registers its SELinux specs only where
+# SELinux is on. There, run this script as system_u (for example with systemd-run): a
+# privileged container and the pod's own process get podbag's SELinux user and role.
+skip='NamespaceMode_POD|should correctly mount image and enforce read-only|is privileged should error on create with wrong options'
 "$critest" --runtime-endpoint "unix://$sock" --image-endpoint "unix://$sock" \
   --ginkgo.skip "$skip" "$@"

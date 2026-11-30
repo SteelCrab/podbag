@@ -2218,8 +2218,8 @@ spec:
 - The reason `OOMKilled` when a container ran out of memory.
 - Statistics of containers and pods, from their cgroups (`crictl stats`, `crictl statsp`).
 - Security: users and groups, a read-only root, privileged containers, capabilities,
-  `allowPrivilegeEscalation: false`, seccomp profiles (see below), masked and read-only
-  paths, kernel settings (sysctls), devices.
+  `allowPrivilegeEscalation: false`, seccomp and AppArmor profiles and SELinux labels
+  (see below), masked and read-only paths, kernel settings (sysctls), devices.
 - Mounts, with host-to-container and bidirectional propagation.
 - A `Bidirectional` mount needs a host path on a shared mount (`findmnt -o PROPAGATION`).
   The kubelet's folder is shared. podbag does not change the host's mounts.
@@ -2241,6 +2241,8 @@ spec:
   format. podbag reads it when it creates the container.
 - The rules apply to the node's CPU type. Calls of other CPU types (32-bit calls on
   x86_64) fail with `ENOSYS`.
+- With an `oci` handler, runc or crun makes the filter with libseccomp. Calls of CPU
+  types that the profile does not list then get libseccomp's bad-architecture action.
 - Unknown system call names are skipped, as with runc.
 - A rule without argument conditions wins over the rules with conditions for the same
   call, as with runc and crun.
@@ -2283,8 +2285,8 @@ spec:
 
 - Checkpoints of running containers (`crictl checkpoint`, and the kubelet's checkpoint
   API), with CRIU. The container keeps running.
-- The archive has CRI-O's layout: `checkpointctl show` reads it.
-- podbag writes CRI-O's checkpoint archive format, so checkpointctl names the engine CRI-O.
+- The archive has CRI-O's layout: `checkpointctl show` reads it and names the engine
+  CRI-O.
 - A new container restores a checkpoint when its image is the archive's path
   (`crictl create`). Its log starts with the old container's log.
 - A restore closes established TCP connections: the new pod has a new address.
@@ -2296,6 +2298,10 @@ spec:
 - The restored processes keep their AppArmor profile and their seccomp filter
   (`podbag-default`, podbag's default filter, or a `Localhost` profile). podbag loads
   `podbag-default` before a restore. Another AppArmor profile must be loaded on the node.
+- Commands that `kubectl exec` starts get the new container's settings.
+- Where SELinux is on, a restored process gets the new pod's SELinux label, with its
+  categories, as with CRI-O. So it can use its new root filesystem, `/dev/shm` and image
+  volumes.
 - Image volumes are not in the archive. A restore mounts the new container's image
   volumes at the same paths.
 - `kubectl attach -it` and `crictl attach -it` reach the terminal of a restored container.

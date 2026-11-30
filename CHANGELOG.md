@@ -4,41 +4,45 @@
 
 ### Kubernetes
 
-- `kubectl attach -it`, `kubectl run -it` and `crictl attach -it` work with containers
+- Use `kubectl attach -it`, `kubectl run -it` and `crictl attach -it` with containers
   that have a terminal (`tty: true`). Input and size changes reach the terminal, and its
   output comes as it is written. Leaving the session keeps the container running.
-- Mounts with `mountPropagation: Bidirectional` work. A mount that a privileged container
+- Use mounts with `mountPropagation: Bidirectional`. A mount that a privileged container
   makes below such a mount appears on the host and in other pods that mount the same host
   path. The host path must be on a shared mount, as with containerd and CRI-O.
 - Mount images as volumes in pods (`volumes[].image`), with or without `subPath`. The
-  mount is read-only and noexec, and podbag keeps the image while a container uses it.
+  mount is read-only and noexec. podbag keeps the image while a container uses it.
 - Run containers with seccomp profiles from files on the node (`Localhost`), in the OCI
   or the Docker format. Commands that `kubectl exec` starts get the same profile.
-- Confine containers with AppArmor where it is enabled: `podbag-default` for
-  `RuntimeDefault` and for containers without a profile (podbag loads it), or a profile
-  loaded on the node (`Localhost`).
-- Label containers and the commands exec'd in them for SELinux where it is enabled:
-  `container_t` with categories of the pod's own, and `container_file_t` on their files,
-  and relabel the volumes the kubelet asks to relabel.
-- `podbag cri serve --runtime-handlers <file>` adds RuntimeClass handlers. A handler is
-  podbag under another name, or an OCI runtime such as runc or crun. podbag still makes the
-  pod, its network, the images and the logs; the keeper watches the containers. An OCI
-  runtime's containers get the same seccomp, AppArmor and SELinux settings, Bidirectional
-  mounts, image volumes and `attach -it`.
+- Confine containers with AppArmor where it is enabled. `RuntimeDefault` and containers
+  without a profile get `podbag-default`, which podbag loads. A `Localhost` profile must
+  be loaded on the node.
+- Label containers and the commands exec'd in them for SELinux where it is enabled. They
+  run as `container_t` with categories of the pod's own, and their files get
+  `container_file_t`. Volumes that the kubelet asks to relabel get the same label.
+- Add RuntimeClass handlers with `podbag cri serve --runtime-handlers <file>`. A handler
+  is podbag under another name, or an OCI runtime such as runc or crun. podbag still makes
+  the pod, its network, the images and the logs, and the keeper watches the containers.
+  An OCI runtime's containers get the same seccomp, AppArmor and SELinux settings,
+  Bidirectional mounts, image volumes and `attach -it`.
 - Run pods with `hostUsers: false` in a user namespace of their own, with the IDs the
   kubelet chose. Image files, volumes and image volumes keep their owners through
   idmapped mounts. This needs Linux 6.15 or later, and podbag's own runtime handler.
-- As root, containers on the host's network or on a pod's network mount a `/sys` of
-  their own, as with runc, instead of the host's `/sys` with all its mounts.
 - Checkpoint running containers with CRIU, through the kubelet's checkpoint API or
-  `crictl checkpoint`. The container keeps running, and the archive has CRI-O's layout,
-  so `checkpointctl` reads it.
+  `crictl checkpoint`. The container keeps running. The archive has CRI-O's layout, so
+  `checkpointctl` reads it.
 - Restore a container from a checkpoint archive: give the archive's path as the
   container's image. A restore trusts the archive, so it must belong to root. The
-  restored processes keep their AppArmor profile and seccomp filter, image volumes come
-  from the new container, and `attach -it` reaches a restored terminal. Containers of an
-  OCI runtime handler, pods with `hostUsers: false` and mounts with propagation are
-  refused.
+  restored processes keep their AppArmor profile and seccomp filter, and get the new
+  pod's SELinux label. Image volumes come from the new container, and `attach -it`
+  reaches a restored terminal. Containers of an OCI runtime handler, in pods with
+  `hostUsers: false` or with mounts that propagate get no checkpoint and no restore.
+
+### Container runtime
+
+- Run root containers on the host's network or on a pod's network with a `/sys` of their
+  own, as runc does, instead of the host's `/sys` with all its mounts. This applies to
+  the Docker API too.
 
 ### Runtime
 

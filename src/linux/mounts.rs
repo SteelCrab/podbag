@@ -383,7 +383,9 @@ fn sharing(mountinfo: &str, id: u64) -> Option<(&str, bool)> {
 
 /// Copies of the bind mounts whose source is a folder or a file, which show the IDs of the
 /// user namespace `userns` (idmapped mounts). Made in the host's user namespace: idmapping
-/// needs its privileges. Device nodes and other sources are left out.
+/// needs its privileges. Device nodes and other sources are left out. A bind with
+/// propagation is refused: an idmapped copy is private, and would take the place of a
+/// Bidirectional bind's peer copy (the CRI server refuses these at create already).
 pub(super) fn prepare_idmapped(
     userns: BorrowedFd<'_>,
     mounts: &[Mount],
@@ -391,11 +393,21 @@ pub(super) fn prepare_idmapped(
     let mut prepared = BTreeMap::new();
     for mount in mounts {
         let MountSource::Bind {
-            path, shallow_ro, ..
+            path,
+            shallow_ro,
+            propagation,
         } = &mount.source
         else {
             continue;
         };
+        if !propagation.is_private() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("cannot mount {path} at {} with propagation", mount.target),
+                "in a pod's user namespace a bind is a private copy with the pod's IDs",
+                "leave the propagation out, or run the container without the pod's user namespace",
+            ));
+        }
         let mapped = std::fs::metadata(path).and_then(|meta| {
             if !(meta.is_dir() || meta.is_file()) {
                 return Ok(None);
@@ -1354,5 +1366,33 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("which is not shared"), "{text}");
         assert!(text.contains(p.to_str().unwrap()), "{text}");
+    }
+
+    #[test]
+    fn idmapped_binds_refuse_propagation() {
+        let userns = std::fs::File::open("/proc/self/ns/user").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for propagation in [
+            crate::volume::Propagation::Bidirectional,
+            crate::volume::Propagation::HostToContainer,
+        ] {
+            let m = Mount {
+                source: MountSource::Bind {
+                    path: tmp.path().display().to_string(),
+                    propagation,
+                    shallow_ro: false,
+                },
+                target: "/data".into(),
+                read_only: false,
+                copy_up: false,
+            };
+            // Refused before any idmapping: a peer copy of the same target is never
+            // replaced by a private one.
+            let Err(err) = prepare_idmapped(userns.as_fd(), &[m]) else {
+                panic!("a bind with propagation was idmapped");
+            };
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+            assert!(err.what.contains("/data with propagation"), "{err:?}");
+        }
     }
 }

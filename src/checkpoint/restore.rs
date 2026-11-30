@@ -83,6 +83,21 @@ pub fn check_target(spec: &ContainerSpec) -> Result<()> {
     Ok(())
 }
 
+/// CRIU's LSM options for a restore under SELinux, as runc gives them for CRI-O:
+/// `(lsm_profile, lsm_mount_context)`. Without them each restored task gets back its old
+/// process label, whose categories are the old pod's, and cannot use the new root,
+/// `/dev/shm` or image volumes, which carry the new pod's file label. CRIU's own mounts
+/// (`/dev/shm`, other tmpfs) get the new file label. Both are None without SELinux.
+pub fn selinux_options(security: &crate::spec::Security) -> (Option<String>, Option<String>) {
+    match &security.selinux_label {
+        Some(label) => (
+            Some(format!("selinux:{label}")),
+            security.mount_label.clone(),
+        ),
+        None => (None, None),
+    }
+}
+
 /// Where a restore mounts the new container's image volumes for CRIU to bind, in the
 /// container's folder: `<n>` for the n-th image mount.
 pub fn images_dir(container_dir: &Path) -> PathBuf {
@@ -345,6 +360,8 @@ pub(crate) fn start(
     use rustix::mount::{MountPropagationFlags, UnmountFlags};
     use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
+    // The CRI server checked this at create; a spec written by hand was not.
+    check_target(spec)?;
     let dir = Path::new(&from.dir);
     let failed = |what: &str| {
         let what = what.to_string();
@@ -498,6 +515,9 @@ pub(crate) fn start(
             })
             .into_iter()
             .collect();
+        let (lsm_profile, lsm_mount_context) = selinux_options(&spec.security);
+        let label = spec.security.mount_label.as_deref();
+        super::criu::labelled_log(&dir.join(archive::RESTORE_LOG), label)?;
         let opts = CriuOpts {
             images_dir_fd: images.as_raw_fd(),
             work_dir_fd: Some(work.as_raw_fd()),
@@ -522,6 +542,8 @@ pub(crate) fn start(
             file_locks: Some(true),
             tcp_close: Some(true),
             orphan_pts_master: Some(dump.tty),
+            lsm_profile,
+            lsm_mount_context,
             ..Default::default()
         };
         let mut swrk = Swrk::start(Spawn {
@@ -852,6 +874,50 @@ mod tests {
             assert_eq!(err.kind, ErrorKind::Unsupported);
             assert!(err.why.contains("/data has propagation"), "{err:?}");
         }
+    }
+
+    /// A spec written by hand skips the CRI server's checks: the restore itself refuses,
+    /// before it reads the archive or makes a mount namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_refuses_what_a_restore_cannot_give() {
+        let from = crate::spec::RestoreFrom {
+            dir: "/nonexistent/podbag-restore".into(),
+        };
+        let mut userns = spec();
+        userns.namespaces.user = Some("/run/podbag/cri/ns/p/user".into());
+        let mut oci = spec();
+        oci.oci = Some(crate::spec::OciRuntime {
+            handler: "runc".into(),
+            path: "/usr/sbin/runc".into(),
+            root: "/run/x".into(),
+            args: Vec::new(),
+            cgroups_path: String::new(),
+            systemd_cgroup: false,
+        });
+        for (s, why) in [(userns, "hostUsers: false"), (oci, "\"runc\"")] {
+            let parent = crate::linux::Parent::Caller;
+            let Err(err) = start(&s, &from, [-1; 3], None, parent) else {
+                panic!("the restore went on");
+            };
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+            assert!(err.why.contains(why), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_restore_under_selinux_gets_the_new_labels() {
+        let mut s = spec();
+        assert_eq!(selinux_options(&s.security), (None, None));
+        s.security.selinux_label = Some("system_u:system_r:container_t:s0:c3,c4".into());
+        s.security.mount_label = Some("system_u:object_r:container_file_t:s0:c3,c4".into());
+        assert_eq!(
+            selinux_options(&s.security),
+            (
+                Some("selinux:system_u:system_r:container_t:s0:c3,c4".to_string()),
+                Some("system_u:object_r:container_file_t:s0:c3,c4".to_string())
+            )
+        );
     }
 
     #[test]

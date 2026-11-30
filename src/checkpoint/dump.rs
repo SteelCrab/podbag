@@ -273,6 +273,9 @@ fn run(id: &str, json: &str) -> Result<()> {
             .map_err(io_fail("cannot make the checkpoint's work folder"))?;
     }
 
+    let label = spec.security.mount_label.as_deref();
+    criu::labelled_log(&staging.0.join(archive::DUMP_LOG), label)?;
+
     // 3. What the restore needs: stdio, external mounts, namespaces.
     let gone = |e: std::io::Error| {
         Error::io(

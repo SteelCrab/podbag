@@ -647,53 +647,12 @@ impl Runtime {
                 let mut spec = mapping::container_spec(
                     &id, &name, &config, &view, &image, rootfs, digest, &views, driver, &found,
                 )?;
-                // The image and its EROFS metadata are mounted: a missing sub path fails
-                // now, with the kubelet's CreateContainerError, not at start.
-                for m in &spec.mounts {
-                    check_sub_path(m)?;
-                }
                 spec.stdin_fifo = fifo.clone();
                 spec.cri_log = Some(log.clone());
                 spec.oci = oci.clone();
-                // Compile the profile now, so that a bad one fails here, not at the start.
-                if spec.security.seccomp_profile.is_some() {
-                    let keep =
-                        crate::caps::effective(&spec.security.cap_add, &spec.security.cap_drop)?;
-                    crate::linux::seccomp_filter(&spec.security, keep)?;
-                }
-                if let Some(profile) = &spec.security.apparmor_profile {
-                    crate::linux::lsm::ensure_apparmor(profile)?;
-                }
-                for label in [&spec.security.selinux_label, &spec.security.mount_label]
-                    .into_iter()
-                    .flatten()
-                {
-                    crate::linux::lsm::check_selinux_context(label)?;
-                }
-                // Volumes the kubelet asks to relabel get the container's file label.
-                if let Some(label) = &spec.security.mount_label {
-                    for path in relabelled(&config.mounts) {
-                        crate::linux::lsm::relabel(Path::new(path), label)?;
-                    }
-                }
-                if let Some((_, meta)) = &checkpoint {
-                    use crate::checkpoint::restore;
-                    let dir = self.dirs.container_dir(&id);
-                    restore::check_target(&spec)?;
-                    restore::check_namespaces(&meta.podbag, &spec)?;
-                    let given = restore::with_image_binds(&spec, &dir);
-                    restore::plan_mounts(&meta.podbag, &restore::with_start_files(&given, &dir))?;
-                    // The restored processes keep the AppArmor profile they had, most
-                    // often podbag's default, whatever this container asks for.
-                    if found.apparmor {
-                        crate::linux::lsm::ensure_apparmor(crate::lsm::APPARMOR_DEFAULT)?;
-                    }
-                    spec.tty = meta.podbag.tty;
-                    spec.interactive = false;
-                    spec.restore = Some(crate::spec::RestoreFrom {
-                        dir: dir.join("restore").display().to_string(),
-                    });
-                }
+                let dir = self.dirs.container_dir(&id);
+                let restore = checkpoint.as_ref().map(|(_, m)| (&m.podbag, dir.as_path()));
+                prepare_spec(&mut spec, &config.mounts, restore, found.apparmor)?;
                 Ok(spec)
             },
         )
@@ -1442,6 +1401,63 @@ fn relabelled(mounts: &[pb::Mount]) -> impl Iterator<Item = &str> {
         .map(|m| m.host_path.as_str())
 }
 
+/// Check a new container's mapped spec, and do on the host what it needs: load its
+/// AppArmor profile, relabel its volumes. `restore` is the archive's `podbag.json` and the
+/// container's folder when it is restored from a checkpoint; a restore is checked first,
+/// so a refused one changes nothing on the host.
+fn prepare_spec(
+    spec: &mut crate::spec::ContainerSpec,
+    mounts: &[pb::Mount],
+    restore: Option<(&crate::checkpoint::archive::PodbagDump, &Path)>,
+    apparmor: bool,
+) -> crate::Result<()> {
+    use crate::checkpoint::restore as rst;
+    if let Some((dump, dir)) = restore {
+        rst::check_target(spec)?;
+        rst::check_namespaces(dump, spec)?;
+        let given = rst::with_image_binds(spec, dir);
+        rst::plan_mounts(dump, &rst::with_start_files(&given, dir))?;
+    }
+    // The image and its EROFS metadata are mounted: a missing sub path fails now, with the
+    // kubelet's CreateContainerError, not at start.
+    for m in &spec.mounts {
+        check_sub_path(m)?;
+    }
+    // Compile the profile now, so that a bad one fails here, not at the start.
+    if spec.security.seccomp_profile.is_some() {
+        let keep = crate::caps::effective(&spec.security.cap_add, &spec.security.cap_drop)?;
+        crate::linux::seccomp_filter(&spec.security, keep)?;
+    }
+    if let Some(profile) = &spec.security.apparmor_profile {
+        crate::linux::lsm::ensure_apparmor(profile)?;
+    }
+    for label in [&spec.security.selinux_label, &spec.security.mount_label]
+        .into_iter()
+        .flatten()
+    {
+        crate::linux::lsm::check_selinux_context(label)?;
+    }
+    // Volumes the kubelet asks to relabel get the container's file label.
+    if let Some(label) = &spec.security.mount_label {
+        for path in relabelled(mounts) {
+            crate::linux::lsm::relabel(Path::new(path), label)?;
+        }
+    }
+    if let Some((dump, dir)) = restore {
+        // The restored processes keep the AppArmor profile they had, most often podbag's
+        // default, whatever this container asks for.
+        if apparmor {
+            crate::linux::lsm::ensure_apparmor(crate::lsm::APPARMOR_DEFAULT)?;
+        }
+        spec.tty = dump.tty;
+        spec.interactive = false;
+        spec.restore = Some(crate::spec::RestoreFrom {
+            dir: dir.join("restore").display().to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// An image mount's sub path must exist in its image (the CRI asks runtimes to fail).
 /// The image's lower layer (its tree, or its mounted EROFS metadata) holds every folder
 /// and file name, so no overlay is needed to look.
@@ -1500,6 +1516,48 @@ pub fn stop_signal(signal: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_restore_changes_nothing_on_the_host() {
+        use crate::checkpoint::archive::{Kind, Namespaces, PodbagDump};
+        let tmp = tempfile::tempdir().unwrap();
+        let volume = tmp.path().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        let label = |p: &Path| {
+            let mut buf = [0u8; 256];
+            rustix::fs::lgetxattr(p, c"security.selinux", &mut buf)
+                .map(|n| buf[..n].to_vec())
+                .ok()
+        };
+        let before = label(&volume);
+        let mut spec = crate::spec::spec_fixture();
+        spec.namespaces.user = Some("/run/podbag/cri/ns/p/user".into());
+        spec.security.selinux_label = Some("system_u:system_r:container_t:s0:c1,c2".into());
+        spec.security.mount_label = Some("system_u:object_r:container_file_t:s0:c1,c2".into());
+        let mounts = [pb::Mount {
+            container_path: "/data".into(),
+            host_path: volume.display().to_string(),
+            selinux_relabel: true,
+            ..Default::default()
+        }];
+        let dump = PodbagDump {
+            version: 1,
+            tty: false,
+            descriptors: Vec::new(),
+            namespaces: Namespaces {
+                net: Kind::Pod,
+                ipc: Kind::Pod,
+                uts: Kind::Pod,
+            },
+            mounts: Vec::new(),
+        };
+        // The restore's refusal comes first: no SELinux check, no relabel.
+        let err = prepare_spec(&mut spec, &mounts, Some((&dump, tmp.path())), false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert!(err.why.contains("hostUsers: false"), "{err:?}");
+        assert_eq!(label(&volume), before);
+        assert!(spec.restore.is_none());
+    }
 
     #[test]
     fn only_mounts_asking_for_it_are_relabelled() {

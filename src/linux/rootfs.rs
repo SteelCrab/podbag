@@ -24,7 +24,8 @@ pub(super) fn enter_rootfs(
     // then the copies of the host's mounts stay slaves (they receive, never send), as with
     // runc's rslave. A Bidirectional mount is the exception: it is a peer copy taken before
     // the container was cloned (`prepare_detached`), so it sends as well as receives. New
-    // mounts made here are private either way.
+    // mounts made here stay in the container, except those made below a Bidirectional
+    // mount (here or later by the container): they reach the host too, as with runc.
     let receive = mounts.iter().any(|m| {
         matches!(&m.source, crate::volume::MountSource::Bind { propagation, .. } if !propagation.is_private())
     });

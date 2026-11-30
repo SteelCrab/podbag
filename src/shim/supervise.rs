@@ -630,11 +630,11 @@ pub(super) fn run(
                 }
                 Ok((linux::Spawned { pid: started.pid }, None))
             }),
-        // The CRI server refuses this at create; a spec written by hand gets the same answer.
-        (Some(rt), Some(_)) => Err(crate::checkpoint::restore::oci_refused(&rt.handler)),
         // A container made from a checkpoint: CRIU restores its processes in place of the
-        // command (CRI containers have no bridge to attach).
-        (None, Some(from)) => {
+        // command (CRI containers have no bridge to attach). The restore checks its target
+        // again (an OCI runtime, a user namespace, propagation), as a spec written by hand
+        // skips the CRI server's checks.
+        (_, Some(from)) => {
             crate::checkpoint::restore::start(&run_spec, from, io.stdio.fds, group.as_ref(), parent)
                 .map(|r| (linux::Spawned { pid: r.pid }, r.terminal))
         }
