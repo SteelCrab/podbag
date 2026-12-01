@@ -1083,8 +1083,16 @@ fn crictl_picks_a_runtime_handler_per_pod() {
     let status: serde_json::Value =
         serde_json::from_str(&ok(&crictl(&socket, &["inspectp", &pod]))).unwrap();
     assert_eq!(status["status"]["runtimeHandler"], "alias");
-    let listed = ok(&crictl(&socket, &["pods", "-o", "json"]));
-    assert!(listed.contains(r#""runtimeHandler": "alias""#), "{listed}");
+    // Read by field: crictl's protojson output varies its spaces from build to build.
+    let listed: serde_json::Value =
+        serde_json::from_str(&ok(&crictl(&socket, &["pods", "-o", "json"]))).unwrap();
+    let handlers: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["runtimeHandler"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(handlers, ["alias"], "{listed}");
     let (refused, _) = runp(&setup, "nope", "b-1", |c| {
         c["metadata"]["name"] = "b".into();
     });
