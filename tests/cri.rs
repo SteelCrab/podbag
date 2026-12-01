@@ -1720,3 +1720,476 @@ fn crictl_runs_oci_containers_with_profiles_mounts_and_a_terminal() {
     drop(setup);
     drop(host);
 }
+
+/// Host ID 2_621_440 (40 × 65536, as the kubelet picks) maps container ID 0.
+const HOST_ID: u32 = 2_621_440;
+
+/// `start_with` for pods with user namespaces, with `extra` arguments for `cri serve`.
+/// After joining the pod's user namespace, the starter has only the rights of the owner of
+/// root's files, as on a host where podbag's folders belong to root: the sandbox's data
+/// folder is given to root, and the test's folder above it is opened to others (only this
+/// sandbox's; the sandbox removes it as root). A fake CNI plugin gives pods an address
+/// (their network namespace is their own) and does nothing else.
+fn start_userns(sb: Sandbox, extra: &[&str]) -> Setup {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(sb.tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let owned = Command::new("sudo")
+        .args(["-n", "chown", "-R", "0:0"])
+        .arg(sb.data())
+        .status()
+        .unwrap();
+    assert!(owned.success());
+    let dir = cri_dir(&sb);
+    for sub in ["net.d", "bin"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let plugin = dir.join("bin/fake");
+    std::fs::write(
+        &plugin,
+        "#!/bin/sh\ncat >/dev/null\n[ \"$CNI_COMMAND\" = ADD ] && echo '{\"cniVersion\":\"1.0.0\",\"ips\":[{\"address\":\"10.88.7.2/24\"}]}'\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join("net.d/10-fake.conflist"),
+        r#"{"cniVersion":"1.0.0","name":"fake","plugins":[{"type":"fake"}]}"#,
+    )
+    .unwrap();
+    let bin = dir.join("bin").display().to_string();
+    let mut args = vec!["--cni-bin-dir", bin.as_str()];
+    args.extend(extra);
+    start_with(sb, &args)
+}
+
+/// The kubelet's ID range for a pod with a user namespace.
+fn userns_range() -> serde_json::Value {
+    serde_json::json!([{"host_id": HOST_ID, "container_id": 0, "length": 65536}])
+}
+
+/// True when the AppArmor `label` confines a process with podbag-default.
+///
+/// With kernel.apparmor_restrict_unprivileged_unconfined=1 (Ubuntu's default), a process
+/// under the `unconfined` label without CAP_MAC_OVERRIDE in the host's user namespace can
+/// change its profile only by stacking: the kernel turns `exec podbag-default` into
+/// `podbag-default//&unconfined` (audit: "change_profile unprivileged unconfined converted
+/// to stacking"). A process in a pod's user namespace never has that capability at execve,
+/// nor has CRIU's restorer once it gave a restored task its capabilities back. A stack
+/// confines with every profile in it, and `unconfined` allows everything, so the stack
+/// confines exactly as podbag-default does. A podbag that runs under a profile of its own
+/// (`podbag-dev (unconfined)` in the test VM) gets plain `podbag-default`.
+fn podbag_default(label: &str) -> bool {
+    matches!(
+        label,
+        "podbag-default (enforce)" | "podbag-default//&unconfined (enforce)"
+    )
+}
+
+/// `runp` of a pod (`name`, uid `<name>-1`) in a user namespace of its own (its own
+/// network, IPC and PID namespaces; `pid` 0: one for the pod, held by `__pause`, 1: one
+/// per container) on `handler`.
+fn runp_userns(setup: &Setup, handler: &str, name: &str, pid: i32) -> (Output, PathBuf) {
+    runp(setup, handler, &format!("{name}-1"), |c| {
+        c["metadata"]["name"] = name.into();
+        c["hostname"] = "userns-pod".into();
+        c["linux"]["security_context"]["namespace_options"] = serde_json::json!({
+            "network": 0, "pid": pid, "ipc": 0,
+            "userns_options": {"mode": 0, "uids": userns_range(), "gids": userns_range()}
+        });
+    })
+}
+
+#[test]
+fn crictl_runs_a_pod_in_its_own_user_namespace() {
+    if !ready() {
+        return;
+    }
+    let setup = start_userns(Sandbox::new(), &[]);
+    let (socket, dir, image) = (
+        setup.serve.socket.clone(),
+        setup.dir.clone(),
+        setup.image.clone(),
+    );
+    // The kubelet makes each container's log folder.
+    std::fs::create_dir_all(dir.join("logs/main")).unwrap();
+    let info: serde_json::Value =
+        serde_json::from_str(&ok(&crictl(&socket, &["info", "-o", "json"]))).unwrap();
+    assert_eq!(
+        info["runtimeHandlers"][0]["features"]["user_namespaces"], true,
+        "{info}"
+    );
+    let range = userns_range();
+    let (out, pod_json) = runp_userns(&setup, "", "u", 0);
+    let pod = ok(&out);
+    let status: serde_json::Value =
+        serde_json::from_str(&ok(&crictl(&socket, &["inspectp", "-o", "json", &pod]))).unwrap();
+    let userns = &status["status"]["linux"]["namespaces"]["options"]["usernsOptions"];
+    assert_eq!(userns["uids"][0]["hostId"], HOST_ID, "{status}");
+
+    // A container with a volume and an OOM score, and a sibling that runs as user 1000.
+    let vol = dir.join("vol");
+    std::fs::create_dir_all(&vol).unwrap();
+    // A CreateContainer whose pod config leaves the user namespace out: the container
+    // still goes into the pod's, with the maps the pod was made with.
+    let mut bare_pod: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pod_json).unwrap()).unwrap();
+    bare_pod["linux"]["security_context"]["namespace_options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("userns_options");
+    let bare_pod_json = dir.join("bare-pod.json");
+    std::fs::write(&bare_pod_json, bare_pod.to_string()).unwrap();
+    let run = |config: serde_json::Value, pod_config: &Path| {
+        let id = ok(&create(&setup, &pod, pod_config, config));
+        ok(&crictl(&socket, &["start", &id]));
+        id
+    };
+    let main = run(
+        serde_json::json!({
+            "metadata": {"name": "main"},
+            "image": {"image": image},
+            "command": ["sh", "-c", "echo started; exec sleep 3017"],
+            "log_path": "main/0.log",
+            "mounts": [{"container_path": "/data", "host_path": vol,
+                        "uid_mappings": range, "gid_mappings": range}],
+            "linux": {"resources": {"oom_score_adj": -500}}
+        }),
+        &pod_json,
+    );
+    let user = run(
+        serde_json::json!({
+            "metadata": {"name": "user"},
+            "image": {"image": image},
+            "command": ["sleep", "3018"],
+            "linux": {"security_context": {"run_as_user": {"value": 1000}}}
+        }),
+        &bare_pod_json,
+    );
+    let sh =
+        |ctr: &str, script: &str| ok(&crictl(&socket, &["exec", "-s", ctr, "sh", "-c", script]));
+    let words = |s: String| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+    assert_eq!(sh(&main, "id -u"), "0");
+    assert_eq!(
+        words(sh(&main, "cat /proc/self/uid_map")),
+        ["0", "2621440", "65536"]
+    );
+    assert_eq!(sh(&main, "stat -c %u:%g /etc/passwd"), "0:0");
+    assert_eq!(sh(&main, "hostname"), "userns-pod");
+    assert_eq!(
+        words(sh(&main, "cat /proc/sys/net/ipv4/ping_group_range")),
+        ["0", "65535"]
+    );
+    assert!(sh(&main, "tr '\\0' ' ' </proc/1/cmdline").contains("__pause"));
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        sh(&main, "stat -c %u /data"),
+        std::fs::metadata(&vol).unwrap().uid().to_string()
+    );
+    sh(&main, "touch /data/made-inside");
+    assert_eq!(std::fs::metadata(vol.join("made-inside")).unwrap().uid(), 0);
+    // Streamed exec (SPDY) and logs.
+    assert_eq!(stdout(&crictl(&socket, &["exec", &main, "id", "-u"])), "0");
+    let mut logs = String::new();
+    for _ in 0..50 {
+        logs = stdout(&crictl(&socket, &["logs", &main]));
+        if logs.contains("started") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(logs, "started");
+    // On the host: the processes run as the pod's IDs, in one user namespace.
+    let pid_of = |command: &str| {
+        let out = Command::new("pgrep")
+            .args(["-xf", command])
+            .output()
+            .unwrap();
+        stdout(&out).parse::<u32>().unwrap()
+    };
+    let (main_pid, user_pid) = (pid_of("sleep 3017"), pid_of("sleep 3018"));
+    assert_eq!(host_uid(main_pid), HOST_ID);
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/{main_pid}/oom_score_adj"))
+            .unwrap()
+            .trim(),
+        "-500"
+    );
+    assert_eq!(host_uid(user_pid), HOST_ID + 1000);
+    let user_ns = |pid: u32| {
+        let out = Command::new("sudo")
+            .args(["-n", "readlink"])
+            .arg(format!("/proc/{pid}/ns/user"))
+            .output()
+            .unwrap();
+        ok(&out)
+    };
+    assert_eq!(user_ns(main_pid), user_ns(user_pid));
+
+    for ctr in [&main, &user] {
+        ok(&crictl(&socket, &["stop", "-t", "1", ctr]));
+        ok(&crictl(&socket, &["rm", ctr]));
+    }
+    ok(&crictl(&socket, &["stopp", &pod]));
+    ok(&crictl(&socket, &["rmp", &pod]));
+    assert_eq!(ok(&crictl(&socket, &["pods", "-q"])), "");
+    // The user namespace was released with the others.
+    let held = Command::new("sudo")
+        .args(["-n", "ls", "-A"])
+        .arg(setup.sb.runtime().join("cri/ns"))
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&held), "");
+    drop(setup);
+}
+
+/// The first `Uid:` value of process `pid`: its real user on the host.
+fn host_uid(pid: u32) -> u32 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status.lines().find(|l| l.starts_with("Uid:")).unwrap();
+    line.split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u32>()
+        .unwrap()
+}
+
+/// A pod with `hostUsers: false` and the other features: image volumes (composefs and
+/// hard-link trees) with the image's owners, read-only and noexec; seccomp and AppArmor
+/// profiles in its containers and execs; attach to a terminal; a Bidirectional mount and
+/// an OCI handler refused with a clear error.
+#[test]
+fn crictl_user_namespace_pods_meet_the_other_features() {
+    if !ready() {
+        return;
+    }
+    for sb in [
+        Sandbox::new(),
+        Sandbox::with_env("PODBAG_IMAGE_MOUNT", "hardlink"),
+    ] {
+        let method = sb
+            .env
+            .iter()
+            .find(|(k, _)| k == "PODBAG_IMAGE_MOUNT")
+            .map_or("default", |(_, v)| v.as_str())
+            .to_string();
+        let first = method == "default";
+        let handlers = handlers_file(
+            &sb,
+            serde_json::json!({"handlers": [{"name": "runc", "kind": "oci", "path": "/bin/false"}]}),
+        );
+        let setup = start_userns(sb, &["--runtime-handlers", &handlers]);
+        let (socket, dir) = (setup.serve.socket.clone(), setup.dir.clone());
+        let cri = |args: &[&str]| crictl(&socket, args);
+        let vol = volume_image(&setup);
+        let (out, pod_json) = runp_userns(&setup, "", "mix", 1);
+        let pod = ok(&out);
+        // A container with `extra` settings: its ID, or crictl's error output.
+        let run = |name: &str, command: &[&str], extra: serde_json::Value| {
+            let mut config = serde_json::json!({
+                "metadata": {"name": name},
+                "image": {"image": setup.image},
+                "command": command,
+                "log_path": format!("{name}.log")
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                config[key] = value.clone();
+            }
+            let out = create(&setup, &pod, &pod_json, config);
+            if !out.status.success() {
+                return Err(stderr(&out));
+            }
+            let id = stdout(&out);
+            let out = cri(&["start", &id]);
+            if !out.status.success() {
+                return Err(stderr(&out));
+            }
+            Ok(id)
+        };
+        let sh = |ctr: &str, script: &str| {
+            let out = cri(&["exec", "-s", ctr, "sh", "-c", script]);
+            format!("{}{}", stdout(&out), stderr(&out))
+        };
+
+        // Image volumes: the image's files with their owners in the pod (root's are the
+        // pod root's), read-only and noexec; whole, and a file as the sub path.
+        let img = run(
+            "img",
+            &["sleep", "300"],
+            serde_json::json!({"mounts": [
+                {"container_path": "/img", "image": {"image": vol}},
+                {"container_path": "/hello", "image": {"image": vol},
+                 "image_sub_path": "data/hello.txt"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(sh(&img, "cat /img/data/hello.txt"), "hello", "{method}");
+        assert_eq!(sh(&img, "cat /hello"), "hello", "{method}");
+        assert_eq!(
+            sh(&img, "stat -c %u:%g /img/data/hello.txt /hello"),
+            "0:0\n0:0",
+            "{method}"
+        );
+        let touched = sh(&img, "touch /img/x 2>&1; echo rc=$?");
+        assert!(
+            touched.contains("Read-only file system"),
+            "{method}: {touched}"
+        );
+        let ran = sh(&img, "/img/data/run.sh; echo rc=$?");
+        assert!(ran.contains("rc=126"), "{method}: {ran}");
+        let line = sh(&img, "grep ' /img ' /proc/mounts");
+        assert!(
+            line.contains("ro,") && line.contains("noexec"),
+            "{method}: {line}"
+        );
+        ok(&cri(&["stop", "-t", "1", &img]));
+        ok(&cri(&["rm", &img]));
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!mountinfo.contains("image-stage"), "{method}: {mountinfo}");
+        if !first {
+            drop(setup);
+            continue;
+        }
+
+        // The runtime handler `runc` reports no user namespaces, and a pod with one is
+        // refused on it at once.
+        let info: serde_json::Value =
+            serde_json::from_str(&ok(&cri(&["info", "-o", "json"]))).unwrap();
+        let features = |name: &str| {
+            info["runtimeHandlers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["name"].as_str().unwrap_or("") == name)
+                .map(|h| h["features"]["user_namespaces"].clone())
+        };
+        assert_eq!(features(""), Some(serde_json::json!(true)), "{info}");
+        assert_ne!(features("runc"), Some(serde_json::json!(true)), "{info}");
+        let (refused, _) = runp_userns(&setup, "runc", "oci", 1);
+        assert!(!refused.status.success());
+        let why = stderr(&refused);
+        assert!(
+            why.contains("InvalidArgument") && why.contains("does not support user namespaces"),
+            "{why}"
+        );
+
+        // A Bidirectional mount: refused with a clear error, as Kubernetes forbids it too.
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let bidir = run(
+            "bidir",
+            &["sleep", "300"],
+            serde_json::json!({"mounts": [{"container_path": "/data", "host_path": shared,
+                "propagation": 2, "uid_mappings": userns_range(), "gid_mappings": userns_range()}]}),
+        )
+        .unwrap_err();
+        assert!(
+            bidir.contains("Unimplemented")
+                && bidir.contains("propagation")
+                && bidir.contains("hostUsers"),
+            "{bidir}"
+        );
+
+        // seccomp: a Localhost profile in the container and its execs.
+        let deny_mkdir = dir.join("deny-mkdir.json");
+        std::fs::write(
+            &deny_mkdir,
+            r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+        )
+        .unwrap();
+        let profiled = run(
+            "seccomp",
+            &["sleep", "300"],
+            serde_json::json!({"linux": {"security_context": {"seccomp":
+                {"profile_type": 2, "localhost_ref": deny_mkdir.display().to_string()}}}}),
+        )
+        .unwrap();
+        let denied = sh(&profiled, "mkdir /tmp/b; echo rc=$?");
+        assert!(
+            denied.contains("Operation not permitted") && denied.contains("rc=1"),
+            "{denied}"
+        );
+        assert!(sh(&profiled, "cat /proc/1/status").contains("Seccomp:\t2\n"));
+
+        // AppArmor (where it is on): the container's first process and its execs, direct
+        // and on a terminal, run under podbag-default; the stop signal reaches it.
+        let apparmor = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+            .is_ok_and(|v| v.starts_with('Y'));
+        if apparmor {
+            let looping = [
+                "sh",
+                "-c",
+                "trap \"exit 0\" TERM; while :; do sleep 1; done",
+            ];
+            let confined = run("aa", &looping, serde_json::json!({})).unwrap();
+            for file in ["/proc/1/attr/current", "/proc/self/attr/current"] {
+                let label = sh(&confined, &format!("cat {file}"));
+                assert!(podbag_default(&label), "{file}: {label}");
+            }
+            let (mut exec, mut term) = on_terminal(
+                crictl_command(&socket, &["exec", "-it", &confined, "sh"]),
+                30,
+                100,
+            );
+            term.write_all(b"echo label-$(cat /proc/self/attr/current)-end\r")
+                .unwrap();
+            let seen = read_until(&mut term, "(enforce)-end", Duration::from_secs(10));
+            // The terminal echoes the command first: the label is after the last `label-`.
+            let label = seen
+                .rsplit("label-")
+                .next()
+                .and_then(|rest| rest.split("-end").next())
+                .unwrap_or_default();
+            assert!(podbag_default(label), "{seen:?}");
+            term.write_all(b"exit\r").unwrap();
+            assert_eq!(
+                wait_with_timeout(&mut exec, Duration::from_secs(10)),
+                Some(0)
+            );
+            let started = Instant::now();
+            ok(&cri(&["stop", "-t", "20", &confined]));
+            assert!(started.elapsed() < Duration::from_secs(5));
+        } else {
+            eprintln!("AppArmor is off: its checks are skipped");
+        }
+
+        // Attach to a terminal: input, size changes, output; leaving keeps it running.
+        let term_ctr = run(
+            "term",
+            &["sh"],
+            serde_json::json!({"stdin": true, "stdin_once": true, "tty": true}),
+        )
+        .unwrap();
+        let (mut child, mut term) = on_terminal(
+            crictl_command(&socket, &["attach", "-it", &term_ctr]),
+            30,
+            100,
+        );
+        term.write_all(b"\r").unwrap();
+        read_until(&mut term, "# ", Duration::from_secs(10));
+        term.write_all(b"echo hi-$((6*7)) $(id -u)\r").unwrap();
+        read_until(&mut term, "hi-42 0", Duration::from_secs(10));
+        term.write_all(b"stty size\r").unwrap();
+        read_until(&mut term, "30 100", Duration::from_secs(10));
+        child.kill().unwrap();
+        let _ = child.wait();
+        drop(term);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(ok(&cri(&["inspect", &term_ctr])).contains("CONTAINER_RUNNING"));
+        let (mut child, mut term) = on_terminal(
+            crictl_command(&socket, &["attach", "-it", &term_ctr]),
+            40,
+            120,
+        );
+        term.write_all(b"stty size; echo back-$((6*7))\r").unwrap();
+        let seen = read_until(&mut term, "back-42", Duration::from_secs(10));
+        assert!(seen.contains("40 120"), "{seen:?}");
+        term.write_all(b"exit\r").unwrap();
+        assert_eq!(
+            wait_with_timeout(&mut child, Duration::from_secs(10)),
+            Some(0)
+        );
+        assert!(wait_for(
+            &|| ok(&cri(&["inspect", &term_ctr])).contains("CONTAINER_EXITED")
+        ));
+        drop(setup);
+    }
+}

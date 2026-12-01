@@ -14,7 +14,7 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 903 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 342 MiB of page cache instead of 983 MiB. A container starts in 5.9 ms, 12 times faster than Docker&#x27;s 73.7 ms. Use it in Podbag Desktop or in the terminal dashboard (podbag tui), and learn it in 27 Training modules. Linux, macOS and Windows; podbag.dev." width="800">
+<img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 903 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 342 MiB of page cache instead of 983 MiB. A container starts in 5.9 ms, 12 times faster than Docker&#x27;s 73.7 ms. Use it in Podbag Desktop or in the terminal dashboard (podbag tui), and learn it in 27 Training modules. Linux, macOS and Windows; podbag.dev. Docker&#x27;s CLI, Compose, buildx and kind work through its Docker API. It runs Kubernetes pods as a node&#x27;s runtime: with 30 pods its processes hold 6.7 MiB (containerd 277 MiB). On a Mac, its Linux VM shuts down after 60 idle seconds." width="800">
 
 <sub>The same intro as a video: [intro.mp4](docs/media/intro.mp4).</sub>
 
@@ -159,7 +159,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Benchmarks
 
-<img src="docs/images/perf.svg" alt="How podbag compares with Docker, Podman and Kiri on one Linux VM: a container starts in 5.9 ms (Docker 73.7 ms); 100 containers hold 109 MiB (Docker 576 MiB); nothing runs with no containers (Docker 202 MiB); 8 Spring services in 2 releases take 903 MiB of disk (Docker 2,970 MiB) and 342 MiB of page cache (Docker 983 MiB). With a kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 200 MiB)." width="800">
+<img src="docs/images/perf.svg" alt="How podbag compares with Docker, Podman and Kiri on one Linux VM: a container starts in 5.9 ms (Docker 73.7 ms); 100 containers hold 109 MiB (Docker 576 MiB); nothing runs with no containers (Docker 202 MiB); 8 Spring services in 2 releases take 903 MiB of disk (Docker 2,970 MiB) and 342 MiB of page cache (Docker 983 MiB). With a kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 200 MiB). As a Kubernetes node&#x27;s runtime with 30 pods, its processes hold 6.7 MiB (containerd 277 MiB)." width="800">
 
 <sub>The same comparison as a video: [perf.mp4](docs/media/perf.mp4).</sub>
 
@@ -182,8 +182,8 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Versions: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - All numbers and how they were measured: [docs/benchmarks.md](docs/benchmarks.md) and
   [docs/benchmarks-msa.md](docs/benchmarks-msa.md).
-- As a Kubernetes node's runtime under k3s, with 30 pods: 2 processes in 3.5 MiB, against
-  containerd's 63 (276 MiB) and CRI-O's 32 (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md).
+- As a Kubernetes node's runtime under k3s, with 30 pods: 2 processes in 6.7 MiB, against
+  containerd's 63 (277 MiB) and CRI-O's 32 (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md).
 - With a local kind cluster of one node: podbag's processes hold 7.2 MiB, against Kiri's
   8.4 MiB, Podman's 18.0 MiB and Docker's 199.7 MiB: [docs/benchmarks-kind.md](docs/benchmarks-kind.md).
 

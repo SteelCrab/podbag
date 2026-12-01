@@ -6,6 +6,7 @@ use crate::{Error, ErrorKind, Result, idmap};
 use rustix::pipe::{PipeFlags, pipe_with};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 
 /// A container process whose command has started.
 pub struct Spawned {
@@ -63,6 +64,8 @@ pub enum UserNs {
     New,
     /// Rootless: this process already joined one (the network session's).
     Joined,
+    /// Root mode: join the pod's user namespace at `spec.namespaces.user`.
+    Pod,
 }
 
 /// Whose child the container becomes.
@@ -99,7 +102,9 @@ pub(crate) fn spawn_with_gpu(
 ) -> Result<Spawned> {
     // SAFETY: these calls have no preconditions.
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let rootless = userns != UserNs::Host;
+    let rootless = matches!(userns, UserNs::New | UserNs::Joined);
+    // The child becomes root of its user namespace, whichever it is.
+    let in_userns = userns != UserNs::Host;
 
     let pipe = || {
         pipe_with(PipeFlags::CLOEXEC).map_err(|e| {
@@ -114,7 +119,40 @@ pub(crate) fn spawn_with_gpu(
     let (status_read, status_write) = pipe()?;
 
     let joins = Joins::open(&spec.namespaces)?;
-    let detached = super::mounts::prepare_detached(rootless, &spec.mounts)?;
+    let mut prepared = super::mounts::Prepared {
+        root: None,
+        mounts: super::mounts::prepare_detached(rootless, &spec.mounts)?,
+    };
+    // The pod's user namespace: the image, the bind mounts and the image mounts with the
+    // pod's IDs, made while this process is still root of the host.
+    let pod_userns = match (userns, &joins.user) {
+        (UserNs::Pod, Some(user)) => Some(user),
+        (UserNs::Pod, None) => {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "cannot create the container",
+                "the container has no pod user namespace to join",
+                "report this bug",
+            ));
+        }
+        _ => None,
+    };
+    if let Some(user) = pod_userns {
+        let label = spec.security.mount_label.as_deref();
+        prepared
+            .mounts
+            .extend(super::mounts::prepare_idmapped(user.as_fd(), &spec.mounts)?);
+        prepared.mounts.extend(super::mounts::prepare_images(
+            user.as_fd(),
+            &spec.mounts,
+            label,
+        )?);
+        prepared.root = Some(super::rootfs::prepare_root(
+            &spec.rootfs,
+            user.as_fd(),
+            label,
+        )?);
+    }
     let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP;
     if userns == UserNs::New {
         flags |= libc::CLONE_NEWUSER;
@@ -135,6 +173,34 @@ pub(crate) fn spawn_with_gpu(
     // for its children becomes the one to join.
     if let Some(pid_ns) = &joins.pid {
         set_namespace(pid_ns, libc::CLONE_NEWPID)?;
+    }
+    // The container's namespaces belong to the user namespace of the process that clones
+    // it: join the pod's now. Its OOM score is set first, while lowering it is allowed
+    // (the child inherits it), and this process's own is put back after the clone.
+    // A root filesystem made here is attached at the child's working folder: the kernel
+    // moves it into the child's copy of the mounts, where a descriptor opened here cannot
+    // go, and the folders above it may be out of the child's reach. Entered while this
+    // process is still root of the host.
+    let back_to = match &prepared.root {
+        Some(root) => Some(enter_folder(root.at.as_fd())?),
+        None => None,
+    };
+    let own_oom_score = pod_userns.and_then(|_| super::security::oom_score());
+    if let Some(user) = pod_userns {
+        // Until the container's command runs, this process and the child hold the host's
+        // credentials, mounts and files inside the pod's user namespace: out of reach of
+        // the pod's root (ptrace, /proc) only when not dumpable. Executing the command
+        // makes the child dumpable again; this process stays so.
+        super::init::undumpable()?;
+        super::security::set_oom_score(spec.security.oom_score_adj);
+        // SAFETY: setns on a namespace file we opened; this process is single-threaded.
+        if unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(user), libc::CLONE_NEWUSER) } != 0 {
+            return Err(Error::io(
+                "cannot join the pod's user namespace",
+                &std::io::Error::last_os_error(),
+                "check that the pod the container belongs to still exists",
+            ));
+        }
     }
     let mut args = clone_args(flags as u64);
     if let Some(fd) = cgroup {
@@ -166,6 +232,15 @@ pub(crate) fn spawn_with_gpu(
             std::mem::size_of::<CloneArgs>(),
         )
     };
+    if ret != 0
+        && let Some(cwd) = &back_to
+    {
+        // In the pod's user namespace, the old folder may be out of reach; this process
+        // works with absolute paths anyway.
+        if rustix::process::fchdir(cwd).is_err() {
+            let _ = rustix::process::chdir("/");
+        }
+    }
     if ret == -1 {
         return Err(super::userns_create_error(
             userns == UserNs::New,
@@ -178,17 +253,20 @@ pub(crate) fn spawn_with_gpu(
         drop(status_read);
         child_main(
             spec,
-            rootless,
+            in_userns,
             sync_read,
             status_write,
             stdio,
             &joins,
-            &detached,
+            &prepared,
             gpu,
         );
     }
-    drop(detached);
+    drop(prepared);
     drop(joins);
+    if let Some(score) = own_oom_score {
+        super::security::set_oom_score(Some(score));
+    }
 
     let pid = ret as u32;
     drop(sync_read);
@@ -254,6 +332,8 @@ pub(super) struct Joins {
     pub(super) ipc: Option<File>,
     pub(super) uts: Option<File>,
     pub(super) pid: Option<File>,
+    /// The pod's user namespace, joined by this process before the clone (not by `enter`).
+    pub(super) user: Option<File>,
 }
 
 impl Joins {
@@ -273,6 +353,12 @@ impl Joins {
             ipc: open(&ns.ipc)?,
             uts: open(&ns.uts)?,
             pid: open(&ns.pid)?,
+            user: ns
+                .user
+                .as_ref()
+                .map(|path| open(&Namespace::Join { path: path.clone() }))
+                .transpose()?
+                .flatten(),
         })
     }
 
@@ -290,6 +376,26 @@ impl Joins {
         }
         Ok(())
     }
+}
+
+/// Make `folder` this process's working folder; returns the one it had.
+fn enter_folder(folder: std::os::fd::BorrowedFd<'_>) -> Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let fail = |e: rustix::io::Errno| {
+        Error::io(
+            "cannot enter the container's root folder",
+            &e.into(),
+            "check the permissions of the podbag data directory",
+        )
+    };
+    let cwd = rustix::fs::open(
+        ".",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(fail)?;
+    rustix::process::fchdir(folder).map_err(fail)?;
+    Ok(cwd)
 }
 
 fn set_namespace(file: &File, flag: i32) -> Result<()> {

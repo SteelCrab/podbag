@@ -15,6 +15,7 @@ use crate::dialogs;
 use crate::fmt;
 use crate::icons::Icon;
 use crate::lists::kind_index;
+use crate::theme;
 use crate::views::{self, settings, vm_state_key};
 use podbag_desktop_core::Kind;
 
@@ -56,7 +57,11 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
     let banner = banner_shown(d).then(|| r.cut_bottom(36.));
     let side = r.cut_left(d.sidebar_width());
     // In the Tab order: the top bar, then the sidebar, then the page.
+    let bar = theme::titlebar(t, theme::is_dark(d.settings.theme, ui.p.system_dark()));
+    ui.p.horizontal_gradient(top, bar.left, bar.right);
+    ui.theme = bar.controls;
     topbar(d, ui, top, left);
+    ui.theme = t;
     sidebar(d, ui, side);
     splitter(d, ui, side);
     views::paint_main(d, ui, r);
@@ -76,7 +81,6 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
 
 fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect, left: f32) {
     let t = ui.theme;
-    ui.p.border_bottom(top, t.line);
 
     let mut row = Row::new(top.inset(left, 0., 10., 1.), 2.);
     let mac = cfg!(target_os = "macos");
@@ -169,7 +173,7 @@ fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect, left: f32) {
         d.open_dialog(dialogs::Dialog::Notifications(Default::default()));
     }
     if d.page == Page::Settings {
-        ui.p.rounded(settings, 7., t.accent_soft);
+        ui.p.rounded(settings, 7., t.hover);
     }
     let label = d.t("nav.settings");
     if button::icon_button(

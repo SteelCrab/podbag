@@ -4,6 +4,7 @@ use crate::spec::Rootfs;
 use crate::{Error, ErrorKind, Result};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use std::ffi::CStr;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 /// Mount the root filesystem (an overlay of the image, or a plain directory), then
@@ -15,7 +16,7 @@ pub(super) fn enter_rootfs(
     own_netns: bool,
     rootless: bool,
     security: &crate::spec::Security,
-    detached: &super::mounts::Detached,
+    prepared: &super::mounts::Prepared,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> Result<()> {
     let privileged = security.privileged;
@@ -44,7 +45,8 @@ pub(super) fn enter_rootfs(
     // Where SELinux is on: the file label of the container's root and of the mounts made
     // here, as `context=` options.
     let label = security.mount_label.as_deref();
-    let rootfs = mount_root(spec, rootless, label)?;
+    let rootfs = mount_root(spec, rootless, prepared.root.as_ref(), label)?;
+    let rootfs = rootfs.as_ref();
     if gpu.is_some() && rootfs == Path::new("/") {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -227,11 +229,11 @@ pub(super) fn enter_rootfs(
         step(rootless, "make /sys read-only", set_read_only(&sys, true))?;
     }
     if let Some(gpu) = gpu {
-        super::mounts::mount_all(rootless, rootfs, &gpu.mounts, detached, label)?;
+        super::mounts::mount_all(rootless, rootfs, &gpu.mounts, &prepared.mounts, label)?;
         gpu.run_hooks(rootfs)?;
     }
     // The container's own mounts come last, as with runc, so they may cover /dev/shm.
-    super::mounts::mount_all(rootless, rootfs, mounts, detached, label)?;
+    super::mounts::mount_all(rootless, rootfs, mounts, &prepared.mounts, label)?;
     // Other kernel paths a caller listed.
     mask(rootless, rootfs, &masked, "")?;
     for rel in read_only
@@ -331,18 +333,47 @@ const READ_ONLY: [&str; 5] = [
 ];
 
 /// Mount the container's root filesystem (the image overlay, or bind its directory onto
-/// itself, as pivot_root needs a mount). Returns where it is. The overlay gets the SELinux
-/// file label `label`, if any (a plain directory keeps its own labels).
-fn mount_root<'a>(spec: &'a Rootfs, rootless: bool, label: Option<&str>) -> Result<&'a Path> {
-    let rootfs = match spec {
-        Rootfs::Dir { path } => Path::new(path),
-        Rootfs::Overlay {
-            lower,
-            upper,
-            work,
-            merged,
-            data,
-        } => {
+/// itself, as pivot_root needs a mount). Returns where it is. A `root` made before the
+/// container was cloned (`prepare_root`) is attached instead, at the working folder, and
+/// its place is named through its descriptor: in the pod's user namespace, the folders
+/// above it may be out of reach. An overlay mounted here gets the SELinux file label
+/// `label`, if any (a plain directory keeps its own labels; a prepared root got it when
+/// it was made).
+fn mount_root<'a>(
+    spec: &'a Rootfs,
+    rootless: bool,
+    root: Option<&super::mounts::PreparedRoot>,
+    label: Option<&str>,
+) -> Result<std::borrow::Cow<'a, Path>> {
+    let rootfs = match (spec, root) {
+        (_, Some(root)) => {
+            // The starter made `merged` the working folder (see spawn): `root.at` names
+            // it in the host's mounts, not in this copy.
+            let attached = rustix::fs::open(
+                ".",
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(std::io::Error::from)
+            .and_then(|at| super::mounts::attach(root.tree.as_fd(), at.as_fd()));
+            step(rootless, "attach the image overlay", attached)?;
+            // A new private mount already: no bind onto itself.
+            let place = format!("/proc/self/fd/{}", root.tree.as_raw_fd());
+            return Ok(std::borrow::Cow::Owned(place.into()));
+        }
+        (Rootfs::Dir { path }, None) => Path::new(path),
+        (
+            Rootfs::Overlay {
+                lower,
+                upper,
+                work,
+                merged,
+                data,
+            },
+            None,
+        ) => {
             let options = overlay_options(lower, data.as_deref(), upper, work, rootless);
             let options = crate::lsm::with_context(&options, label);
             let options = std::ffi::CString::new(options).map_err(|_| {
@@ -372,7 +403,163 @@ fn mount_root<'a>(spec: &'a Rootfs, rootless: bool, label: Option<&str>) -> Resu
         "bind the root filesystem",
         rustix::mount::mount_bind_recursive(rootfs, rootfs),
     )?;
-    Ok(rootfs)
+    Ok(std::borrow::Cow::Borrowed(rootfs))
+}
+
+/// The container's root filesystem with the pod's IDs (`idmapped_root`), and its place
+/// (`merged`, created when missing), opened while the folders above it are in reach.
+pub(super) fn prepare_root(
+    spec: &Rootfs,
+    userns: BorrowedFd<'_>,
+    label: Option<&str>,
+) -> Result<super::mounts::PreparedRoot> {
+    let tree = idmapped_root(spec, userns, label)?;
+    let Rootfs::Overlay { merged, .. } = spec else {
+        unreachable!("idmapped_root takes only an overlay");
+    };
+    let at = std::fs::create_dir_all(merged).and_then(|()| {
+        Ok(rustix::fs::open(
+            merged.as_str(),
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?)
+    });
+    let at = at.map_err(|e| {
+        Error::io(
+            format!("cannot open {merged}"),
+            &e,
+            "check the permissions of the podbag data directory",
+        )
+    })?;
+    Ok(super::mounts::PreparedRoot { tree, at })
+}
+
+/// The container's root filesystem as a detached overlay mount that shows the IDs of the
+/// user namespace `userns`: made from idmapped copies of the image layer and of the
+/// container folder that holds `upper` and `work`. Built in the host's user namespace (an
+/// overlay mount itself cannot be idmapped before Linux 7.3, and a user namespace cannot
+/// mount a composefs image). Needs Linux 6.15 (layers given as descriptors). Where SELinux
+/// is on, it gets the container's file `label` (`context=`), as an overlay mounted in the
+/// container does.
+pub(super) fn idmapped_root(
+    spec: &Rootfs,
+    userns: BorrowedFd<'_>,
+    label: Option<&str>,
+) -> Result<OwnedFd> {
+    let Rootfs::Overlay {
+        lower,
+        upper,
+        work,
+        data,
+        ..
+    } = spec
+    else {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "cannot run a container on a plain folder in a pod's user namespace",
+            "only an image's files can be shown with the pod's IDs",
+            "run the container from an image",
+        ));
+    };
+    let (upper, work) = (Path::new(upper), Path::new(work));
+    let (Some(folder), Some(upper_name), Some(work_name)) =
+        (upper.parent(), upper.file_name(), work.file_name())
+    else {
+        return Err(Error::new(
+            ErrorKind::Internal,
+            "cannot set up the container root filesystem",
+            "the overlay's upper or work folder has no parent",
+            "report this bug",
+        ));
+    };
+    if work.parent() != Some(folder) {
+        return Err(Error::new(
+            ErrorKind::Internal,
+            "cannot set up the container root filesystem",
+            "the overlay's upper and work folders are in different folders",
+            "report this bug",
+        ));
+    }
+    let built = || -> std::io::Result<OwnedFd> {
+        use rustix::fs::OFlags;
+        use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags};
+        let lower = super::mounts::idmapped_tree(Path::new(lower), userns, false)?;
+        let folder = super::mounts::idmapped_tree(folder, userns, false)?;
+        let layer = |name| {
+            rustix::fs::openat(
+                &folder,
+                name,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+        };
+        let (upper, work) = (layer(upper_name)?, layer(work_name)?);
+        let fs = rustix::mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
+        rustix::mount::fsconfig_set_string(&fs, "source", "overlay")?;
+        rustix::mount::fsconfig_set_fd(&fs, "lowerdir+", lower.as_fd())?;
+        if let Some(data) = data {
+            rustix::mount::fsconfig_set_string(&fs, "datadir+", data.as_str())?;
+        }
+        rustix::mount::fsconfig_set_fd(&fs, "upperdir", upper.as_fd())?;
+        rustix::mount::fsconfig_set_fd(&fs, "workdir", work.as_fd())?;
+        // The same choices as overlay_options.
+        rustix::mount::fsconfig_set_string(&fs, "index", "off")?;
+        if data.is_some() {
+            rustix::mount::fsconfig_set_string(&fs, "metacopy", "on")?;
+            rustix::mount::fsconfig_set_string(&fs, "redirect_dir", "on")?;
+        }
+        if let Some(label) = label {
+            rustix::mount::fsconfig_set_string(&fs, "context", label)?;
+        }
+        // overlayfs makes its own files (the work folder, copies) with the credentials of
+        // the process that creates it. Through the idmapped container folder, root of the
+        // host has no ID: create it as the folder's owner seen there (the pod's root).
+        let owner = rustix::fs::fstat(&folder)?;
+        as_fs_owner(owner.st_uid, owner.st_gid, || {
+            Ok(rustix::mount::fsconfig_create(&fs)?)
+        })?;
+        Ok(rustix::mount::fsmount(
+            &fs,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::empty(),
+        )?)
+    };
+    built().map_err(|e| {
+        Error::new(
+            ErrorKind::Runtime,
+            "cannot map the IDs of the container's root filesystem",
+            e.to_string(),
+            "use Linux 6.15 or later",
+        )
+    })
+}
+
+/// Run `f` on this thread with the file system user and group `uid` and `gid`, keeping the
+/// capabilities that changing them clears.
+fn as_fs_owner<T>(
+    uid: u32,
+    gid: u32,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let caps = rustix::thread::capabilities(None)?;
+    // SAFETY: raw setfsgid and setfsuid change only this thread's credentials; they
+    // return the old IDs.
+    let (old_gid, old_uid) = unsafe {
+        (
+            libc::syscall(libc::SYS_setfsgid, gid),
+            libc::syscall(libc::SYS_setfsuid, uid),
+        )
+    };
+    let out = rustix::thread::set_capabilities(None, caps)
+        .map_err(std::io::Error::from)
+        .and_then(|()| f());
+    // SAFETY: as above.
+    unsafe {
+        libc::syscall(libc::SYS_setfsuid, old_uid);
+        libc::syscall(libc::SYS_setfsgid, old_gid);
+    }
+    let _ = rustix::thread::set_capabilities(None, caps);
+    out
 }
 
 /// For copying files of a container that does not run: in a mount namespace of this
@@ -399,7 +586,8 @@ pub(super) fn enter_files(spec: &crate::spec::ContainerSpec, rootless: bool) -> 
             MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
         ),
     )?;
-    let rootfs = mount_root(&spec.rootfs, rootless, None)?;
+    let rootfs = mount_root(&spec.rootfs, rootless, None, None)?;
+    let rootfs = rootfs.as_ref();
     let lasting: Vec<crate::volume::Mount> = spec
         .mounts
         .iter()
@@ -462,7 +650,7 @@ pub(super) fn mount_changes(
             MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
         ),
     )?;
-    mount_root(&spec.rootfs, rootless, None)?;
+    mount_root(&spec.rootfs, rootless, None, None)?;
     Ok((upper.clone(), merged.clone(), lower.clone()))
 }
 
@@ -716,6 +904,72 @@ mod tests {
             ),
             "lowerdir=/r/images/ab::/s/objects,upperdir=/c/upper,workdir=/c/work,index=off,\
              metacopy=on,redirect_dir=on"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs root: dev/vm.sh test-root"]
+    fn an_idmapped_overlay_shows_and_writes_container_ids_as_root() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const HOST: u32 = 2_621_440;
+        let range = crate::idmap::IdRange {
+            container: 0,
+            host: HOST,
+            length: 65_536,
+        };
+        let maps = crate::idmap::IdMaps {
+            uids: vec![range],
+            gids: vec![range],
+        };
+        let userns = crate::idmap::test_user_ns(&maps);
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        for name in ["lower", "c", "c/upper", "c/work", "c/merged"] {
+            std::fs::create_dir(path(name)).unwrap();
+        }
+        std::fs::write(path("lower/f"), "image\n").unwrap();
+        std::fs::write(path("lower/g"), "g\n").unwrap();
+        std::os::unix::fs::chown(path("lower/g"), Some(1000), Some(1000)).unwrap();
+        let text = |name: &str| path(name).to_string_lossy().into_owned();
+        let spec = Rootfs::Overlay {
+            lower: text("lower"),
+            upper: text("c/upper"),
+            work: text("c/work"),
+            merged: text("c/merged"),
+            data: None,
+        };
+        let meta = |name: &str| std::fs::metadata(path(name)).unwrap();
+        crate::store::composefs::in_private_mount_ns(|| {
+            let root = idmapped_root(&spec, userns.as_fd(), None)?;
+            let merged = rustix::fs::open(
+                path("c/merged"),
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            super::super::mounts::attach(root.as_fd(), merged.as_fd()).unwrap();
+            assert_eq!(meta("c/merged/f").uid(), HOST);
+            assert_eq!(meta("c/merged/g").uid(), HOST + 1000);
+            super::super::mounts::as_fs_ids(HOST, || {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path("c/merged/f"))
+                    .and_then(|mut f| f.write_all(b"changed\n"))?;
+                std::fs::write(path("c/merged/new"), "new\n")
+            })
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(meta("c/upper/f").uid(), 0);
+        assert_eq!(meta("c/upper/new").uid(), 0);
+        assert_eq!(std::fs::read_to_string(path("lower/f")).unwrap(), "image\n");
+        assert_eq!(
+            std::fs::read_to_string(path("c/upper/f")).unwrap(),
+            "image\nchanged\n"
         );
     }
 

@@ -14,7 +14,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · **日本語** · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-ja.svg" alt="podbag の紹介動画。ほかのエンジンはデーモンが動き続けますが、podbag はコンテナが動いている間だけ動き、休んでいるときは何も動きません。ほかのエンジンはレイヤーで、podbag はファイルで保存し、ファイルを1回だけ保存します: Spring サービス8個・2リリースで、ディスク 903 MiB（2,970 MiB の代わりに）、ページキャッシュ 342 MiB（983 MiB の代わりに）。コンテナは 5.9 ms で起動し、Docker（73.7 ms）より12倍速いです。Podbag Desktop やターミナルのダッシュボード（podbag tui）で使い、27 個のトレーニングモジュールで学べます。Linux、macOS、Windows。podbag.dev。" width="800">
+<img src="docs/images/intro-ja.svg" alt="podbag の紹介動画。ほかのエンジンはデーモンが動き続けますが、podbag はコンテナが動いている間だけ動き、休んでいるときは何も動きません。ほかのエンジンはレイヤーで、podbag はファイルで保存し、ファイルを1回だけ保存します: Spring サービス8個・2リリースで、ディスク 903 MiB（2,970 MiB の代わりに）、ページキャッシュ 342 MiB（983 MiB の代わりに）。コンテナは 5.9 ms で起動し、Docker（73.7 ms）より12倍速いです。Podbag Desktop やターミナルのダッシュボード（podbag tui）で使い、27 個のトレーニングモジュールで学べます。Linux、macOS、Windows。podbag.dev。Docker の CLI、Compose、buildx、kind が podbag の Docker API で動きます。ノードのランタイムとして Kubernetes の pod を動かします: pod 30 個でプロセスは 6.7 MiB（containerd 277 MiB）。Mac では Linux VM が 60 秒使わないと止まります。" width="800">
 
 <sub>同じ紹介を動画でも見られます: [intro-ja.mp4](docs/media/intro-ja.mp4).</sub>
 
@@ -159,7 +159,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## ベンチマーク
 
-<img src="docs/images/perf-ja.svg" alt="podbag と Docker、Podman、Kiri の比較（Linux VM 1台）: コンテナの起動 5.9 ms（Docker 73.7 ms）、コンテナ100個のメモリ 109 MiB（Docker 576 MiB）、コンテナがないときに動くものはなし（Docker 202 MiB）、Spring サービス8個・2リリースのディスク 903 MiB（Docker 2,970 MiB）、ページキャッシュ 342 MiB（Docker 983 MiB）。kind クラスターでは、エンジンのプロセスが 7.2 MiB（Docker 200 MiB）。" width="800">
+<img src="docs/images/perf-ja.svg" alt="podbag と Docker、Podman、Kiri の比較（Linux VM 1台）: コンテナの起動 5.9 ms（Docker 73.7 ms）、コンテナ100個のメモリ 109 MiB（Docker 576 MiB）、コンテナがないときに動くものはなし（Docker 202 MiB）、Spring サービス8個・2リリースのディスク 903 MiB（Docker 2,970 MiB）、ページキャッシュ 342 MiB（Docker 983 MiB）。kind クラスターでは、エンジンのプロセスが 7.2 MiB（Docker 200 MiB）。Kubernetes ノードのランタイムとして pod 30 個で、プロセスは 6.7 MiB（containerd 277 MiB）。" width="800">
 
 <sub>同じ比較を動画で: [perf-ja.mp4](docs/media/perf-ja.mp4).</sub>
 
@@ -181,7 +181,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Linux VM 1台で測った中央値です: 4 CPU、3.8 GiB、arm64。
 - バージョン: podbag 0.4.1、Podman 5.7.0、Docker 29.1.3、Kiri 0.2.1。
 - すべての数値と測り方: [docs/benchmarks.md](docs/benchmarks.md)、[docs/benchmarks-msa.md](docs/benchmarks-msa.md)（英語）。
-- k3s のノードのランタイムとして pod を 30 個動かすと、podbag はプロセス 2 個で 3.5 MiB です。containerd は 63 個（276 MiB）、CRI-O は 32 個（85 MiB）です。[docs/benchmarks-k8s.md](docs/benchmarks-k8s.md)（英語）。
+- k3s のノードのランタイムとして pod を 30 個動かすと、podbag はプロセス 2 個で 6.7 MiB です。containerd は 63 個（277 MiB）、CRI-O は 32 個（85 MiB）です。[docs/benchmarks-k8s.md](docs/benchmarks-k8s.md)（英語）。
 - ノード1つのローカル kind クラスターでは、podbag のプロセスは 7.2 MiB です。Kiri は 8.4 MiB、Podman は 18.0 MiB、Docker は 199.7 MiB です。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英語）。
 
 ## 他のツールとの比較

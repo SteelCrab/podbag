@@ -669,9 +669,13 @@ fn dispatch(cmd: Cmd) -> i32 {
         #[cfg(not(target_os = "linux"))]
         Cmd::NetworkAttachment { .. } => unsupported(),
         #[cfg(target_os = "linux")]
-        Cmd::PodInit => podbag::cri::pod::pause_main(),
+        Cmd::PodInit { userns } => podbag::cri::pod::pause_main(userns.as_deref()),
         #[cfg(not(target_os = "linux"))]
-        Cmd::PodInit => unsupported(),
+        Cmd::PodInit { .. } => unsupported(),
+        #[cfg(target_os = "linux")]
+        Cmd::PodNamespaces { request } => podbag::cri::pod::podns_main(&request),
+        #[cfg(not(target_os = "linux"))]
+        Cmd::PodNamespaces { .. } => unsupported(),
         Cmd::Restarter { id } => podbag::restart::restart_main(&id),
         Cmd::Probe { id, start_period } => podbag::health::probe_main(&id, start_period),
         Cmd::InstallSelf { dest } => install_self(&dest),

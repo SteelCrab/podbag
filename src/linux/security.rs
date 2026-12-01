@@ -12,12 +12,21 @@ use crate::{Error, ErrorKind, Result};
 /// leaves the inherited value, which is 0 outside the VM.
 /// A caller (the kubelet) may ask for another value; lowering it below the inherited one
 /// needs CAP_SYS_RESOURCE, which root mode has here.
-fn set_oom_score(wanted: Option<i32>) {
+pub(super) fn set_oom_score(wanted: Option<i32>) {
     let path = "/proc/self/oom_score_adj";
     let value = wanted.unwrap_or(0).clamp(-1000, 1000).to_string();
     if std::fs::read_to_string(path).is_ok_and(|v| v.trim() != value) {
         let _ = std::fs::write(path, value);
     }
+}
+
+/// This process's OOM score adjustment.
+pub(super) fn oom_score() -> Option<i32> {
+    std::fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Shrink the capability bounding set to the container's set, turn on no_new_privs when

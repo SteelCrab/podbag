@@ -11,8 +11,8 @@ struct Inst {
     @location(0) rect: vec4<f32>,
     @location(1) clip: vec4<f32>,
     @location(2) color: vec4<f32>,
-    @location(3) border_color: vec4<f32>,
-    @location(4) params: vec4<f32>, // radius, border width, blur
+    @location(3) secondary_color: vec4<f32>,
+    @location(4) params: vec4<f32>, // radius, border width, blur, horizontal gradient
 };
 
 struct Out {
@@ -20,7 +20,7 @@ struct Out {
     @location(0) local: vec2<f32>,
     @location(1) @interpolate(flat) half: vec2<f32>,
     @location(2) @interpolate(flat) clip: vec4<f32>,
-    @location(3) @interpolate(flat) color: vec4<f32>,
+    @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) border_color: vec4<f32>,
     @location(5) @interpolate(flat) params: vec4<f32>,
 };
@@ -34,8 +34,8 @@ fn vs(@builtin(vertex_index) vi: u32, i: Inst) -> Out {
     o.half = i.rect.zw * 0.5;
     o.local = p - (i.rect.xy + o.half);
     o.clip = i.clip;
-    o.color = i.color;
-    o.border_color = i.border_color;
+    o.color = select(i.color, i.secondary_color, i.params.w != 0.0 && corner.x == 1.0);
+    o.border_color = i.secondary_color;
     o.params = i.params;
     return o;
 }

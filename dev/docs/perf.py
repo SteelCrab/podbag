@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""docs/images/perf.svg: a 40-second animated comparison of podbag with Docker, Podman and
-Kiri, from the numbers in docs/benchmarks.md, docs/benchmarks-msa.md and
-docs/benchmarks-kind.md. With --video, also
+"""docs/images/perf.svg: a 46-second animated comparison of podbag with Docker, Podman and
+Kiri, from the numbers in docs/benchmarks.md, docs/benchmarks-msa.md,
+docs/benchmarks-kind.md and docs/benchmarks-k8s.md. With --video, also
 docs/media/perf.mp4 (needs Google Chrome, Node.js 22 and ffmpeg).
 
 One picture and one video per language: perf.svg and perf.mp4 in English, perf-<lang>.svg
@@ -15,12 +15,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from motion import (DARK as C, FILL_BOX_CENTRE, FILL_BOX_LEFT, LANGS, REPO, Motion,  # noqa: E402
                     counter, icon_chip, icon_disk, icon_moon, icon_ram, icon_stopwatch, logo,
-                    named, number, render_video, shine, svg_doc, text)
+                    named, number, ping, render_video, shine, svg_doc, text)
 
 # podbag's own color, as on podbag.dev (--podbag, dark theme).
 PODBAG = C["accent"]
 
-W, H, T = 800, 450, 40.0
+W, H, T = 800, 450, 46.0
 # The medians of docs/benchmarks.md (Linux host) and docs/benchmarks-msa.md, both podbag
 # modes: (tool, value, podbag's?). The pictures show podbag's better mode in each chart
 # (shown() below), named with its mode.
@@ -38,6 +38,8 @@ CACHE = [("podbag (root)", 341.9, True), ("podbag (rootless)", 685.1, True),
 # The tool's own processes with a one-node kind cluster, MiB (PSS).
 KIND = [("podbag (root)", 7.2, True), ("Kiri", 8.4, False), ("Podman", 18.0, False),
         ("Docker", 199.7, False)]
+# The runtime's own processes with 30 pods on a k3s node, MiB (PSS): docs/benchmarks-k8s.md.
+NODE = [("podbag", 6.7, True), ("CRI-O", 84.9, False), ("containerd", 276.6, False)]
 # podbag's keeper with 50 containers, MiB (PSS), for dev/docs/intro.py.
 KEEPER = 3.7
 
@@ -66,6 +68,10 @@ WORDS = {
         "kind_s": "MiB the engine's own processes hold, one node (PSS)",
         "kind_call": "About {x}× less engine memory than Docker",
         "aria_kind": " With a kind cluster, the engine's processes hold {kind} MiB (Docker {kind_docker} MiB).",
+        "node_t": "A Kubernetes node's runtime",
+        "node_s": "MiB the runtime's own processes hold with 30 pods (k3s, PSS)",
+        "node_call": "About {x}× less than containerd",
+        "aria_node": " As a Kubernetes node's runtime with 30 pods, its processes hold {node} MiB (containerd {node_containerd} MiB).",
         "summary": "podbag, measured",
         "card_start": "to start a container",
         "card_mem": "for 100 containers",
@@ -103,6 +109,10 @@ WORDS = {
         "kind_s": "엔진 자체 프로세스가 차지한 MiB, 노드 하나 (PSS)",
         "kind_call": "엔진 메모리는 Docker의 약 {x}분의 1",
         "aria_kind": " kind 클러스터에서 엔진 프로세스는 {kind} MiB(Docker {kind_docker} MiB).",
+        "node_t": "Kubernetes 노드의 런타임",
+        "node_s": "파드 30개일 때 런타임 자체 프로세스가 차지한 MiB (k3s, PSS)",
+        "node_call": "containerd의 약 {x}분의 1",
+        "aria_node": " Kubernetes 노드의 런타임으로 파드 30개일 때 프로세스는 {node} MiB(containerd {node_containerd} MiB).",
         "summary": "측정한 podbag",
         "card_start": "컨테이너 시작",
         "card_mem": "컨테이너 100개",
@@ -139,6 +149,10 @@ WORDS = {
         "kind_s": "エンジン自身のプロセスが使う MiB、ノード1つ（PSS）",
         "kind_call": "エンジンのメモリは Docker の約{x}分の1",
         "aria_kind": "kind クラスターでは、エンジンのプロセスが {kind} MiB（Docker {kind_docker} MiB）。",
+        "node_t": "Kubernetes ノードのランタイム",
+        "node_s": "pod 30 個でランタイム自身のプロセスが使う MiB（k3s、PSS）",
+        "node_call": "containerd の約{x}分の1",
+        "aria_node": "Kubernetes ノードのランタイムとして pod 30 個で、プロセスは {node} MiB（containerd {node_containerd} MiB）。",
         "summary": "podbag の測定結果",
         "card_start": "コンテナの起動",
         "card_mem": "コンテナ100個",
@@ -175,6 +189,10 @@ WORDS = {
         "kind_s": "引擎自身进程占用的 MiB，一个节点（PSS）",
         "kind_call": "引擎内存约为 Docker 的 {x} 分之一",
         "aria_kind": "kind 集群中，引擎进程占用 {kind} MiB（Docker {kind_docker} MiB）。",
+        "node_t": "Kubernetes 节点的运行时",
+        "node_s": "30 个 pod 时运行时自身进程占用的 MiB（k3s，PSS）",
+        "node_call": "约为 containerd 的 {x} 分之一",
+        "aria_node": "作为 Kubernetes 节点的运行时，30 个 pod 时进程占用 {node} MiB（containerd {node_containerd} MiB）。",
         "summary": "podbag 实测",
         "card_start": "启动一个容器",
         "card_mem": "100 个容器",
@@ -211,6 +229,10 @@ WORDS = {
         "kind_s": "MiB na hawak ng sariling proseso ng engine, isang node (PSS)",
         "kind_call": "Mga {x}× mas kaunting memory ng engine kaysa Docker",
         "aria_kind": " Sa isang kind cluster, {kind} MiB ang hawak ng mga proseso ng engine (Docker {kind_docker} MiB).",
+        "node_t": "Runtime ng isang Kubernetes node",
+        "node_s": "MiB na hawak ng sariling proseso ng runtime na may 30 pod (k3s, PSS)",
+        "node_call": "Mga {x}× mas kaunti kaysa containerd",
+        "aria_node": " Bilang runtime ng Kubernetes node na may 30 pod, {node} MiB ang hawak ng mga proseso nito (containerd {node_containerd} MiB).",
         "summary": "podbag, sinukat",
         "card_start": "simula ng container",
         "card_mem": "para sa 100 container",
@@ -248,6 +270,10 @@ WORDS = {
         "kind_s": "MiB que ocupan los procesos del propio motor, un nodo (PSS)",
         "kind_call": "Unas {x} veces menos memoria del motor que Docker",
         "aria_kind": " Con un clúster de kind, los procesos del motor ocupan {kind} MiB (Docker {kind_docker} MiB).",
+        "node_t": "El runtime de un nodo de Kubernetes",
+        "node_s": "MiB que ocupan los procesos propios del runtime con 30 pods (k3s, PSS)",
+        "node_call": "Unas {x} veces menos que containerd",
+        "aria_node": " Como runtime de un nodo de Kubernetes con 30 pods, sus procesos ocupan {node} MiB (containerd {node_containerd} MiB).",
         "summary": "podbag, medido",
         "card_start": "iniciar un contenedor",
         "card_mem": "para 100 contenedores",
@@ -285,6 +311,10 @@ WORDS = {
         "kind_s": "MiB các tiến trình của chính công cụ giữ, một node (PSS)",
         "kind_call": "Bộ nhớ công cụ ít hơn Docker khoảng {x} lần",
         "aria_kind": " Với một cụm kind, các tiến trình của công cụ giữ {kind} MiB (Docker {kind_docker} MiB).",
+        "node_t": "Runtime của một node Kubernetes",
+        "node_s": "MiB các tiến trình của chính runtime giữ với 30 pod (k3s, PSS)",
+        "node_call": "Ít hơn containerd khoảng {x} lần",
+        "aria_node": " Là runtime của node Kubernetes với 30 pod, các tiến trình của nó giữ {node} MiB (containerd {node_containerd} MiB).",
         "summary": "podbag, số đo thực tế",
         "card_start": "để khởi động container",
         "card_mem": "cho 100 container",
@@ -321,6 +351,10 @@ WORDS = {
         "kind_s": "MiB собственных процессов движка, один узел (PSS)",
         "kind_call": "Примерно {x}× меньше памяти движка, чем у Docker",
         "aria_kind": " С кластером kind процессы движка занимают {kind} MiB (Docker {kind_docker} MiB).",
+        "node_t": "Среда выполнения узла Kubernetes",
+        "node_s": "MiB собственных процессов среды выполнения при 30 подах (k3s, PSS)",
+        "node_call": "Примерно {x}× меньше, чем у containerd",
+        "aria_node": " Как среда выполнения узла Kubernetes при 30 подах его процессы занимают {node} MiB (containerd {node_containerd} MiB).",
         "summary": "podbag в цифрах",
         "card_start": "запуск контейнера",
         "card_mem": "для 100 контейнеров",
@@ -372,13 +406,14 @@ def figures(lang):
         "disk": number(best(DISK), 0, lang), "disk_docker": number(value_of(DISK, "Docker"), 0, lang),
         "cache": number(best(CACHE), 0, lang), "cache_docker": number(value_of(CACHE, "Docker"), 0, lang),
         "kind": mib(best(KIND), lang), "kind_docker": mib(value_of(KIND, "Docker"), lang),
+        "node": mib(best(NODE), lang), "node_containerd": mib(value_of(NODE, "containerd"), lang),
     }
 
 
 def label(lang):
     """The picture's description, for screen readers (also podbag.dev's alt text)."""
     w = WORDS[lang]
-    return (w["aria"] + w["aria_kind"]).format(**figures(lang))
+    return (w["aria"] + w["aria_kind"] + w["aria_node"]).format(**figures(lang))
 
 
 def build(lang):
@@ -423,7 +458,9 @@ def build(lang):
     icons = [icon_stopwatch, icon_chip, icon_moon, icon_disk, icon_ram]
     for i, icon in enumerate(icons):
         x = 400 - (len(icons) * 64 - 20) / 2 + i * 64
-        o.append(icon(x, 252, 44, PODBAG, cls=m.pop(1.2 + i * 0.12, t1), style=FILL_BOX_CENTRE))
+        o.append(f'<g class="bob" style="animation-delay:{i * 0.2:.1f}s">'
+                 + icon(x, 252, 44, PODBAG, cls=m.pop(1.2 + i * 0.12, t1), style=FILL_BOX_CENTRE) + "</g>")
+    o.append(ping(m, 400, 84, 40, 0.9, PODBAG))
     o.append("</g>")
 
     start, start_docker = best(START), value_of(START, "Docker")
@@ -469,23 +506,29 @@ def build(lang):
     bar_scene(30.6, 36.0, icon_chip, w["kind_t"], w["kind_s"], shown(KIND), "MiB", 1,
               w["kind_call"].format(x=times(value_of(KIND, "Docker") / best(KIND), lang)))
 
+    bar_scene(36.0, 41.6, icon_chip, w["node_t"], w["node_s"], shown(NODE), "MiB", 1,
+              w["node_call"].format(x=times(value_of(NODE, "containerd") / best(NODE), lang)))
+
     # Summary: the last scene, which stays when motion is off.
-    t0 = 36.0
+    t0 = 41.6
     f = figures(lang)
     o.append(f'<g class="{m.scene(t0, T)}">')
     o.append(text(400, 72, w["summary"], 30, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, T),
                   width=720))
-    cards = [(icon_stopwatch, f"{f['start']} ms", w["card_start"], f"{f['start_docker']} ms"),
-             (icon_chip, f"{f['mem']} MiB", w["card_mem"], f"{f['mem_docker']} MiB"),
-             (icon_disk, f"{f['disk']} MiB", w["card_disk"], f"{f['disk_docker']} MiB"),
-             (icon_ram, f"{f['cache']} MiB", w["card_cache"], f"{f['cache_docker']} MiB")]
-    for i, (icon, value, what, docker) in enumerate(cards):
+    cards = [(icon_stopwatch, best(START), 1, "ms", w["card_start"], f"{f['start_docker']} ms"),
+             (icon_chip, best(MEMORY), 0, "MiB", w["card_mem"], f"{f['mem_docker']} MiB"),
+             (icon_disk, best(DISK), 0, "MiB", w["card_disk"], f"{f['disk_docker']} MiB"),
+             (icon_ram, best(CACHE), 0, "MiB", w["card_cache"], f"{f['cache_docker']} MiB")]
+    for i, (icon, value, decimals, unit, what, docker) in enumerate(cards):
         x = 40 + i * 185
-        cls = m.rise(t0 + 0.3 + i * 0.15, T)
+        at = t0 + 0.3 + i * 0.15
+        cls = m.rise(at, T)
         o.append(f'<g class="{cls}"><rect x="{x}" y="104" width="165" height="208" rx="14" '
                  f'fill="{C["panel"]}" stroke="{C["line"]}"/>'
                  + icon(x + 60.5, 122, 44, PODBAG)
-                 + text(x + 82.5, 214, value, 26, PODBAG, 800, "middle", width=150)
+                 + counter(m, x + 82.5, 214,
+                           [f"{number(value * k / 8, decimals, lang)} {unit}" for k in range(1, 9)],
+                           at + 0.2, at + 1.2, T, 26, PODBAG, 800, "middle")
                  + text(x + 82.5, 242, what, 13.5, C["ink"], None, "middle", width=150)
                  + text(x + 82.5, 290, w["docker_was"].format(v=docker), 12.5, C["muted"], None,
                         "middle", width=150) + "</g>")

@@ -1,6 +1,7 @@
 //! User and group ID mapping for rootless containers.
 
 use crate::{Error, ErrorKind, Result};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const SUBUID: &str = "/etc/subuid";
@@ -12,6 +13,84 @@ const WHAT: &str = "cannot map user IDs for the container";
 pub struct SubIdRange {
     pub start: u32,
     pub count: u32,
+}
+
+/// One line of a user namespace's `uid_map` or `gid_map`: `length` IDs from `container`
+/// inside are `host` and up outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdRange {
+    pub container: u32,
+    pub host: u32,
+    pub length: u32,
+}
+
+/// The UID and GID maps of a user namespace (a Kubernetes pod with `hostUsers: false`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdMaps {
+    pub uids: Vec<IdRange>,
+    pub gids: Vec<IdRange>,
+}
+
+impl IdMaps {
+    /// The highest container GID mapped, if any.
+    pub fn top_gid(&self) -> Option<u32> {
+        self.gids.iter().map(|r| r.container + (r.length - 1)).max()
+    }
+}
+
+/// The content of a `uid_map` or `gid_map` file: one `<container> <host> <length>` line per range.
+pub fn map_file(ranges: &[IdRange]) -> String {
+    ranges
+        .iter()
+        .map(|r| format!("{} {} {}\n", r.container, r.host, r.length))
+        .collect()
+}
+
+/// Write the UID and GID maps of the user namespace of process `pid`. The caller is root,
+/// so no newuidmap is needed, and `setgroups` stays allowed.
+pub fn write_maps(pid: u32, maps: &IdMaps) -> Result<()> {
+    for (file, ranges) in [("uid_map", &maps.uids), ("gid_map", &maps.gids)] {
+        // The kernel takes a map in one write only.
+        std::fs::write(format!("/proc/{pid}/{file}"), map_file(ranges)).map_err(|e| {
+            Error::io(
+                "cannot map the IDs of the pod's user namespace",
+                &e,
+                "check that podbag cri serve runs as root",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// A sleeping process in a new user namespace with no maps yet.
+#[cfg(all(test, target_os = "linux"))]
+fn new_user_ns_sleeper() -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("60");
+    // SAFETY: unshare is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // spawn returns once the child has execed sleep, so the namespace exists.
+    cmd.spawn().unwrap()
+}
+
+/// A user namespace with these maps, kept by the returned open file (tests only).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_user_ns(maps: &IdMaps) -> std::fs::File {
+    let mut sleeper = new_user_ns_sleeper();
+    let written = write_maps(sleeper.id(), maps);
+    let file = std::fs::File::open(format!("/proc/{}/ns/user", sleeper.id()));
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    written.unwrap();
+    file.unwrap()
 }
 
 /// Find the first `name:start:count` line for this user, by name or by numeric ID.
@@ -168,6 +247,65 @@ fn end_tool(tool: &PathBuf, child: std::process::Child) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const POD: IdRange = IdRange {
+        container: 0,
+        host: 2_621_440,
+        length: 65_536,
+    };
+
+    #[test]
+    fn map_files_list_one_range_per_line() {
+        assert_eq!(map_file(&[POD]), "0 2621440 65536\n");
+        let two = [
+            IdRange {
+                container: 0,
+                host: 1000,
+                length: 1,
+            },
+            IdRange {
+                container: 1,
+                host: 100_000,
+                length: 65_536,
+            },
+        ];
+        assert_eq!(map_file(&two), "0 1000 1\n1 100000 65536\n");
+    }
+
+    #[test]
+    fn the_top_group_is_the_highest_mapped_container_gid() {
+        let maps = IdMaps {
+            uids: vec![POD],
+            gids: vec![POD],
+        };
+        assert_eq!(maps.top_gid(), Some(65_535));
+        assert_eq!(IdMaps::default().top_gid(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root: dev/vm.sh test-root"]
+    fn write_maps_maps_a_new_user_namespace_as_root() {
+        let maps = IdMaps {
+            uids: vec![POD],
+            gids: vec![POD],
+        };
+        let mut sleeper = new_user_ns_sleeper();
+        let written = write_maps(sleeper.id(), &maps);
+        let read = |file: &str| {
+            std::fs::read_to_string(format!("/proc/{}/{file}", sleeper.id()))
+                .unwrap()
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let (uids, gids) = (read("uid_map"), read("gid_map"));
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        written.unwrap();
+        assert_eq!(uids, ["0", "2621440", "65536"]);
+        assert_eq!(gids, ["0", "2621440", "65536"]);
+    }
 
     #[test]
     fn the_user_comes_from_passwd_then_user_then_the_id() {

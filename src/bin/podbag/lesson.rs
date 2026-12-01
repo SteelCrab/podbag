@@ -388,6 +388,16 @@ fn shell(dir: &Path, prompt: &str, title: Option<&str>) -> io::Result<()> {
     terminal_without_shell(dir, prompt, title)
 }
 
+/// Arguments before the entered words when dispatching a command without /bin/sh.
+#[cfg(unix)]
+fn practice_prefix(program: &str, course: bool) -> Option<&'static [&'static str]> {
+    match program {
+        "podbag" => Some(&[]),
+        "docker" if course => Some(&["lab", "docker-step"]),
+        _ => None,
+    }
+}
+
 /// The Podbag WSL distribution contains just the engine. Run each command as a real
 /// child on the attached console so the normal TUI can take over the terminal.
 #[cfg(unix)]
@@ -405,19 +415,19 @@ fn terminal_without_shell(dir: &Path, prompt: &str, title: Option<&str>) -> io::
             eprintln!("Close the quoted argument.");
             continue;
         };
-        match args.split_first() {
-            Some((name, args)) if name == "podbag" => {
-                let mut cmd = practice_command(&exe, dir)?;
-                if let Some(title) = title {
-                    cmd.env(TITLE, title);
-                }
-                cmd.args(args).status()?;
-            }
-            Some(_) => {
-                eprintln!("Run the podbag commands shown in the practice guide, or type exit.")
-            }
-            None => {}
+        let Some((program, args)) = args.split_first() else {
+            continue;
+        };
+        let course = volume_lesson::course::Attempt::active(dir);
+        let Some(prefix) = practice_prefix(program, course) else {
+            eprintln!("Run the commands shown in the practice guide, or type exit.");
+            continue;
+        };
+        let mut cmd = practice_command(&exe, dir)?;
+        if let Some(title) = title {
+            cmd.env(TITLE, title);
         }
+        cmd.args(prefix).args(args).status()?;
     }
 }
 
@@ -539,6 +549,17 @@ pub fn scoped(root: &Path, cmd: crate::args::Cmd) -> i32 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shellless_course_dispatches_docker_through_its_practice_step() {
+        assert_eq!(
+            practice_prefix("docker", true),
+            Some(&["lab", "docker-step"][..])
+        );
+        assert_eq!(practice_prefix("docker", false), None);
+        assert_eq!(practice_prefix("podbag", false), Some(&[][..]));
+        assert_eq!(practice_prefix("sh", true), None);
+    }
 
     #[test]
     fn only_course_modules_have_a_tui_track() {

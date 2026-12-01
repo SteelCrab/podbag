@@ -185,10 +185,13 @@ impl Registry {
         let oci = config.media_type == manifest::OCI_CONFIG;
         let config = manifest::parse_config(&config_body)?;
         // A tag can point straight at a single-platform manifest: check its platform too.
+        // A digest that names this manifest itself asks for exactly it: pulled whatever its
+        // platform, as containerd does. A program for another CPU is refused when it starts.
+        let exact = r.digest.as_deref() == Some(manifest_digest.as_str());
         let (arch, _) = manifest::host_platform();
         let os_ok = config.os.is_empty() || config.os == "linux";
         let arch_ok = config.architecture.is_empty() || config.architecture == arch;
-        if !os_ok || !arch_ok {
+        if !exact && (!os_ok || !arch_ok) {
             return Err(Error::new(
                 ErrorKind::NotFound,
                 format!("no linux/{arch} image for {}", r.name()),

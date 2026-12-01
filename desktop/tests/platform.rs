@@ -98,6 +98,48 @@ fn closing_quits_without_a_tray() {
 }
 
 #[test]
+fn client_titlebar_keeps_window_buttons_and_keyboard_focus_visible_in_both_themes() {
+    use podbag_ui::{WindowFrame, layer, rgb};
+
+    use podbag_desktop_core::ThemePreference::{Dark, Light, System};
+
+    for (preference, system_dark, dark) in [
+        (System, false, false),
+        (System, true, true),
+        (Dark, false, true),
+        (Light, true, false),
+    ] {
+        let (mut h, _) = window(true);
+        h.set_dark(system_dark);
+        h.view_mut().app.desktop.set_theme(preference);
+        h.set_window_frame(WindowFrame::Client { maximized: false });
+
+        let (left, right, ink, focus) = if dark {
+            (0x281c32, 0x503269, 0xe6daef, 0xefdbff)
+        } else {
+            (0x552695, 0x8343cc, 0xffffff, 0xffffff)
+        };
+        let background = h.scene().layers[layer::BASE]
+            .quads
+            .iter()
+            .find(|quad| quad.gradient_end.is_some())
+            .unwrap();
+        assert_eq!(
+            (background.color, background.gradient_end),
+            (rgb(left), Some(rgb(right)))
+        );
+        let buttons = &h.scene().layers[layer::WINDOW_CONTROLS].icons;
+        assert_eq!(buttons.len(), 3);
+        assert!(buttons.iter().all(|button| button.color == rgb(ink)));
+
+        h.tab();
+        assert_eq!(h.focused(), Some(shell::SIDEBAR_TOGGLE));
+        let ring = h.scene().layers[layer::BASE].overlay.last().unwrap();
+        assert_eq!(ring.border_color, rgb(focus));
+    }
+}
+
+#[test]
 fn client_caption_fits_the_minimum_width_and_uses_the_system_close_policy() {
     use podbag_ui::WindowFrame;
 

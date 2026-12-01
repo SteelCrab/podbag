@@ -125,6 +125,19 @@ impl Paint<'_> {
         self.rounded(rect, 0., color);
     }
 
+    pub fn horizontal_gradient(&mut self, rect: Rect, left: Color, right: Color) {
+        self.scene.layers[self.layer].quads.push(Quad {
+            rect,
+            clip: self.clip,
+            color: left,
+            gradient_end: Some(right),
+            radius: 0.,
+            border: 0.,
+            border_color: Color::TRANSPARENT,
+            blur: 0.,
+        });
+    }
+
     pub fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
         self.bordered(rect, radius, color, 0., Color::TRANSPARENT);
     }
@@ -144,6 +157,7 @@ impl Paint<'_> {
             radius,
             border,
             border_color,
+            gradient_end: None,
             blur: 0.,
         };
         self.scene.layers[self.layer].quads.push(quad);
@@ -164,6 +178,7 @@ impl Paint<'_> {
             radius: radius + blur,
             border: 0.,
             border_color: color,
+            gradient_end: None,
             blur,
         };
         self.scene.layers[self.layer].quads.push(quad);
@@ -178,6 +193,7 @@ impl Paint<'_> {
             radius: 0.,
             border: 0.,
             border_color: color,
+            gradient_end: None,
             blur: 0.,
         };
         self.scene.layers[self.layer].overlay.push(quad);
@@ -200,6 +216,7 @@ impl Paint<'_> {
             radius,
             border: width,
             border_color: color,
+            gradient_end: None,
             blur: 0.,
         };
         self.scene.layers[layer.min(layer::COUNT - 1)]

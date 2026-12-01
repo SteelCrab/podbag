@@ -220,12 +220,14 @@ fn executable(_: &std::fs::Metadata) -> bool {
 }
 
 impl Handler {
-    /// What the handler supports, for the CRI's Status.
-    pub fn features(&self) -> pb::RuntimeHandlerFeatures {
+    /// What the handler supports, for the CRI's Status. `userns`: this kernel runs pods
+    /// with user namespaces (`pod::userns_supported`).
+    pub fn features(&self, userns: bool) -> pb::RuntimeHandlerFeatures {
         match self.kind {
             Kind::Podbag => pb::RuntimeHandlerFeatures {
                 // Read-only mounts are recursive unless asked otherwise (mount_setattr).
                 recursive_read_only_mounts: true,
+                user_namespaces: userns,
                 ..Default::default()
             },
             // podbag passes neither `rro` nor user namespaces to the runtime.
@@ -285,13 +287,12 @@ mod tests {
             })
         );
         assert_eq!(h.find("").unwrap().kind, Kind::Podbag);
-        assert!(
-            h.find("fast")
-                .unwrap()
-                .features()
-                .recursive_read_only_mounts
-        );
-        let oci = h.find("runc").unwrap().features();
+        let fast = h.find("fast").unwrap();
+        assert!(fast.features(true).recursive_read_only_mounts);
+        // podbag's own runtime has user namespaces where the kernel does.
+        assert!(fast.features(true).user_namespaces);
+        assert!(!fast.features(false).user_namespaces);
+        let oci = h.find("runc").unwrap().features(true);
         assert!(!oci.recursive_read_only_mounts && !oci.user_namespaces);
     }
 

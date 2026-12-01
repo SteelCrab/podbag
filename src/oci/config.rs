@@ -423,6 +423,7 @@ mod tests {
             ipc: join("ipc"),
             uts: join("uts"),
             pid: Namespace::Own,
+            user: None,
         };
         spec
     }
@@ -482,6 +483,7 @@ mod tests {
             ipc: Namespace::Host,
             uts: Namespace::Host,
             pid: Namespace::Own,
+            user: None,
         };
         let c = config(&spec);
         let kinds: Vec<&str> = c["linux"]["namespaces"]

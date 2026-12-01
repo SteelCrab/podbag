@@ -50,6 +50,8 @@ pub struct Quad {
     pub radius: f32,
     pub border: f32,
     pub border_color: Color,
+    /// Right edge color for a borderless horizontal gradient.
+    pub gradient_end: Option<Color>,
     /// Blur radius for soft shadows; 0 for crisp edges.
     pub blur: f32,
 }

@@ -410,6 +410,7 @@ impl Ui<'_, '_> {
             kind,
             rect: ring,
             radius,
+            ring_color: self.theme.accent,
             clip: self.p.current_clip(),
             // Window buttons stay above modal backdrops for the mouse. Tab still
             // treats them as part of the main window, outside the dialog.
@@ -746,7 +747,7 @@ impl<A: UiApp> UiView<A> {
                 f.rect.expand(4.),
                 f.radius + 4.,
                 2.,
-                theme.accent,
+                f.ring_color,
                 f.clip.expand(6.),
             );
         }

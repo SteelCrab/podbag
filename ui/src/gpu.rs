@@ -490,10 +490,12 @@ pub(crate) fn to_linear(c: Color) -> Color {
 }
 
 fn push_quad(out: &mut Vec<u8>, q: &Quad, s: f32, linear: bool) {
-    let (color, border) = if linear {
-        (to_linear(q.color), to_linear(q.border_color))
+    // Borderless gradients use the second color slot for their right edge.
+    let secondary = q.gradient_end.unwrap_or(q.border_color);
+    let (color, secondary) = if linear {
+        (to_linear(q.color), to_linear(secondary))
     } else {
-        (q.color, q.border_color)
+        (q.color, secondary)
     };
     let v: [f32; QUAD_FLOATS] = [
         q.rect.x * s,
@@ -508,14 +510,14 @@ fn push_quad(out: &mut Vec<u8>, q: &Quad, s: f32, linear: bool) {
         color.g,
         color.b,
         color.a,
-        border.r,
-        border.g,
-        border.b,
-        border.a,
+        secondary.r,
+        secondary.g,
+        secondary.b,
+        secondary.a,
         q.radius * s,
         q.border * s,
         q.blur * s,
-        0.,
+        f32::from(q.gradient_end.is_some()),
     ];
     out.extend(v.iter().flat_map(|f| f.to_ne_bytes()));
 }

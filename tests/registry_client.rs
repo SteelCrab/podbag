@@ -118,6 +118,19 @@ fn single_platform_image_for_another_arch_is_rejected() {
     assert!(e.why.contains("linux/s390x"), "{e}");
 }
 
+/// A digest names one manifest exactly: it is pulled whatever its platform, as containerd
+/// does (the CRI validation suite pulls an arm64 image by digest on every machine).
+#[test]
+fn single_platform_image_for_another_arch_is_pulled_by_digest() {
+    let reg = FakeRegistry::start(false);
+    let digest = reg.push_for_arch("other", "v1", &small_image("hi"), "s390x");
+    let resolved = Registry::new()
+        .resolve(&reference(&reg, &format!("other@{digest}")))
+        .unwrap();
+    assert_eq!(resolved.manifest_digest, digest);
+    assert_eq!(resolved.config.architecture, "s390x");
+}
+
 fn login(user: &str, pass: &str) -> Option<AuthConfig> {
     Some(AuthConfig::with_password(user, pass))
 }

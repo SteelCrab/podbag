@@ -528,6 +528,7 @@ pub(super) fn run(
         None
     };
     let userns = match (rootless, session) {
+        (false, _) if spec.namespaces.user.is_some() => linux::UserNs::Pod,
         (false, _) => linux::UserNs::Host,
         (true, Some(_)) => linux::UserNs::Joined,
         (true, None) => linux::UserNs::New,

@@ -3,7 +3,7 @@
 //! the list of the previous frame. While a modal layer has focusables, Tab stays in
 //! the modal layers (a focus trap for dialogs).
 
-use crate::geom::Rect;
+use crate::geom::{Color, Rect};
 use crate::scene::{Id, layer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,7 @@ pub struct Focusable {
     /// Where the focus ring goes.
     pub rect: Rect,
     pub radius: f32,
+    pub ring_color: Color,
     pub clip: Rect,
     pub layer: usize,
 }
@@ -111,6 +112,7 @@ mod tests {
                 kind,
                 rect: Rect::default(),
                 radius: 0.,
+                ring_color: Color::TRANSPARENT,
                 clip: Rect::default(),
                 layer,
             });

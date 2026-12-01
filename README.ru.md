@@ -14,7 +14,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · **Русский**
 
-<img src="docs/images/intro-ru.svg" alt="Вводное видео podbag. Другие движки держат демоны запущенными; podbag работает, только пока работают контейнеры, а в простое не запускает ничего. Другие хранят слои; podbag хранит файлы, каждый один раз: 903 MiB диска вместо 2 970 MiB для 8 сервисов Spring в 2 релизах и 342 MiB кеша страниц вместо 983 MiB. Контейнер запускается за 5,9 ms, в 12 раз быстрее, чем 73,7 ms у Docker. Работайте в Podbag Desktop или в панели в терминале (podbag tui) и учитесь на 27 модулях Обучения. Linux, macOS и Windows; podbag.dev." width="800">
+<img src="docs/images/intro-ru.svg" alt="Вводное видео podbag. Другие движки держат демоны запущенными; podbag работает, только пока работают контейнеры, а в простое не запускает ничего. Другие хранят слои; podbag хранит файлы, каждый один раз: 903 MiB диска вместо 2 970 MiB для 8 сервисов Spring в 2 релизах и 342 MiB кеша страниц вместо 983 MiB. Контейнер запускается за 5,9 ms, в 12 раз быстрее, чем 73,7 ms у Docker. Работайте в Podbag Desktop или в панели в терминале (podbag tui) и учитесь на 27 модулях Обучения. Linux, macOS и Windows; podbag.dev. CLI Docker, Compose, buildx и kind работают через его Docker API. Он запускает поды Kubernetes как среда выполнения узла: при 30 подах его процессы занимают 6,7 MiB (containerd 277 MiB). На Mac его ВМ Linux выключается после 60 секунд простоя." width="800">
 
 <sub>То же знакомство в виде видео: [intro-ru.mp4](docs/media/intro-ru.mp4).</sub>
 
@@ -157,7 +157,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Бенчмарки
 
-<img src="docs/images/perf-ru.svg" alt="Сравнение podbag с Docker, Podman и Kiri на одной Linux VM: контейнер запускается за 5,9 ms (Docker 73,7 ms); 100 контейнеров занимают 109 MiB (Docker 576 MiB); без контейнеров ничего не работает (Docker 202 MiB); 8 сервисов Spring в 2 релизах занимают 903 MiB диска (Docker 2 970 MiB) и 342 MiB кеша страниц (Docker 983 MiB). С кластером kind процессы движка занимают 7,2 MiB (Docker 200 MiB)." width="800">
+<img src="docs/images/perf-ru.svg" alt="Сравнение podbag с Docker, Podman и Kiri на одной Linux VM: контейнер запускается за 5,9 ms (Docker 73,7 ms); 100 контейнеров занимают 109 MiB (Docker 576 MiB); без контейнеров ничего не работает (Docker 202 MiB); 8 сервисов Spring в 2 релизах занимают 903 MiB диска (Docker 2 970 MiB) и 342 MiB кеша страниц (Docker 983 MiB). С кластером kind процессы движка занимают 7,2 MiB (Docker 200 MiB). Как среда выполнения узла Kubernetes при 30 подах его процессы занимают 6,7 MiB (containerd 277 MiB)." width="800">
 
 <sub>То же сравнение в виде видео: [perf-ru.mp4](docs/media/perf-ru.mp4).</sub>
 
@@ -180,8 +180,8 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Версии: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Все результаты и способ измерения: [docs/benchmarks.md](docs/benchmarks.md) и
   [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (на английском).
-- В роли среды выполнения узла Kubernetes под k3s, с 30 подами: 2 процесса и 3,5 MiB против
-  63 процессов (276 MiB) у containerd и 32 (85 MiB) у CRI-O: [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (на английском).
+- В роли среды выполнения узла Kubernetes под k3s, с 30 подами: 2 процесса и 6,7 MiB против
+  63 процессов (277 MiB) у containerd и 32 (85 MiB) у CRI-O: [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (на английском).
 - С локальным кластером kind из одного узла: процессы podbag занимают 7,2 MiB против
   8,4 MiB у Kiri, 18,0 MiB у Podman и 199,7 MiB у Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (на английском).
 

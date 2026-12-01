@@ -304,7 +304,13 @@ pub enum Cmd {
     Session,
     /// The init that holds a Kubernetes pod's PID namespace
     #[command(name = "__pause", hide = true)]
-    PodInit,
+    PodInit {
+        /// The pod's user namespace file, which the init joins
+        userns: Option<String>,
+    },
+    /// The helper that makes a Kubernetes pod's user namespace and the namespaces in it
+    #[command(name = "__podns", hide = true)]
+    PodNamespaces { request: String },
     /// Start an ended container again when its restart policy says so
     #[command(name = "__restart", hide = true)]
     Restarter { id: String },

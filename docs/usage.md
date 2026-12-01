@@ -2138,6 +2138,19 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
   `k8s_<container>_<pod>_<namespace>_<uid>_<attempt>`.
 - Images are podbag's images: `podbag images` lists what the node pulled.
 - Logs go where the kubelet says, in its format, so `kubectl logs` works.
+- A pod with `hostUsers: false` gets a user namespace of its own, with the IDs the kubelet
+  chose. Its root is an unprivileged user on the host.
+- That user namespace is kept by a bind mount in `/run/podbag/cri/ns/<pod>`, with the
+  others. The pod's network, IPC and UTS namespaces belong to it.
+- Its containers see the image's files and their volumes with the pod's IDs, through
+  idmapped mounts. A file that the container's root writes to a volume belongs to root
+  (ID 0) on the host too.
+- Image volumes show the image's files with the pod's IDs too. They stay read-only and
+  noexec.
+- seccomp, AppArmor and SELinux settings apply in such a pod as in others, to execs too.
+- A mount with `mountPropagation` (`HostToContainer`, `Bidirectional`) is refused in such
+  a pod. Kubernetes refuses privileged containers in it.
+- `oci` handlers do not support user namespaces: such a pod on one is refused.
 
 ### Runtime handlers
 
@@ -2216,6 +2229,7 @@ spec:
 - An image that an image volume uses stays until its container is removed.
 - Container events (GetContainerEvents).
 - RuntimeClasses: podbag under other names, and OCI runtimes such as runc and crun.
+- User namespaces for pods (`hostUsers: false`), on Linux 6.15 or later.
 
 ### Security profiles
 
@@ -2265,7 +2279,7 @@ spec:
 
 ### What does not work
 
-- User namespaces for pods (`hostUsers: false`).
+- Mount propagation (`mountPropagation`) in a pod with `hostUsers: false`.
 - seccomp profiles that need a seccomp agent (`SCMP_ACT_NOTIFY`), and the `OCI` seccomp
   profile type.
 - Checkpoints.

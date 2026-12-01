@@ -14,7 +14,7 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-ko.svg" alt="podbag 소개 영상. 다른 엔진은 데몬이 계속 실행되지만, podbag은 컨테이너가 실행될 때만 동작하고 쉴 때는 아무것도 실행하지 않습니다. 다른 엔진은 레이어로, podbag은 파일로 저장하며 파일마다 한 번만 저장합니다: Spring 서비스 8개, 릴리스 2개에서 디스크 903 MiB(2,970 MiB 대신), 페이지 캐시 342 MiB(983 MiB 대신). 컨테이너는 5.9 ms 만에 시작해 Docker(73.7 ms)보다 12배 빠릅니다. Podbag Desktop이나 터미널 대시보드(podbag tui)로 쓰고, 트레이닝 모듈 27개로 배웁니다. Linux, macOS, Windows. podbag.dev." width="800">
+<img src="docs/images/intro-ko.svg" alt="podbag 소개 영상. 다른 엔진은 데몬이 계속 실행되지만, podbag은 컨테이너가 실행될 때만 동작하고 쉴 때는 아무것도 실행하지 않습니다. 다른 엔진은 레이어로, podbag은 파일로 저장하며 파일마다 한 번만 저장합니다: Spring 서비스 8개, 릴리스 2개에서 디스크 903 MiB(2,970 MiB 대신), 페이지 캐시 342 MiB(983 MiB 대신). 컨테이너는 5.9 ms 만에 시작해 Docker(73.7 ms)보다 12배 빠릅니다. Podbag Desktop이나 터미널 대시보드(podbag tui)로 쓰고, 트레이닝 모듈 27개로 배웁니다. Linux, macOS, Windows. podbag.dev. Docker CLI, Compose, buildx, kind가 podbag의 Docker API로 동작합니다. 노드의 런타임으로 Kubernetes 파드를 실행합니다: 파드 30개일 때 프로세스는 6.7 MiB(containerd 277 MiB). Mac에서는 Linux VM이 60초 쉬면 꺼집니다." width="800">
 
 <sub>같은 소개를 영상으로도 볼 수 있습니다: [intro-ko.mp4](docs/media/intro-ko.mp4).</sub>
 
@@ -159,7 +159,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## 벤치마크
 
-<img src="docs/images/perf-ko.svg" alt="podbag과 Docker, Podman, Kiri 비교(Linux VM 한 대): 컨테이너 시작 5.9 ms(Docker 73.7 ms), 컨테이너 100개의 메모리 109 MiB(Docker 576 MiB), 컨테이너가 없을 때 실행 중인 것 없음(Docker 202 MiB), Spring 서비스 8개·릴리스 2개의 디스크 903 MiB(Docker 2,970 MiB), 페이지 캐시 342 MiB(Docker 983 MiB). kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 200 MiB)." width="800">
+<img src="docs/images/perf-ko.svg" alt="podbag과 Docker, Podman, Kiri 비교(Linux VM 한 대): 컨테이너 시작 5.9 ms(Docker 73.7 ms), 컨테이너 100개의 메모리 109 MiB(Docker 576 MiB), 컨테이너가 없을 때 실행 중인 것 없음(Docker 202 MiB), Spring 서비스 8개·릴리스 2개의 디스크 903 MiB(Docker 2,970 MiB), 페이지 캐시 342 MiB(Docker 983 MiB). kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 200 MiB). Kubernetes 노드의 런타임으로 파드 30개일 때 프로세스는 6.7 MiB(containerd 277 MiB)." width="800">
 
 <sub>같은 비교를 영상으로: [perf-ko.mp4](docs/media/perf-ko.mp4).</sub>
 
@@ -181,7 +181,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Linux VM 한 대에서 잰 중앙값입니다: 4 CPU, 3.8 GiB, arm64.
 - 버전: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - 모든 수치와 측정 방법: [docs/benchmarks.md](docs/benchmarks.md), [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (영문).
-- k3s 노드의 런타임으로 pod 30개를 실행할 때: podbag은 프로세스 2개, 3.5 MiB입니다. containerd는 63개(276 MiB), CRI-O는 32개(85 MiB)입니다. [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (영문).
+- k3s 노드의 런타임으로 pod 30개를 실행할 때: podbag은 프로세스 2개, 6.7 MiB입니다. containerd는 63개(277 MiB), CRI-O는 32개(85 MiB)입니다. [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (영문).
 - 노드 하나짜리 로컬 kind 클러스터에서: podbag 프로세스는 7.2 MiB입니다. Kiri는 8.4 MiB, Podman은 18.0 MiB, Docker는 199.7 MiB입니다. [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (영문).
 
 ## 다른 도구와 비교

@@ -24,7 +24,7 @@ pub(super) fn mount_all(
     rootless: bool,
     root: &Path,
     mounts: &[Mount],
-    detached: &Detached,
+    prepared: &Detached,
     label: Option<&str>,
 ) -> Result<()> {
     if mounts.is_empty() {
@@ -40,7 +40,7 @@ pub(super) fn mount_all(
     let mut ordered: Vec<&Mount> = mounts.iter().collect();
     ordered.sort_by_key(|m| m.target.split('/').filter(|p| !p.is_empty()).count());
     for m in ordered {
-        mount_one(root_fd.as_fd(), m, shares.as_deref(), detached, label).map_err(|e| {
+        mount_one(root_fd.as_fd(), m, shares.as_deref(), prepared, label).map_err(|e| {
             super::userns_denial(rootless, Some(&e), None).unwrap_or_else(|| fail(&m.target, e))
         })?;
     }
@@ -51,21 +51,34 @@ fn mount_one(
     root: BorrowedFd<'_>,
     m: &Mount,
     shares: Option<&[std::path::PathBuf]>,
-    detached: &Detached,
+    prepared: &Detached,
     label: Option<&str>,
 ) -> std::io::Result<()> {
     match &m.source {
+        MountSource::Bind {
+            propagation: crate::volume::Propagation::Bidirectional,
+            shallow_ro,
+            ..
+        } => {
+            let tree = prepared
+                .get(&m.target)
+                .ok_or_else(|| std::io::Error::other("the shared mount was not prepared"))?;
+            attach_clone(root, tree.as_fd(), m, *shallow_ro)
+        }
+        // Made before the clone, with the pod's IDs: its source may be out of the
+        // container's reach.
+        MountSource::Bind { .. } | MountSource::Image { .. }
+            if let Some(tree) = prepared.get(&m.target) =>
+        {
+            let is_file = !FileType::from_raw_mode(rustix::fs::fstat(tree)?.st_mode).is_dir();
+            let target = open_target(root, &m.target, is_file)?;
+            attach(tree.as_fd(), target.as_fd())
+        }
         MountSource::Bind {
             path,
             propagation,
             shallow_ro,
         } => {
-            if *propagation == crate::volume::Propagation::Bidirectional {
-                let tree = detached
-                    .get(&m.target)
-                    .ok_or_else(|| std::io::Error::other("the shared mount was not prepared"))?;
-                return attach_clone(root, tree.as_fd(), m, *shallow_ro);
-            }
             let path = Path::new(path);
             // Guest paths outside its system directories are Mac binds, including
             // starts and file copies of containers created before shares changed.
@@ -94,7 +107,7 @@ fn mount_one(
         }
         MountSource::Nfs { .. } => {
             let target = open_target(root, &m.target, false)?;
-            let mount = detached
+            let mount = prepared
                 .get(&m.target)
                 .ok_or_else(|| std::io::Error::other("NFS mount was not prepared"))?;
             attach(mount.as_fd(), target.as_fd())
@@ -214,7 +227,7 @@ fn attach_image(
             | OpenTreeFlags::AT_EMPTY_PATH
             | OpenTreeFlags::AT_RECURSIVE,
     )?;
-    set_attrs(tree.as_fd(), IMAGE_ATTRS, true)?;
+    set_attrs(tree.as_fd(), true, IMAGE_ATTRS, None)?;
     attach(tree.as_fd(), target.as_fd())
 }
 
@@ -236,9 +249,28 @@ pub(crate) fn open_in_image(root: &Path, sub_path: &str) -> std::io::Result<Owne
     )?)
 }
 
-/// Mounts opened in the engine's namespaces before the container is cloned, by target: NFS
-/// exports and peer copies of Bidirectional binds.
+/// Mounts opened or made before the container is cloned, by target: NFS exports, peer
+/// copies of Bidirectional binds, and, in a pod's user namespace, bind and image mounts
+/// with the pod's IDs.
 pub(super) type Detached = BTreeMap<String, OwnedFd>;
+
+/// Detached mounts made before the container is cloned, while this process is still root
+/// of the host: the container only attaches them.
+#[derive(Default)]
+pub(super) struct Prepared {
+    /// The container's root filesystem, with the pod's IDs; None: mounted in the container.
+    pub(super) root: Option<PreparedRoot>,
+    /// Mounts by target (see `Detached`).
+    pub(super) mounts: Detached,
+}
+
+/// A container's root filesystem made before the clone, and where it goes.
+pub(super) struct PreparedRoot {
+    /// The detached mount.
+    pub(super) tree: OwnedFd,
+    /// The folder it is attached to (`merged`).
+    pub(super) at: OwnedFd,
+}
 
 /// Open detached mounts before cloning the container. The only attachment is in the
 /// container's private mount namespace.
@@ -347,6 +379,167 @@ fn sharing(mountinfo: &str, id: u64) -> Option<(&str, bool)> {
             .any(|f| f.starts_with("shared:"));
         Some((point, shared))
     })
+}
+
+/// Copies of the bind mounts whose source is a folder or a file, which show the IDs of the
+/// user namespace `userns` (idmapped mounts). Made in the host's user namespace: idmapping
+/// needs its privileges. Device nodes and other sources are left out.
+pub(super) fn prepare_idmapped(
+    userns: BorrowedFd<'_>,
+    mounts: &[Mount],
+) -> Result<BTreeMap<String, OwnedFd>> {
+    let mut prepared = BTreeMap::new();
+    for mount in mounts {
+        let MountSource::Bind {
+            path, shallow_ro, ..
+        } = &mount.source
+        else {
+            continue;
+        };
+        let mapped = std::fs::metadata(path).and_then(|meta| {
+            if !(meta.is_dir() || meta.is_file()) {
+                return Ok(None);
+            }
+            let tree = idmapped_tree(Path::new(path), userns, true)?;
+            if mount.read_only {
+                set_attrs(tree.as_fd(), !shallow_ro, MOUNT_ATTR_RDONLY, None)?;
+            }
+            Ok(Some(tree))
+        });
+        match mapped {
+            Ok(Some(tree)) => {
+                prepared.insert(mount.target.clone(), tree);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(Error::new(
+                    ErrorKind::Runtime,
+                    format!("cannot map the IDs of {path} for {}", mount.target),
+                    e.to_string(),
+                    "keep the volume on a filesystem with idmapped mounts (ext4, xfs, btrfs, tmpfs) and use Linux 6.15 or later",
+                ));
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+/// Image mounts with the pod's IDs, made before the clone while this process is root of
+/// the host: in the pod's user namespace the container cannot mount an overlay on EROFS
+/// metadata (composefs needs `trusted.*` xattrs), and an overlay mount itself cannot be
+/// idmapped before Linux 7.3. Read-only, nosuid, nodev and noexec, like `image`; the
+/// composefs overlay gets the SELinux file `label`, as `image` gives it.
+pub(super) fn prepare_images(
+    userns: BorrowedFd<'_>,
+    mounts: &[Mount],
+    label: Option<&str>,
+) -> Result<Detached> {
+    let mut prepared = BTreeMap::new();
+    for mount in mounts {
+        let MountSource::Image {
+            digest,
+            lower,
+            data,
+            stage,
+            sub_path,
+        } = &mount.source
+        else {
+            continue;
+        };
+        let tree = idmapped_image(userns, lower, data.as_deref(), stage, sub_path, label).map_err(
+            |e| {
+                Error::new(
+                    ErrorKind::Runtime,
+                    format!("cannot map the IDs of image {digest} for {}", mount.target),
+                    e.to_string(),
+                    "use Linux 6.15 or later",
+                )
+            },
+        )?;
+        prepared.insert(mount.target.clone(), tree);
+    }
+    Ok(prepared)
+}
+
+/// `sub_path` of an image as a detached mount with the IDs of `userns`. A hard-link tree is
+/// cloned and idmapped. EROFS metadata is idmapped, and an overlay with the object store
+/// (which only supplies contents) is made from it, as the container's root is; it is
+/// attached at `stage` for a moment to take the sub path.
+fn idmapped_image(
+    userns: BorrowedFd<'_>,
+    lower: &str,
+    data: Option<&str>,
+    stage: &str,
+    sub_path: &str,
+    label: Option<&str>,
+) -> std::io::Result<OwnedFd> {
+    let clone = |source: &OwnedFd| {
+        rustix::mount::open_tree(
+            source,
+            "",
+            OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                | OpenTreeFlags::AT_EMPTY_PATH
+                | OpenTreeFlags::AT_RECURSIVE,
+        )
+    };
+    let Some(data) = data else {
+        let tree = clone(&open_in_image(Path::new(lower), sub_path)?)?;
+        set_attrs(tree.as_fd(), true, MOUNT_ATTR_IDMAP, Some(userns))?;
+        set_attrs(tree.as_fd(), true, IMAGE_ATTRS, None)?;
+        return Ok(tree);
+    };
+    let layer = idmapped_tree(Path::new(lower), userns, false)?;
+    let fs = rustix::mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
+    rustix::mount::fsconfig_set_string(&fs, "source", "overlay")?;
+    rustix::mount::fsconfig_set_fd(&fs, "lowerdir+", layer.as_fd())?;
+    rustix::mount::fsconfig_set_string(&fs, "datadir+", data)?;
+    rustix::mount::fsconfig_set_string(&fs, "metacopy", "on")?;
+    rustix::mount::fsconfig_set_string(&fs, "redirect_dir", "on")?;
+    if let Some(label) = label {
+        rustix::mount::fsconfig_set_string(&fs, "context", label)?;
+    }
+    rustix::mount::fsconfig_create(&fs)?;
+    let overlay = rustix::mount::fsmount(
+        &fs,
+        FsMountFlags::FSMOUNT_CLOEXEC,
+        MountAttrFlags::MOUNT_ATTR_RDONLY
+            | MountAttrFlags::MOUNT_ATTR_NOSUID
+            | MountAttrFlags::MOUNT_ATTR_NODEV
+            | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+    )?;
+    let at = rustix::fs::open(
+        stage,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    attach(overlay.as_fd(), at.as_fd())?;
+    let tree = open_in_image(Path::new(stage), sub_path).and_then(|source| {
+        let tree = clone(&source)?;
+        set_attrs(tree.as_fd(), true, IMAGE_ATTRS, None)?;
+        Ok(tree)
+    });
+    // The clone stays; the stage is free for the next image mount.
+    let unmounted = rustix::mount::unmount(stage, UnmountFlags::DETACH);
+    let tree = tree?;
+    unmounted?;
+    Ok(tree)
+}
+
+/// A detached copy of the mount at `path` (with the mounts below it when `recursive`)
+/// that shows the IDs of the user namespace `userns`.
+pub(super) fn idmapped_tree(
+    path: &Path,
+    userns: BorrowedFd<'_>,
+    recursive: bool,
+) -> std::io::Result<OwnedFd> {
+    let mut flags = OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC;
+    if recursive {
+        flags |= OpenTreeFlags::AT_RECURSIVE;
+    }
+    let tree = rustix::mount::open_tree(rustix::fs::CWD, path, flags)?;
+    set_attrs(tree.as_fd(), recursive, MOUNT_ATTR_IDMAP, Some(userns))?;
+    Ok(tree)
 }
 
 fn open_nfs(options: &NfsOptions, read_only: bool) -> std::io::Result<OwnedFd> {
@@ -651,7 +844,7 @@ fn tmpfs(options: &str, read_only: bool, target: BorrowedFd<'_>) -> std::io::Res
     attach(mount.as_fd(), target)
 }
 
-fn attach(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> std::io::Result<()> {
+pub(super) fn attach(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> std::io::Result<()> {
     Ok(rustix::mount::move_mount(
         mount,
         "",
@@ -665,14 +858,21 @@ const MOUNT_ATTR_RDONLY: u64 = 0x1;
 const MOUNT_ATTR_NOSUID: u64 = 0x2;
 const MOUNT_ATTR_NODEV: u64 = 0x4;
 const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
 
 /// mount_setattr(AT_EMPTY_PATH | AT_RECURSIVE, MOUNT_ATTR_RDONLY) on a detached tree.
 fn set_read_only(tree: BorrowedFd<'_>, recursive: bool) -> std::io::Result<()> {
-    set_attrs(tree, MOUNT_ATTR_RDONLY, recursive)
+    set_attrs(tree, recursive, MOUNT_ATTR_RDONLY, None)
 }
 
-/// mount_setattr(AT_EMPTY_PATH [| AT_RECURSIVE]) setting `attrs` on a detached tree.
-fn set_attrs(tree: BorrowedFd<'_>, attrs: u64, recursive: bool) -> std::io::Result<()> {
+/// mount_setattr(AT_EMPTY_PATH [| AT_RECURSIVE]) setting `attr_set` on a detached tree;
+/// `userns` goes with `MOUNT_ATTR_IDMAP`.
+fn set_attrs(
+    tree: BorrowedFd<'_>,
+    recursive: bool,
+    attr_set: u64,
+    userns: Option<BorrowedFd<'_>>,
+) -> std::io::Result<()> {
     let recursive = if recursive { libc::AT_RECURSIVE } else { 0 };
     #[repr(C)]
     struct MountAttr {
@@ -682,10 +882,10 @@ fn set_attrs(tree: BorrowedFd<'_>, attrs: u64, recursive: bool) -> std::io::Resu
         userns_fd: u64,
     }
     let attr = MountAttr {
-        attr_set: attrs,
+        attr_set,
         attr_clr: 0,
         propagation: 0,
-        userns_fd: 0,
+        userns_fd: userns.map_or(0, |fd| fd.as_raw_fd() as u64),
     };
     // SAFETY: a valid descriptor, an empty NUL-terminated path, and a correctly sized struct.
     let rc = unsafe {
@@ -816,10 +1016,95 @@ fn set_owner_and_mode(fd: BorrowedFd<'_>, st: &rustix::fs::Stat) -> std::io::Res
     Ok(())
 }
 
+/// Run `f` in a new thread whose file system IDs are `id` (user and group): it acts on
+/// files as that host user, without capabilities (tests only).
+#[cfg(test)]
+pub(super) fn as_fs_ids<T: Send>(id: u32, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // SAFETY: raw setfsgid and setfsuid change only this thread's credentials.
+            unsafe {
+                libc::syscall(libc::SYS_setfsgid, id);
+                libc::syscall(libc::SYS_setfsuid, id);
+            }
+            f()
+        })
+        .join()
+        .unwrap()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const HOST: u32 = 2_621_440;
+
+    fn pod_maps() -> crate::idmap::IdMaps {
+        let range = crate::idmap::IdRange {
+            container: 0,
+            host: HOST,
+            length: 65_536,
+        };
+        crate::idmap::IdMaps {
+            uids: vec![range],
+            gids: vec![range],
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root: dev/vm.sh test-root"]
+    fn an_idmapped_bind_shows_and_writes_container_ids_as_root() {
+        let userns = crate::idmap::test_user_ns(&pod_maps());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = |name: &str| tmp.path().join(name);
+        for name in ["folder", "tmpfs", "at", "ro"] {
+            std::fs::create_dir(dir(name)).unwrap();
+        }
+        crate::store::composefs::in_private_mount_ns(|| {
+            rustix::mount::mount(
+                "tmpfs",
+                dir("tmpfs"),
+                "tmpfs",
+                rustix::mount::MountFlags::empty(),
+                Some(c"mode=0755"),
+            )
+            .unwrap();
+            for src in [dir("folder"), dir("tmpfs")] {
+                std::fs::write(src.join("f"), "f\n").unwrap();
+                std::fs::write(src.join("g"), "g\n").unwrap();
+                std::os::unix::fs::chown(src.join("g"), Some(1000), Some(1000)).unwrap();
+                let mount = |read_only| Mount {
+                    source: MountSource::Bind {
+                        path: src.to_string_lossy().into_owned(),
+                        propagation: crate::volume::Propagation::Private,
+                        shallow_ro: false,
+                    },
+                    target: "/data".into(),
+                    read_only,
+                    copy_up: false,
+                };
+                let prepared = prepare_idmapped(userns.as_fd(), &[mount(false)]).unwrap();
+                attach(prepared["/data"].as_fd(), open_dir(&dir("at")).as_fd()).unwrap();
+                let at = dir("at");
+                assert_eq!(std::fs::metadata(at.join("f")).unwrap().uid(), HOST);
+                assert_eq!(std::fs::metadata(at.join("g")).unwrap().uid(), HOST + 1000);
+                as_fs_ids(HOST, || std::fs::write(at.join("new"), "new\n")).unwrap();
+                assert_eq!(std::fs::metadata(src.join("new")).unwrap().uid(), 0);
+                rustix::mount::unmount(&at, rustix::mount::UnmountFlags::DETACH).unwrap();
+
+                let prepared = prepare_idmapped(userns.as_fd(), &[mount(true)]).unwrap();
+                attach(prepared["/data"].as_fd(), open_dir(&dir("ro")).as_fd()).unwrap();
+                let refused = std::fs::write(dir("ro").join("other"), "x").unwrap_err();
+                assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
+                rustix::mount::unmount(dir("ro"), rustix::mount::UnmountFlags::DETACH).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     fn open_dir(path: &Path) -> OwnedFd {
         rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap()
