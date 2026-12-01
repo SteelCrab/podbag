@@ -1766,6 +1766,24 @@ fn userns_range() -> serde_json::Value {
     serde_json::json!([{"host_id": HOST_ID, "container_id": 0, "length": 65536}])
 }
 
+/// True when the AppArmor `label` confines a process with podbag-default.
+///
+/// With kernel.apparmor_restrict_unprivileged_unconfined=1 (Ubuntu's default), a process
+/// under the `unconfined` label without CAP_MAC_OVERRIDE in the host's user namespace can
+/// change its profile only by stacking: the kernel turns `exec podbag-default` into
+/// `podbag-default//&unconfined` (audit: "change_profile unprivileged unconfined converted
+/// to stacking"). A process in a pod's user namespace never has that capability at execve,
+/// nor has CRIU's restorer once it gave a restored task its capabilities back. A stack
+/// confines with every profile in it, and `unconfined` allows everything, so the stack
+/// confines exactly as podbag-default does. A podbag that runs under a profile of its own
+/// (`podbag-dev (unconfined)` in the test VM) gets plain `podbag-default`.
+fn podbag_default(label: &str) -> bool {
+    matches!(
+        label,
+        "podbag-default (enforce)" | "podbag-default//&unconfined (enforce)"
+    )
+}
+
 /// `runp` of a pod (`name`, uid `<name>-1`) in a user namespace of its own (its own
 /// network, IPC and PID namespaces; `pid` 0: one for the pod, held by `__pause`, 1: one
 /// per container) on `handler`.
@@ -2102,14 +2120,10 @@ fn crictl_user_namespace_pods_meet_the_other_features() {
                 "trap \"exit 0\" TERM; while :; do sleep 1; done",
             ];
             let confined = run("aa", &looping, serde_json::json!({})).unwrap();
-            assert_eq!(
-                sh(&confined, "cat /proc/1/attr/current"),
-                "podbag-default (enforce)"
-            );
-            assert_eq!(
-                sh(&confined, "cat /proc/self/attr/current"),
-                "podbag-default (enforce)"
-            );
+            for file in ["/proc/1/attr/current", "/proc/self/attr/current"] {
+                let label = sh(&confined, &format!("cat {file}"));
+                assert!(podbag_default(&label), "{file}: {label}");
+            }
             let (mut exec, mut term) = on_terminal(
                 crictl_command(&socket, &["exec", "-it", &confined, "sh"]),
                 30,
@@ -2118,10 +2132,13 @@ fn crictl_user_namespace_pods_meet_the_other_features() {
             term.write_all(b"echo label-$(cat /proc/self/attr/current)-end\r")
                 .unwrap();
             let seen = read_until(&mut term, "(enforce)-end", Duration::from_secs(10));
-            assert!(
-                seen.contains("label-podbag-default (enforce)-end"),
-                "{seen:?}"
-            );
+            // The terminal echoes the command first: the label is after the last `label-`.
+            let label = seen
+                .rsplit("label-")
+                .next()
+                .and_then(|rest| rest.split("-end").next())
+                .unwrap_or_default();
+            assert!(podbag_default(label), "{seen:?}");
             term.write_all(b"exit\r").unwrap();
             assert_eq!(
                 wait_with_timeout(&mut exec, Duration::from_secs(10)),
