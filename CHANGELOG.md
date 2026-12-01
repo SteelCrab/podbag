@@ -26,6 +26,30 @@
   runtime's containers get the same seccomp, AppArmor and SELinux settings, Bidirectional
   mounts, image volumes and `attach -it`.
 
+## v0.4.2 (2026-12-01)
+
+### Runtime
+
+- Swarm managers roll out services across assigned SSH workers. The CLI can also
+  create isolated sandboxes for coding tasks.
+- The Kubernetes CRI supports image volumes, bidirectional mount propagation,
+  seccomp and Linux security profiles, and RuntimeClass handlers for OCI runtimes.
+  `kubectl attach` reaches the running container's terminal.
+- Linux accepts the device metadata in NVIDIA-generated CDI specifications when
+  running CUDA containers on a physical GPU.
+- Podbag flushes API streams over stdio and releases composefs mounts when a
+  Training session ends.
+
+### Desktop and platform fixes
+
+- Desktop uses a common title bar, scrolls the pull location list, and focuses
+  Settings and Training search from the keyboard. Desktop and the TUI now support
+  Russian. TUI input fields support editing shortcuts.
+- Windows release binaries link the runtime statically. Podbag mounts Windows
+  drives inside WSL and disables mouse capture while the TUI is suspended.
+- On macOS, default VM resources scale to the host. Intel Macs allow more time
+  for a local Kind cluster to start.
+
 ## v0.4.1 (2026-11-30)
 
 ### Desktop
