@@ -7,8 +7,11 @@
 set -eu
 k3s=${1:?usage: k3s-e2e.sh K3S}
 k() { "$k3s" kubectl "$@"; }
+# A long timeout: crictl's default (2 s) turns a slow answer on a busy runner into
+# DeadlineExceeded.
 crictl_() {
-  crictl --config /dev/null -r unix:///run/podbag/cri.sock -i unix:///run/podbag/cri.sock "$@"
+  crictl --config /dev/null -r unix:///run/podbag/cri.sock -i unix:///run/podbag/cri.sock \
+    --timeout 60s "$@"
 }
 ns=pbg-e2e
 check() {
