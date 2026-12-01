@@ -2753,10 +2753,10 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
     if apparmor {
         let label = read_as_root(Path::new(&format!("/proc/{pid}/attr/current")));
         let label = String::from_utf8(label).unwrap();
-        assert_eq!(
-            label.trim_end_matches(['\n', '\0']),
-            "podbag-default (enforce)"
-        );
+        // CRIU's restorer sets the label after it gave the task its capabilities back: from
+        // an unconfined podbag, the kernel makes that a stack (see podbag_default).
+        let label = label.trim_end_matches(['\n', '\0']);
+        assert!(podbag_default(label), "{label}");
     }
     // The keeper's signals reach the confined processes.
     ok(&crictl(&socket, &["stop", "-t", "1", &restored]));
