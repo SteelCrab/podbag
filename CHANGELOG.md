@@ -31,12 +31,14 @@
 ### Runtime
 
 - Swarm managers roll out services across assigned SSH workers. The CLI can also
-  create isolated sandboxes for coding tasks.
+  create isolated sandboxes for coding tasks. Draining one Swarm worker keeps
+  healthy workers in reconciliation.
 - The Kubernetes CRI supports image volumes, bidirectional mount propagation,
   seccomp and Linux security profiles, and RuntimeClass handlers for OCI runtimes.
   `kubectl attach` reaches the running container's terminal.
 - Linux accepts the device metadata in NVIDIA-generated CDI specifications when
   running CUDA containers on a physical GPU.
+- Read-only container roots retain their existing mount restrictions.
 - Podbag flushes API streams over stdio and releases composefs mounts when a
   Training session ends.
 
