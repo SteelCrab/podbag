@@ -2026,6 +2026,8 @@ docker service scale jobs=6
 - A disconnected worker may still be running its tasks. The manager reserves its slots
   until it reconnects and confirms removal. Use `docker service ps` or `docker service ls`
   to resume a pending drain. A manager restart preserves the pending drain and its slots.
+  While one drain waits, the manager still replaces missing tasks on reachable workers
+  and reassigns slots that other draining workers have confirmed stopped.
   The task list shows tasks from reachable nodes.
 - Use `docker node update --availability active WORKER` to accept new assignments after
   a drain completes. Existing replicas keep their current placement. Remove pinned
@@ -2034,9 +2036,9 @@ docker service scale jobs=6
   assigned workers must be reachable to complete service removal. If a worker is
   disconnected, retry the removal when it reconnects. The manager stops starting tasks
   for the service while removal is pending.
-- Rolling updates for services spread across workers remain unsupported. Worker
-  rollouts also require stop-first order and pause on failure. Automatic rollback
-  remains available for local services.
+- A rolling update or manual rollback keeps the replica count and assignments and
+  updates one worker at a time. Worker rollouts require stop-first order and pause
+  on failure. Automatic rollback remains available for local services.
 
 ### How it runs without a daemon
 

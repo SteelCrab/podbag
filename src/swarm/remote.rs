@@ -233,7 +233,13 @@ impl Worker {
     }
 
     pub fn reconcile(&self, cluster: &Cluster, service: &ServiceRecord) -> Result<()> {
-        let record = Box::new(service.clone());
+        if service.worker_releases.contains(&self.id) {
+            return Err(held("this worker is releasing its assignment"));
+        }
+        let mut record = Box::new(service.clone());
+        // Pending releases are manager state. Older workers reject a reconciliation
+        // containing any release, even one for a different node.
+        record.worker_releases.clear();
         let action = if service.worker_slots.is_empty() {
             Action::Reconcile { service: record }
         } else {
@@ -383,11 +389,6 @@ pub fn prepare_assignments(
     create: bool,
 ) -> Result<Vec<String>> {
     check_remote(service)?;
-    if !service.worker_releases.is_empty() {
-        return Err(held(
-            "wait for the old workers to confirm that their tasks have stopped",
-        ));
-    }
     let Some(plan::Mode::Replicated(replicas)) = plan::mode_of(&service.spec) else {
         return Err(invalid("cannot place the service", "use replicated mode"));
     };
@@ -445,10 +446,12 @@ pub(super) fn reconcile_assignments(
         }
         service.worker_slots.retain(|_, owner| owner != &id);
         service.worker_releases.remove(&id);
-        engine.store.write_service(service)?;
+        // Other owners can already have the preceding revision during a partition.
+        save_revised_assignments(engine, cluster, service)?;
     }
-    waiting?;
 
+    // Slots on unreachable workers still have owners. Only fill gaps left by
+    // acknowledged releases, and keep repairing tasks on the other workers.
     let mut candidate = service.clone();
     let fill = prepare_assignments(engine, cluster, &mut candidate, false);
     if fill.is_ok() && candidate.worker_slots != service.worker_slots {
@@ -456,8 +459,11 @@ pub(super) fn reconcile_assignments(
         *service = candidate;
     }
     // Continue reconciling existing owners even if no worker can accept new slots.
-    let mut result = fill.map(|_| ());
-    for worker in assigned_workers(engine, service)? {
+    let mut result = waiting.and(fill.map(|_| ()));
+    for worker in assigned_workers(engine, service)?
+        .into_iter()
+        .filter(|worker| !service.worker_releases.contains(&worker.id))
+    {
         if let Err(error) = worker.reconcile(cluster, service) {
             result = Err(error);
         }

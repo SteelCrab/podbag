@@ -407,6 +407,14 @@ impl Engine {
                 worker.check(cluster, service)
             }
             remote::Placement::Workers => {
+                if !service.worker_releases.is_empty() {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        "cannot change worker assignments during a drain",
+                        "one or more workers still have a pending release",
+                        "wait for the workers to confirm task removal",
+                    ));
+                }
                 remote::prepare_assignments(self, cluster, service, create)
             }
         }
