@@ -557,6 +557,7 @@ impl Store {
 
     /// Write `kind` into `dir` under a temporary name, then rename it into place. When
     /// another process finished first (a directory cannot replace one), theirs stays.
+    /// The SELinux marker goes before the rename: new files need the label again.
     fn place(&self, dir: &Path, kind: Artifact, tree: &tree::Tree, created: u64) -> Result<()> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dest = dir.join(kind.name());
@@ -570,6 +571,7 @@ impl Store {
             .write_artifact(kind, tree, &tmp, created)
             // The artifact (and the copies its tree made) reach the disk before its name.
             .and_then(|()| self.objects.sync())
+            .and_then(|()| forget_labels(dir))
             .and_then(|()| match std::fs::rename(&tmp, &dest) {
                 Ok(()) => Ok(()),
                 Err(_) if dest.exists() => Ok(()),
@@ -1839,6 +1841,7 @@ impl Store {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(&mark, e)),
             _ => {}
         }
+        forget_labels(&dir)?;
         let mut doomed = Vec::new();
         for artifact in [Artifact::Erofs, Artifact::Tree] {
             let path = dir.join(artifact.name());
@@ -2136,8 +2139,9 @@ impl Store {
     /// Run `label` on every path a container of image `digest` reads from the store: the
     /// object files of its layers (and their folders) under composefs, else its hard-link
     /// tree. A marker next to the image remembers `key`, the objects' generation and the
-    /// artifact: while they stay the same, a later call does nothing. Returns whether it
-    /// labelled. Call it under the shared lock, after `image_root`.
+    /// artifact: while they stay the same, a later call does nothing. Building or removing
+    /// an artifact removes the marker. Returns whether it labelled. Call it under the
+    /// shared lock, after `image_root`.
     #[cfg(unix)]
     pub fn label_image_files(
         &self,
@@ -2145,13 +2149,13 @@ impl Store {
         key: &str,
         mut label: impl FnMut(&Path) -> Result<()>,
     ) -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
         let artifact = self.artifact(digest);
         let built = self.image_dir(digest).join(artifact.name());
-        let ino = std::fs::symlink_metadata(&built)
-            .map_err(|e| io_error(&built, e))?
-            .ino();
-        let stamp = format!("{key}\n{}\n{ino}\n", self.objects.cold_generation());
+        let stamp = format!(
+            "{key}\n{}\n{}\n",
+            self.objects.cold_generation(),
+            artifact.name()
+        );
         let marker = self.image_dir(digest).join(LABELLED);
         if std::fs::read_to_string(&marker).is_ok_and(|m| m == stamp) {
             return Ok(false);
@@ -2461,6 +2465,15 @@ fn remove_tree_once(path: &Path) -> std::io::Result<()> {
             std::fs::remove_dir_all(path)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Remove the image's SELinux marker (see [`Store::label_image_files`]), if it has one.
+fn forget_labels(dir: &Path) -> Result<()> {
+    let marker = dir.join(LABELLED);
+    match std::fs::remove_file(&marker) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(&marker, e)),
+        _ => Ok(()),
     }
 }
 
@@ -3750,8 +3763,11 @@ mod tests {
         // Another label, or files built again, are labelled again.
         assert!(walk(&mut seen, "l2"));
         assert_eq!(seen.len(), 2 * first);
+        // The rebuilt tree may get the old one's inode number: the build itself drops
+        // the marker.
         remove_tree(&s.rootfs_path(&rec.digest)).unwrap();
         s.ensure_artifact(&rec.digest).unwrap();
+        assert!(!s.image_dir(&rec.digest).join(LABELLED).exists());
         assert!(walk(&mut seen, "l2"));
     }
 
