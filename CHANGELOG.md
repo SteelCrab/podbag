@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.2 (2026-12-01)
 
 ### Kubernetes
 
@@ -29,16 +29,12 @@
   kubelet chose. Image files, volumes and image volumes keep their owners through
   idmapped mounts. This needs Linux 6.15 or later, and podbag's own runtime handler.
 
-## v0.4.2 (2026-12-01)
-
 ### Runtime
 
 - Swarm managers roll out services across assigned SSH workers. The CLI can also
   create isolated sandboxes for coding tasks. Draining one Swarm worker keeps
   healthy workers in reconciliation.
-- The Kubernetes CRI supports image volumes, bidirectional mount propagation,
-  seccomp and Linux security profiles, and RuntimeClass handlers for OCI runtimes.
-  `kubectl attach` reaches the running container's terminal.
+- Images referenced by digest can be pulled even when they target another platform.
 - Linux accepts the device metadata in NVIDIA-generated CDI specifications when
   running CUDA containers on a physical GPU.
 - Read-only container roots retain their existing mount restrictions.
@@ -47,11 +43,12 @@
 
 ### Desktop and platform fixes
 
-- Desktop uses a common title bar, scrolls the pull location list, and focuses
+- Desktop uses a purple title bar in both themes, scrolls the pull location list, and focuses
   Settings and Training search from the keyboard. Desktop and the TUI now support
   Russian. TUI input fields support editing shortcuts.
 - Windows release binaries link the runtime statically. Podbag mounts Windows
   drives inside WSL and disables mouse capture while the TUI is suspended.
+  Training accepts the Docker commands shown in lessons in shellless WSL distributions.
 - On macOS, default VM resources scale to the host. Intel Macs allow more time
   for a local Kind cluster to start.
 
