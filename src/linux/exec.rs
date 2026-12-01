@@ -89,6 +89,9 @@ fn start(id: &str, json: &str) -> Result<Started> {
         (Status::Running, Some(pid)) => pid,
         _ => return Err(not_running(&spec.name)),
     };
+    if let Some(rt) = &spec.oci {
+        return start_oci(&dirs, &spec, rt, &req);
+    }
 
     // Open everything first: after joining the mount namespace, /proc paths change meaning.
     // SAFETY: geteuid has no preconditions.
@@ -240,6 +243,24 @@ fn start(id: &str, json: &str) -> Result<Started> {
     })
 }
 
+/// A command in a container of an OCI runtime: the runtime sets it up (`exec --detach`),
+/// and it comes back to this process (a subreaper) to be waited for.
+fn start_oci(
+    dirs: &paths::Dirs,
+    spec: &crate::spec::ContainerSpec,
+    rt: &crate::spec::OciRuntime,
+    req: &ExecRequest,
+) -> Result<Started> {
+    let opts = &req.options;
+    let exec = crate::oci::run::exec(dirs, spec, rt, &req.command, opts)?;
+    Ok(Started {
+        pid: exec.pid,
+        master: exec.master,
+        relay_stdin: opts.tty && opts.interactive,
+        resize: req.resize,
+    })
+}
+
 /// In the forked child, inside the container's namespaces: enter its root, become the
 /// user, and execute the command. Never returns on success.
 fn child_setup(
@@ -258,6 +279,8 @@ fn child_setup(
             "check that the container is still running",
         )
     };
+    // While /proc is the host's: the labels the command gets at execve.
+    super::lsm::set_exec_labels(&spec.security)?;
     // SAFETY: fchdir to the container's root directory, then make it this process's root.
     unsafe {
         if libc::fchdir(root.as_raw_fd()) != 0 || libc::chroot(c".".as_ptr()) != 0 {
@@ -271,8 +294,9 @@ fn child_setup(
         &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
         &std::fs::read_to_string("/etc/group").unwrap_or_default(),
     )?;
-    super::security::apply(&spec.security)?;
-    switch_user(&super::init::with_groups(creds.clone(), &spec.security))?;
+    let late = super::security::apply(&spec.security)?;
+    switch_user(&super::init::with_groups(creds.clone(), &spec.security))
+        .map_err(|e| super::security::after_seccomp(&spec.security, e))?;
     die_with_parent(status_fd);
     let workdir = opts
         .workdir
@@ -293,6 +317,9 @@ fn child_setup(
     reset_signals();
     // SAFETY: one byte from a valid buffer to our own descriptor: "set up, executing now".
     unsafe { libc::write(status_fd, [0u8].as_ptr().cast(), 1) };
+    if let Some(filter) = &late {
+        super::security::install_seccomp(filter)?;
+    }
     exec(&program, &req.command, &env)
 }
 

@@ -564,6 +564,12 @@ pub fn write_files(path: &Path, files: &std::collections::BTreeMap<String, Strin
                 "report this bug",
             ));
         }
+        // A kernel without the hugetlb controller (Fedora's) has no hugetlb files, though
+        // the kubelet sends limits for every huge page size: as with swap, skipped. Writing
+        // a missing file in cgroupfs fails with EACCES, not ENOENT.
+        if name.starts_with("hugetlb.") && !path.join(name).exists() {
+            continue;
+        }
         match std::fs::write(path.join(name), value) {
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound && name.starts_with("memory.swap.") => {
@@ -600,6 +606,21 @@ fn cgroup_error(path: &Path, e: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hugetlb_limits_without_the_controller_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hugetlb.2MB.max"), "max").unwrap();
+        let files = [
+            ("hugetlb.1GB.max".to_string(), "0".to_string()),
+            ("hugetlb.2MB.max".to_string(), "0".to_string()),
+        ]
+        .into();
+        write_files(dir.path(), &files).unwrap();
+        assert!(!dir.path().join("hugetlb.1GB.max").exists());
+        let two_mb = std::fs::read_to_string(dir.path().join("hugetlb.2MB.max")).unwrap();
+        assert_eq!(two_mb, "0");
+    }
 
     #[test]
     fn waiting_for_an_empty_group_ends_in_time() {

@@ -12,11 +12,11 @@ Puwede mong gamitin ang command line o ang [Podbag Desktop](#podbag-desktop).
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **Filipino** · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **Filipino** · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="Intro video ng podbag. Laging tumatakbo ang mga daemon ng ibang engine; tumatakbo lang ang podbag habang may container, at walang tumatakbo kapag nakapahinga. Mga layer ang iniimbak ng iba; mga file ang iniimbak ng podbag, bawat isa nang isang beses: 902 MiB na disk sa halip na 2,970 MiB para sa 8 Spring service sa 2 release, at 324 MiB na page cache sa halip na 982 MiB. Nagsisimula ang container sa 4.1 ms, 18 beses na mas mabilis kaysa sa 73.8 ms ng Docker. Linux, macOS at Windows; podbag.dev." width="800">
+<img src="docs/images/intro-fil.svg" alt="Intro video ng podbag. Laging tumatakbo ang mga daemon ng ibang engine; tumatakbo lang ang podbag habang may container, at walang tumatakbo kapag nakapahinga. Mga layer ang iniimbak ng iba; mga file ang iniimbak ng podbag, bawat isa nang isang beses: 903 MiB na disk sa halip na 2,970 MiB para sa 8 Spring service sa 2 release, at 342 MiB na page cache sa halip na 983 MiB. Nagsisimula ang container sa 5.9 ms, 12 beses na mas mabilis kaysa sa 73.7 ms ng Docker. Gamitin ito sa Podbag Desktop o sa dashboard sa terminal (podbag tui), at matuto sa 27 module ng Pagsasanay. Linux, macOS at Windows; podbag.dev." width="800">
 
-<sub>Ang parehong intro bilang video (Ingles): [intro.mp4](docs/media/intro.mp4).</sub>
+<sub>Ang parehong intro bilang video: [intro-fil.mp4](docs/media/intro-fil.mp4).</sub>
 
 ## Nilalaman
 
@@ -38,7 +38,7 @@ Puwede mong gamitin ang command line o ang [Podbag Desktop](#podbag-desktop).
 - **Runtime para sa Kubernetes node (`v0.2.0`).** Sa Linux, magagamit ng kubelet ang Podbag para direktang magpatakbo ng mga pod sa pamamagitan ng `podbag cri serve`.
 - **Paglipat sa ibang engine (`v0.2.0`).** Maaaring kopyahin ang mga image, volume at nakahintong container mula sa isang Docker-compatible na engine papunta sa isa pa. Mananatili ang orihinal sa pinagmulan.
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-fil-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-fil-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-fil-dark.svg"><img alt="Animation. Halos pareho ang mga file ng dalawang image. Sa mga layer, isang beses lang iniimbak ang layer kapag pareho ito; iba ang isang file sa itaas na layer ng image B, kaya iniimbak ulit ang spring.jar at jackson.jar: 8 file. Iniimbak ng podbag ang bawat file nang isang beses: 6 file. Sinukat sa 8 Spring service sa 2 release: 2,970 MiB sa disk gamit ang mga layer (Docker), 902 MiB gamit ang podbag." src="docs/images/storage-fil-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-fil-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-fil-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-fil-dark.svg"><img alt="Animation. Halos pareho ang mga file ng dalawang image. Sa mga layer, isang beses lang iniimbak ang layer kapag pareho ito; iba ang isang file sa itaas na layer ng image B, kaya iniimbak ulit ang spring.jar at jackson.jar: 8 file. Iniimbak ng podbag ang bawat file nang isang beses: 6 file. Sinukat sa 8 Spring service sa 2 release: 2,970 MiB sa disk gamit ang mga layer (Docker), 903 MiB gamit ang podbag." src="docs/images/storage-fil-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -84,6 +84,8 @@ podbag --version
 Sinusuri ng installer ang SHA-256 checksum ng release file at ini-install ang CLI sa `/usr/local/bin`. Patakbuhin ulit ang script para mag-update.
 
 Kailangan ang Linux kernel 5.12 o mas bago at cgroup v2. Patakbuhin ang `podbag check` para makita kung ano pa ang kulang. Para sa bridge network na walang root access, tingnan kung naka-install ang mga package na `uidmap` at `passt`. [Mga kailangan sa Linux](docs/usage.md#requirements-on-linux)
+
+Statically linked sa musl ang Linux CLI. I-download ang `podbag-x86_64-linux` para sa x86-64 o ang `podbag-aarch64-linux` para sa ARM64.
 
 Para sa manu-manong pag-install, i-download ang file para sa iyong OS at CPU at ihambing ang checksum nito sa `SHA256SUMS`. Gawin itong executable gamit ang `chmod +x`. Sa Mac, patakbuhin din ang `xattr -d com.apple.quarantine`. [Mga release file](https://github.com/SteelCrab/podbag/releases/latest)
 
@@ -157,25 +159,30 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Mga benchmark
 
-<img src="docs/images/perf.svg" alt="Paghahambing ng podbag sa Docker, Podman at Kiri sa isang Linux VM: nagsisimula ang container sa 4.1 ms (Docker 73.8 ms); 105 MiB para sa 100 container (Docker 562 MiB); walang tumatakbo kapag walang container (Docker 203 MiB); 902 MiB na disk para sa 8 Spring service sa 2 release (Docker 2,970 MiB) at 324 MiB na page cache (Docker 982 MiB)." width="800">
+<img src="docs/images/perf-fil.svg" alt="Paghahambing ng podbag sa Docker, Podman at Kiri sa isang Linux VM: nagsisimula ang container sa 5.9 ms (Docker 73.7 ms); 109 MiB para sa 100 container (Docker 576 MiB); walang tumatakbo kapag walang container (Docker 202 MiB); 903 MiB na disk para sa 8 Spring service sa 2 release (Docker 2,970 MiB) at 342 MiB na page cache (Docker 983 MiB). Sa isang kind cluster, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 200 MiB)." width="800">
 
-<sub>Ang parehong paghahambing bilang video (sa English): [perf.mp4](docs/media/perf.mp4).</sub>
+<sub>Ang parehong paghahambing bilang video: [perf-fil.mp4](docs/media/perf-fil.mp4).</sub>
+
+<img src="docs/images/kind-fil.svg" alt="kind sa podbag: sa isang kind cluster na may isang node, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 200 MiB); 1,402 MiB ang page cache sa pagsisimula (Docker 1,841 MiB); 1,907 MiB ang store (Docker 2,240 MiB)." width="800">
+
+<sub>Ang benchmark ng kind bilang video: [kind-fil.mp4](docs/media/kind-fil.mp4).</sub>
 
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Pagsisimula ng container, median na ms: podbag rootless 4.1, podbag root 4.4, Kiri 9.1, Podman 46.4, Docker 73.8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Memory para sa 100 container, MiB: podbag root 105, Kiri 109, podbag rootless 117, Podman 203, Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Pagsisimula ng container, median na ms: podbag root 5.9, Kiri 9.8, Podman 56.9, Docker 73.7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Memory para sa 100 container, MiB: podbag root 109, Kiri 120, Podman 217, Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Disk para sa 8 Spring service sa 2 release, MiB: podbag root 902, podbag rootless 944, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Page cache ng 16 Spring service, MiB: podbag rootless 324, podbag root 333, Kiri 960, Podman 975, Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Disk para sa 8 Spring service sa 2 release, MiB: podbag root 903, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Page cache ng 16 Spring service, MiB: podbag root 342, Kiri 964, Podman 971, Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - Mga median sa iisang Linux VM: 4 CPU, 3.8 GiB, arm64.
-- Mga bersyon: podbag 0.1.0, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
+- Mga bersyon: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Lahat ng numero at kung paano sinukat: [docs/benchmarks.md](docs/benchmarks.md) at [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (Ingles).
 - Bilang runtime ng isang Kubernetes node sa k3s, na may 30 pod: 2 proseso sa 3.5 MiB ang podbag, laban sa 63 ng containerd (276 MiB) at 32 ng CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (Ingles).
+- Sa isang lokal na kind cluster na may isang node: 7.2 MiB ang hawak ng mga proseso ng podbag, laban sa 8.4 MiB ng Kiri, 18.0 MiB ng Podman at 199.7 MiB ng Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (Ingles).
 
 ## Paghahambing sa ibang tool
 

@@ -101,8 +101,9 @@ nrounds="$(ls "$in/${rts[0]}".round* | wc -l | tr -d ' ')"
 podbag as the container runtime of a Kubernetes node, against the runtimes nodes use today:
 containerd and CRI-O. All three run under the same k3s, in the same VM.
 
-- Other benchmarks: [benchmarks.md](benchmarks.md) (container engines) and
-  [benchmarks-msa.md](benchmarks-msa.md) (a node of Spring microservices).
+- Other benchmarks: [benchmarks.md](benchmarks.md) (container engines),
+  [benchmarks-msa.md](benchmarks-msa.md) (a node of Spring microservices) and
+  [benchmarks-kind.md](benchmarks-kind.md) (a local cluster with kind).
 - `dev/bench/k8s/session.sh` measures; `dev/bench/k8s/report.sh` writes this page.
 
 ## Contents

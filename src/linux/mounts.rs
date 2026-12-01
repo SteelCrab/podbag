@@ -9,17 +9,23 @@
 use crate::volume::{Mount, MountSource, NfsOptions};
 use crate::{Error, ErrorKind, Result};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
-use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags};
+use rustix::mount::{
+    FsMountFlags, FsOpenFlags, MountAttrFlags, MountFlags, MoveMountFlags, OpenTreeFlags,
+    UnmountFlags,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 /// Make every mount under `root` (the container's root, not yet entered), parents first.
+/// `label` is the container's SELinux file label, for the mounts podbag makes (image
+/// mounts of composefs images); binds keep the labels of their files.
 pub(super) fn mount_all(
     rootless: bool,
     root: &Path,
     mounts: &[Mount],
-    nfs: &NfsMounts,
+    detached: &Detached,
+    label: Option<&str>,
 ) -> Result<()> {
     if mounts.is_empty() {
         return Ok(());
@@ -34,7 +40,7 @@ pub(super) fn mount_all(
     let mut ordered: Vec<&Mount> = mounts.iter().collect();
     ordered.sort_by_key(|m| m.target.split('/').filter(|p| !p.is_empty()).count());
     for m in ordered {
-        mount_one(root_fd.as_fd(), m, shares.as_deref(), nfs).map_err(|e| {
+        mount_one(root_fd.as_fd(), m, shares.as_deref(), detached, label).map_err(|e| {
             super::userns_denial(rootless, Some(&e), None).unwrap_or_else(|| fail(&m.target, e))
         })?;
     }
@@ -45,7 +51,8 @@ fn mount_one(
     root: BorrowedFd<'_>,
     m: &Mount,
     shares: Option<&[std::path::PathBuf]>,
-    nfs: &NfsMounts,
+    detached: &Detached,
+    label: Option<&str>,
 ) -> std::io::Result<()> {
     match &m.source {
         MountSource::Bind {
@@ -53,6 +60,12 @@ fn mount_one(
             propagation,
             shallow_ro,
         } => {
+            if *propagation == crate::volume::Propagation::Bidirectional {
+                let tree = detached
+                    .get(&m.target)
+                    .ok_or_else(|| std::io::Error::other("the shared mount was not prepared"))?;
+                return attach_clone(root, tree.as_fd(), m, *shallow_ro);
+            }
             let path = Path::new(path);
             // Guest paths outside its system directories are Mac binds, including
             // starts and file copies of containers created before shares changed.
@@ -81,7 +94,7 @@ fn mount_one(
         }
         MountSource::Nfs { .. } => {
             let target = open_target(root, &m.target, false)?;
-            let mount = nfs
+            let mount = detached
                 .get(&m.target)
                 .ok_or_else(|| std::io::Error::other("NFS mount was not prepared"))?;
             attach(mount.as_fd(), target.as_fd())
@@ -93,31 +106,247 @@ fn mount_one(
             let target = open_target(root, &m.target, false)?;
             tmpfs(options, m.read_only, target.as_fd())
         }
+        MountSource::Image {
+            lower,
+            data,
+            stage,
+            sub_path,
+            ..
+        } => image(
+            root,
+            &m.target,
+            lower,
+            data.as_deref(),
+            stage,
+            sub_path,
+            label,
+        ),
     }
 }
 
-pub(super) type NfsMounts = BTreeMap<String, OwnedFd>;
+/// Mount attributes of every image mount: the image is only read, and never runs.
+const IMAGE_ATTRS: u64 =
+    MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
 
-/// Open detached mounts in the engine's network namespace, before cloning the container.
-/// The only attachment is in the container's private mount namespace.
-pub(super) fn prepare_nfs(rootless: bool, mounts: &[Mount]) -> Result<NfsMounts> {
+/// An image mount: `sub_path` of the image at the target. A hard-link tree (`data` None)
+/// is the image root itself. EROFS metadata needs an overlay with the object store, which
+/// is mounted at `stage` for a moment (in this private mount namespace) and cloned. That
+/// overlay gets the SELinux file `label`, like the container's root; a tree's files keep
+/// the image label `Store::label_image_files` gave them.
+fn image(
+    root: BorrowedFd<'_>,
+    target: &str,
+    lower: &str,
+    data: Option<&str>,
+    stage: &str,
+    sub_path: &str,
+    label: Option<&str>,
+) -> std::io::Result<()> {
+    let Some(data) = data else {
+        return attach_image(root, target, Path::new(lower), sub_path);
+    };
+    let options = std::ffi::CString::new(super::rootfs::image_overlay_options(lower, data, label))?;
+    rustix::mount::mount(
+        "overlay",
+        stage,
+        "overlay",
+        MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        options.as_c_str(),
+    )?;
+    let attached = attach_image(root, target, Path::new(stage), sub_path);
+    // The clone stays; the stage is free for the next image mount.
+    let unmounted = rustix::mount::unmount(stage, UnmountFlags::DETACH);
+    attached?;
+    Ok(unmounted?)
+}
+
+/// An image mount for an OCI runtime, made on the host: `sub_path` of the image of
+/// `source` attached read-only and noexec at `name` in the folder `dir` (made as a
+/// folder or a file), as `image` makes it in a container. The runtime binds it.
+pub(crate) fn image_on_host(
+    dir: &Path,
+    name: &str,
+    source: &MountSource,
+    label: Option<&str>,
+) -> std::io::Result<()> {
+    let MountSource::Image {
+        lower,
+        data,
+        stage,
+        sub_path,
+        ..
+    } = source
+    else {
+        return Err(std::io::Error::other("not an image mount"));
+    };
+    let root = rustix::fs::open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    image(
+        root.as_fd(),
+        name,
+        lower,
+        data.as_deref(),
+        stage,
+        sub_path,
+        label,
+    )
+}
+
+/// Clone `sub_path` of the mounted image root onto the target, read-only and noexec.
+fn attach_image(
+    root: BorrowedFd<'_>,
+    target: &str,
+    image_root: &Path,
+    sub_path: &str,
+) -> std::io::Result<()> {
+    let source = open_in_image(image_root, sub_path)?;
+    let is_file =
+        FileType::from_raw_mode(rustix::fs::fstat(&source)?.st_mode) != FileType::Directory;
+    let target = open_target(root, target, is_file)?;
+    let tree = rustix::mount::open_tree(
+        &source,
+        "",
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_EMPTY_PATH
+            | OpenTreeFlags::AT_RECURSIVE,
+    )?;
+    set_attrs(tree.as_fd(), IMAGE_ATTRS, true)?;
+    attach(tree.as_fd(), target.as_fd())
+}
+
+/// `sub_path` (the root when empty) inside the image at `root`, as an `O_PATH` descriptor.
+/// The image is untrusted: its links resolve as if `root` were `/`, and never leave it.
+pub(crate) fn open_in_image(root: &Path, sub_path: &str) -> std::io::Result<OwnedFd> {
+    let root = rustix::fs::open(
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let sub_path = if sub_path.is_empty() { "." } else { sub_path };
+    Ok(rustix::fs::openat2(
+        &root,
+        sub_path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )?)
+}
+
+/// Mounts opened in the engine's namespaces before the container is cloned, by target: NFS
+/// exports and peer copies of Bidirectional binds.
+pub(super) type Detached = BTreeMap<String, OwnedFd>;
+
+/// Open detached mounts before cloning the container. The only attachment is in the
+/// container's private mount namespace.
+///
+/// NFS exports are opened in the engine's network namespace. Bidirectional binds are
+/// copied here, in the host's mount namespace, because the container makes its `/` rslave
+/// before its own mounts are made: after that no mount in it is a peer of the host's.
+pub(super) fn prepare_detached(rootless: bool, mounts: &[Mount]) -> Result<Detached> {
     let mut prepared = BTreeMap::new();
     for mount in mounts {
-        let MountSource::Nfs { name, options } = &mount.source else {
-            continue;
-        };
-        crate::volume::require_rootful("native NFS mounts", rootless)?;
-        let fd = open_nfs(options, mount.read_only).map_err(|e| {
-            Error::new(
-                ErrorKind::Runtime,
-                format!("cannot mount NFS volume {name} at {}", mount.target),
-                e.to_string(),
-                "check the NFS server, export, client kernel support and mount options",
-            )
-        })?;
-        prepared.insert(mount.target.clone(), fd);
+        match &mount.source {
+            MountSource::Nfs { name, options } => {
+                crate::volume::require_rootful("native NFS mounts", rootless)?;
+                let fd = open_nfs(options, mount.read_only).map_err(|e| {
+                    Error::new(
+                        ErrorKind::Runtime,
+                        format!("cannot mount NFS volume {name} at {}", mount.target),
+                        e.to_string(),
+                        "check the NFS server, export, client kernel support and mount options",
+                    )
+                })?;
+                prepared.insert(mount.target.clone(), fd);
+            }
+            MountSource::Bind {
+                path,
+                propagation: crate::volume::Propagation::Bidirectional,
+                ..
+            } => {
+                crate::volume::require_rootful("mounts with Bidirectional propagation", rootless)?;
+                prepared.insert(mount.target.clone(), clone_shared(path, &mount.target)?);
+            }
+            _ => {}
+        }
     }
     Ok(prepared)
+}
+
+/// A detached recursive copy of the mount tree at `path`. A copy of a shared mount joins
+/// its peer group, so mounts made below it later pass both ways. `path` must be on a
+/// shared mount: podbag never changes the propagation of the host's mounts.
+fn clone_shared(path: &str, target: &str) -> Result<OwnedFd> {
+    let source = shared_source(path, target)?;
+    rustix::mount::open_tree(
+        &source,
+        "",
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_RECURSIVE
+            | OpenTreeFlags::AT_EMPTY_PATH,
+    )
+    .map_err(|e| fail(target, e.into()))
+}
+
+/// Check that `path`, the host path of a Bidirectional mount at `target`, is on a shared
+/// mount. An OCI runtime would make the mount anyway, cut off from the host (containerd
+/// checks this too).
+pub(crate) fn require_shared(path: &str, target: &str) -> Result<()> {
+    shared_source(path, target).map(drop)
+}
+
+/// `path` opened (`O_PATH`) after a check that it is on a shared mount.
+fn shared_source(path: &str, target: &str) -> Result<OwnedFd> {
+    // Follows links, like the kubelet's view of the path.
+    let source = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| fail(target, e.into()))?;
+    let id = rustix::fs::statx(
+        &source,
+        "",
+        AtFlags::EMPTY_PATH,
+        rustix::fs::StatxFlags::MNT_ID,
+    )
+    .map_err(|e| fail(target, e.into()))?
+    .stx_mnt_id;
+    let info = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| fail(target, e))?;
+    match sharing(&info, id) {
+        None => Err(fail(
+            target,
+            std::io::Error::other(format!(
+                "the mount of {path} is not in /proc/self/mountinfo"
+            )),
+        )),
+        Some((point, false)) => Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("cannot mount {path} at {target} with Bidirectional propagation"),
+            format!("{path} is on the mount {point}, which is not shared"),
+            format!(
+                "make that mount shared on the host (`mount --make-shared {point}`), or use HostToContainer propagation"
+            ),
+        )),
+        Some((_, true)) => Ok(source),
+    }
+}
+
+/// The mount point (raw, with its octal escapes) of the mountinfo line for mount `id`, and
+/// whether that mount is shared (a `shared:` tag among its optional fields).
+fn sharing(mountinfo: &str, id: u64) -> Option<(&str, bool)> {
+    mountinfo.lines().find_map(|line| {
+        let mut fields = line.split(' ');
+        if fields.next()?.parse::<u64>().ok()? != id {
+            return None;
+        }
+        let point = fields.nth(3)?;
+        let shared = fields
+            .skip(1)
+            .take_while(|f| *f != "-")
+            .any(|f| f.starts_with("shared:"));
+        Some((point, shared))
+    })
 }
 
 fn open_nfs(options: &NfsOptions, read_only: bool) -> std::io::Result<OwnedFd> {
@@ -376,6 +605,22 @@ fn bind_propagated(
     Ok(())
 }
 
+/// Attach a peer copy of a shared host mount (from `prepare_detached`) at the target. The
+/// copy keeps its peer group, so mounts below it pass both ways.
+fn attach_clone(
+    root: BorrowedFd<'_>,
+    tree: BorrowedFd<'_>,
+    m: &Mount,
+    shallow_ro: bool,
+) -> std::io::Result<()> {
+    let is_file = FileType::from_raw_mode(rustix::fs::fstat(tree)?.st_mode) != FileType::Directory;
+    let target = open_target(root, &m.target, is_file)?;
+    if m.read_only {
+        set_read_only(tree, !shallow_ro)?;
+    }
+    attach(tree, target.as_fd())
+}
+
 /// A new tmpfs with `options` (file system options and mount flags), attached to the target.
 fn tmpfs(options: &str, read_only: bool, target: BorrowedFd<'_>) -> std::io::Result<()> {
     let fs = rustix::mount::fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC)?;
@@ -416,8 +661,18 @@ fn attach(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> std::io::Result<()> 
     )?)
 }
 
+const MOUNT_ATTR_RDONLY: u64 = 0x1;
+const MOUNT_ATTR_NOSUID: u64 = 0x2;
+const MOUNT_ATTR_NODEV: u64 = 0x4;
+const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+
 /// mount_setattr(AT_EMPTY_PATH | AT_RECURSIVE, MOUNT_ATTR_RDONLY) on a detached tree.
 fn set_read_only(tree: BorrowedFd<'_>, recursive: bool) -> std::io::Result<()> {
+    set_attrs(tree, MOUNT_ATTR_RDONLY, recursive)
+}
+
+/// mount_setattr(AT_EMPTY_PATH [| AT_RECURSIVE]) setting `attrs` on a detached tree.
+fn set_attrs(tree: BorrowedFd<'_>, attrs: u64, recursive: bool) -> std::io::Result<()> {
     let recursive = if recursive { libc::AT_RECURSIVE } else { 0 };
     #[repr(C)]
     struct MountAttr {
@@ -427,7 +682,7 @@ fn set_read_only(tree: BorrowedFd<'_>, recursive: bool) -> std::io::Result<()> {
         userns_fd: u64,
     }
     let attr = MountAttr {
-        attr_set: 0x1, // MOUNT_ATTR_RDONLY
+        attr_set: attrs,
         attr_clr: 0,
         propagation: 0,
         userns_fd: 0,
@@ -570,6 +825,35 @@ mod tests {
         rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap()
     }
 
+    /// The path a descriptor names, read back from /proc.
+    fn path_of(fd: &OwnedFd) -> std::path::PathBuf {
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap()
+    }
+
+    /// Links in an untrusted image resolve inside it, never on the host.
+    #[test]
+    fn open_in_image_stays_in_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/hello.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink("/data", root.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../../../..", root.join("up")).unwrap();
+        std::os::unix::fs::symlink("/", root.join("etc")).unwrap();
+
+        assert_eq!(path_of(&open_in_image(&root, "").unwrap()), root);
+        assert_eq!(path_of(&open_in_image(&root, "up").unwrap()), root);
+        assert_eq!(
+            path_of(&open_in_image(&root, "abs/hello.txt").unwrap()),
+            root.join("data/hello.txt")
+        );
+        assert_eq!(path_of(&open_in_image(&root, "etc").unwrap()), root);
+        assert_eq!(
+            open_in_image(&root, "missing").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
     /// Another container sharing the volume planted links where the copy will write.
     #[test]
     fn copy_does_not_follow_links_in_the_volume() {
@@ -649,5 +933,141 @@ mod tests {
             std::fs::read_link(dst.join("link")).unwrap(),
             Path::new("d/f")
         );
+    }
+
+    fn bidirectional(path: &str, target: &str) -> Mount {
+        Mount {
+            source: MountSource::Bind {
+                path: path.into(),
+                propagation: crate::volume::Propagation::Bidirectional,
+                shallow_ro: false,
+            },
+            target: target.into(),
+            read_only: false,
+            copy_up: false,
+        }
+    }
+
+    #[test]
+    fn sharing_finds_the_mount_point_and_whether_it_is_shared() {
+        let info = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 22 0:35 / /var/lib/kubelet rw,relatime shared:12 master:3 - tmpfs tmpfs rw
+41 22 0:36 / /mnt/slave rw,relatime master:5 - tmpfs tmpfs rw
+42 22 0:37 / /mnt/private rw,relatime - tmpfs tmpfs rw
+43 22 0:38 / /mnt/a\\040b rw shared:7 - tmpfs tmpfs rw";
+        assert_eq!(sharing(info, 22), Some(("/", true)));
+        assert_eq!(sharing(info, 40), Some(("/var/lib/kubelet", true)));
+        assert_eq!(sharing(info, 41), Some(("/mnt/slave", false)));
+        assert_eq!(sharing(info, 42), Some(("/mnt/private", false)));
+        assert_eq!(sharing(info, 43), Some(("/mnt/a\\040b", true)));
+        assert_eq!(sharing(info, 4), None);
+    }
+
+    #[test]
+    fn bidirectional_mounts_need_a_rootful_engine() {
+        let err = prepare_detached(true, &[bidirectional("/tmp", "/data")]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    /// Unmounts its paths (lazily, in order) when the test ends, even if it fails.
+    struct Unmount(Vec<std::path::PathBuf>);
+
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = rustix::mount::unmount(path, rustix::mount::UnmountFlags::DETACH);
+            }
+        }
+    }
+
+    /// A directory bound onto itself, with its own propagation (the test's mount, not the
+    /// host's).
+    fn own_mount(path: &Path, propagation: rustix::mount::MountPropagationFlags) {
+        std::fs::create_dir_all(path).unwrap();
+        rustix::mount::mount_bind(path, path).unwrap();
+        rustix::mount::mount_change(path, propagation).unwrap();
+    }
+
+    fn mount_points() -> Vec<String> {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split(' ').nth(4).map(String::from))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs root: dev/vm.sh test-root"]
+    fn a_bidirectional_clone_sends_mounts_to_the_host_as_root() {
+        use rustix::mount::{MountFlags, MountPropagationFlags};
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, stage) = (tmp.path().join("src"), tmp.path().join("stage"));
+        std::fs::create_dir(&stage).unwrap();
+        let _guard = Unmount(vec![src.join("inner"), src.clone()]);
+        own_mount(&src, MountPropagationFlags::SHARED);
+
+        let detached =
+            prepare_detached(false, &[bidirectional(src.to_str().unwrap(), "/data")]).unwrap();
+
+        // The container's order: its own namespace, `/` rslave, a staging mount, then the
+        // copy attached inside it.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: a mount namespace only; no descriptor table is unshared.
+                unsafe { rustix::thread::unshare_unsafe(rustix::thread::UnshareFlags::NEWNS) }
+                    .unwrap();
+                rustix::mount::mount_change(
+                    "/",
+                    MountPropagationFlags::REC | MountPropagationFlags::DOWNSTREAM,
+                )
+                .unwrap();
+                rustix::mount::mount("tmpfs", &stage, "tmpfs", MountFlags::empty(), None).unwrap();
+                let data = stage.join("data");
+                std::fs::create_dir(&data).unwrap();
+                let at = rustix::fs::open(
+                    &data,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .unwrap();
+                attach(detached["/data"].as_fd(), at.as_fd()).unwrap();
+                let inner = data.join("inner");
+                std::fs::create_dir(&inner).unwrap();
+                rustix::mount::mount("tmpfs", &inner, "tmpfs", MountFlags::empty(), None).unwrap();
+                std::fs::write(inner.join("file"), "hello").unwrap();
+                // No unmount here: it would propagate to the host. The namespace goes
+                // with the thread, and that does not propagate.
+            })
+            .join()
+            .unwrap();
+        });
+
+        assert_eq!(
+            std::fs::read_to_string(src.join("inner/file")).unwrap(),
+            "hello"
+        );
+        let stage = stage.to_str().unwrap();
+        assert!(
+            !mount_points().iter().any(|p| p == stage),
+            "the staging mount reached the host"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs root: dev/vm.sh test-root"]
+    fn a_bidirectional_mount_needs_a_shared_source_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("p");
+        let _guard = Unmount(vec![p.clone()]);
+        own_mount(&p, rustix::mount::MountPropagationFlags::PRIVATE);
+
+        let err =
+            prepare_detached(false, &[bidirectional(p.to_str().unwrap(), "/data")]).unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(text.contains("which is not shared"), "{text}");
+        assert!(text.contains(p.to_str().unwrap()), "{text}");
     }
 }

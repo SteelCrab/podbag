@@ -554,54 +554,10 @@ fn killed_shim_takes_a_non_root_container_with_it() {
 }
 
 /// Run podbag with a new terminal as its controlling terminal, like a user's shell does.
-fn on_terminal(sb: &Sandbox, args: &[&str]) -> (std::process::Child, std::fs::File) {
-    use std::os::unix::process::CommandExt;
-    let (master, slave) = podbag::linux::pty::open(None).unwrap();
-    let slave = std::fs::File::from(slave);
+fn on_podbag_terminal(sb: &Sandbox, args: &[&str]) -> (std::process::Child, std::fs::File) {
     let mut cmd = sb.podbag();
-    cmd.args(args)
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave);
-    // SAFETY: only async-signal-safe calls between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            libc::ioctl(0, libc::TIOCSCTTY, 0);
-            Ok(())
-        });
-    }
-    (cmd.spawn().unwrap(), std::fs::File::from(master))
-}
-
-/// Read the terminal until `needle` appears. Returns everything read.
-fn read_until(term: &mut std::fs::File, needle: &str, timeout: Duration) -> String {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    let deadline = Instant::now() + timeout;
-    let mut seen = String::new();
-    while !seen.contains(needle) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !left.is_zero(),
-            "no {needle:?} on the terminal; got {seen:?}"
-        );
-        let mut pfd = libc::pollfd {
-            fd: term.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32) } <= 0 {
-            continue;
-        }
-        let mut buf = [0u8; 4096];
-        match term.read(&mut buf) {
-            Ok(n) if n > 0 => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
-            _ => panic!("terminal closed before {needle:?}; got {seen:?}"),
-        }
-    }
-    seen
+    cmd.args(args);
+    on_terminal(cmd, 24, 80)
 }
 
 fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
@@ -626,7 +582,7 @@ fn tty_without_i_passes_ctrl_c() {
     use std::io::Write;
     let sb = Sandbox::new();
     let script = "trap 'echo got-int; exit 3' INT; echo ready; while :; do sleep 0.1; done";
-    let (mut child, mut term) = on_terminal(
+    let (mut child, mut term) = on_podbag_terminal(
         &sb,
         &[
             "run",
@@ -654,7 +610,7 @@ fn tty_without_i_passes_ctrl_c() {
 fn container_cannot_reach_the_callers_terminal() {
     let sb = Sandbox::new();
     let probe = "if (: </dev/tty) 2>/dev/null; then echo tty-open; else echo tty-closed; fi";
-    let (mut child, mut term) = on_terminal(
+    let (mut child, mut term) = on_podbag_terminal(
         &sb,
         &["run", "--rm", "--rootfs", &rootfs(), "sh", "-c", probe],
     );
@@ -663,7 +619,7 @@ fn container_cannot_reach_the_callers_terminal() {
     assert!(!seen.contains("tty-open"), "run: {seen:?}");
 
     running(&sb, "probe", &[]);
-    let (mut child, mut term) = on_terminal(&sb, &["exec", "probe", "sh", "-c", probe]);
+    let (mut child, mut term) = on_podbag_terminal(&sb, &["exec", "probe", "sh", "-c", probe]);
     let seen = read_until(&mut term, "tty-", Duration::from_secs(10));
     wait_with_timeout(&mut child, Duration::from_secs(5));
     assert!(!seen.contains("tty-open"), "exec: {seen:?}");

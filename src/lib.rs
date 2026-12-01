@@ -57,6 +57,8 @@ pub mod libc_check;
 pub mod linux;
 /// Per-container log driver configuration.
 pub mod log_driver;
+/// AppArmor profiles and SELinux labels for containers.
+pub mod lsm;
 /// podbag on macOS: the VM host and the CLI that forwards to it.
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -66,6 +68,9 @@ pub mod netfiles;
 #[doc(hidden)]
 pub mod netlink;
 pub mod network;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod oci;
 #[doc(hidden)]
 pub mod paths;
 pub mod restart;

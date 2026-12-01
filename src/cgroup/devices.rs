@@ -50,6 +50,31 @@ impl Rule {
     }
 }
 
+impl Rule {
+    /// The rule as an entry of an OCI runtime's `linux.resources.devices`.
+    pub fn oci(&self) -> serde_json::Value {
+        let Rule(kind, major, minor, allowed) = *self;
+        let kind = match kind {
+            CHAR => "c",
+            BLOCK => "b",
+            _ => "a",
+        };
+        let access: String = [(READ, 'r'), (WRITE, 'w'), (MKNOD, 'm')]
+            .iter()
+            .filter(|(bit, _)| allowed & bit != 0)
+            .map(|(_, c)| *c)
+            .collect();
+        let mut rule = serde_json::json!({"allow": true, "type": kind, "access": access});
+        if let Some(major) = major {
+            rule["major"] = major.into();
+        }
+        if let Some(minor) = minor {
+            rule["minor"] = minor.into();
+        }
+        rule
+    }
+}
+
 const RULES: &[Rule] = &[
     Rule(CHAR, None, None, MKNOD),
     Rule(BLOCK, None, None, MKNOD),
@@ -266,6 +291,18 @@ pub fn restrict(group: BorrowedFd<'_>, extra: &[Rule]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_for_an_oci_runtime() {
+        assert_eq!(
+            Rule::device(false, 10, 200, "rw").oci(),
+            serde_json::json!({"allow": true, "type": "c", "major": 10, "minor": 200, "access": "rw"})
+        );
+        assert_eq!(
+            Rule(CHAR, Some(136), None, ALL).oci(),
+            serde_json::json!({"allow": true, "type": "c", "major": 136, "access": "rwm"})
+        );
+    }
 
     #[test]
     fn the_program_name_fits_with_its_nul() {

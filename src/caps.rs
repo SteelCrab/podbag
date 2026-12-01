@@ -96,9 +96,23 @@ pub fn effective(add: &[String], drop: &[String]) -> Result<u64> {
     Ok(set)
 }
 
+/// The names of the capabilities in `set`, with `CAP_`, in number order (as an OCI
+/// runtime's config takes them).
+pub fn names(set: u64) -> Vec<String> {
+    (0..=LAST)
+        .filter(|n| set & (1u64 << n) != 0)
+        .map(|n| format!("CAP_{}", NAMES[n as usize]))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_in_number_order_with_the_prefix() {
+        assert_eq!(names(1 << 21 | 1), ["CAP_CHOWN", "CAP_SYS_ADMIN"]);
+    }
 
     #[test]
     fn default_caps_are_dockers_14() {

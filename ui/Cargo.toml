@@ -21,9 +21,14 @@ unicode-script = "=0.5.9"
 # PNG decoding for images (pure Rust; already in the tree).
 png = "0.18"
 
-# The Dock icon's reopen event, which winit does not report.
+# Native title bar controls and the Dock reopen event.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButton", "NSControl", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSUserDefaults"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 # Wayland's clipboard protocol, with X11 as the fallback.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]

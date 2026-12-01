@@ -32,6 +32,8 @@ pub struct Paint<'a> {
     pub(crate) wake_at: &'a mut Option<Instant>,
     pub(crate) scale: f32,
     pub(crate) dark: bool,
+    pub(crate) window_frame: crate::WindowFrame,
+    pub(crate) window_request: &'a mut Option<crate::WindowRequest>,
     pub(crate) now: Instant,
 }
 
@@ -39,6 +41,14 @@ impl Paint<'_> {
     /// The window content area.
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    pub fn window_frame(&self) -> crate::WindowFrame {
+        self.window_frame
+    }
+
+    pub fn request_window(&mut self, request: crate::WindowRequest) {
+        *self.window_request = Some(request);
     }
 
     /// Physical pixels per logical pixel.

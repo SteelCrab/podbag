@@ -10,6 +10,7 @@ pub mod cni;
 pub mod events;
 pub mod grpc;
 pub mod h2;
+pub mod handlers;
 pub mod hpack;
 mod hpack_tables;
 pub mod images;

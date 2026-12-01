@@ -100,8 +100,13 @@ base, with the same jars:
 
 | | podbag | Podman | Docker | Kiri |
 |---|---|---|---|---|
-| Disk for both releases | 902–944 MiB | 1783 MiB | 2970 MiB | 2960 MiB |
-| Page cache to start their 16 services | 324–333 MiB | 975 MiB | 982 MiB | 960 MiB |
+| Disk for both releases | 903 MiB | 1783 MiB | 2970 MiB | 2960 MiB |
+| Page cache to start their 16 services | 342 MiB | 971 MiB | 983 MiB | 964 MiB |
+
+- podbag as root, with composefs, from
+  [benchmarks-msa.md](benchmarks-msa.md). Without root it took 1473 MiB and 685 MiB: there
+  the files are hard links, which share their inode's time, and the second release's jars
+  have new times.
 
 - Downloads stay the same: registries serve layers, and podbag downloads them whole before
   it splits them into files.
@@ -155,8 +160,8 @@ base, with the same jars:
 - **Waking up on a Mac.** The first command after the VM powered off takes about 0.6 s
   (Kiri: 0.3 s).
 - **docker run on a Mac.** 14.4 ms (Kiri: 11.8 ms).
-- **Kubernetes.** The CRI is new. Pods have no user namespaces, SELinux labels, AppArmor
-  profiles or seccomp profile files yet: see [usage.md](usage.md#kubernetes).
+- **Kubernetes.** The CRI is new. Pods have no user namespaces yet: see
+  [usage.md](usage.md#kubernetes).
 - **Builds.** podbag builds Dockerfiles itself, with the classic builder's features. For
   BuildKit's (`RUN --mount`, secrets, other platforms), use buildx.
 - **Docker API.** Swarm mode has one manager and can assign services to enrolled SSH

@@ -12,9 +12,9 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-**English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+**English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 902 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 324 MiB of page cache instead of 982 MiB. A container starts in 4.1 ms, 18 times faster than Docker's 73.8 ms. Linux, macOS and Windows; podbag.dev." width="800">
+<img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 903 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 342 MiB of page cache instead of 983 MiB. A container starts in 5.9 ms, 12 times faster than Docker&#x27;s 73.7 ms. Use it in Podbag Desktop or in the terminal dashboard (podbag tui), and learn it in 27 Training modules. Linux, macOS and Windows; podbag.dev." width="800">
 
 <sub>The same intro as a video: [intro.mp4](docs/media/intro.mp4).</sub>
 
@@ -38,7 +38,7 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 - **Kubernetes node runtime (`v0.2.0`).** On Linux, `podbag cri serve` lets the kubelet run pods directly with Podbag.
 - **Migration between engines (`v0.2.0`).** Copy images, volumes and stopped containers between Docker-compatible engines. The source stays in place.
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-dark.svg"><img alt="Animation. Two images share most of their files. As layers, a layer is kept once only when it is the same; image B&#x27;s top layer differs by one file, so spring.jar and jackson.jar are stored again: 8 files. podbag stores each file once: 6 files. Measured with 8 Spring services in 2 releases: 2,970 MiB on disk with layers (Docker), 902 MiB with podbag." src="docs/images/storage-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-dark.svg"><img alt="Animation. Two images share most of their files. As layers, a layer is kept once only when it is the same; image B&#x27;s top layer differs by one file, so spring.jar and jackson.jar are stored again: 8 files. podbag stores each file once: 6 files. Measured with 8 Spring services in 2 releases: 2,970 MiB on disk with layers (Docker), 903 MiB with podbag." src="docs/images/storage-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -84,6 +84,8 @@ podbag --version
 The installer checks the release’s SHA-256 checksum and installs the CLI in `/usr/local/bin`. Run it again to update.
 
 Linux needs kernel 5.12 or later and cgroup v2. Run `podbag check` to see which prerequisites are missing. For rootless bridge networking, check the `uidmap` and `passt` packages. [Linux requirements](docs/usage.md#requirements-on-linux)
+
+The Linux CLI is statically linked with musl. Download `podbag-x86_64-linux` for x86-64 or `podbag-aarch64-linux` for ARM64.
 
 For a manual installation, download the binary for your OS and CPU and verify it against `SHA256SUMS`. Make it executable with `chmod +x`. On a Mac, also run `xattr -d com.apple.quarantine` on it. [Release downloads](https://github.com/SteelCrab/podbag/releases/latest)
 
@@ -157,27 +159,33 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Benchmarks
 
-<img src="docs/images/perf.svg" alt="How podbag compares with Docker, Podman and Kiri on one Linux VM: a container starts in 4.1 ms (Docker 73.8 ms); 100 containers hold 105 MiB (Docker 562 MiB); nothing runs with no containers (Docker 203 MiB); 8 Spring services in 2 releases take 902 MiB of disk (Docker 2,970 MiB) and 324 MiB of page cache (Docker 982 MiB)." width="800">
+<img src="docs/images/perf.svg" alt="How podbag compares with Docker, Podman and Kiri on one Linux VM: a container starts in 5.9 ms (Docker 73.7 ms); 100 containers hold 109 MiB (Docker 576 MiB); nothing runs with no containers (Docker 202 MiB); 8 Spring services in 2 releases take 903 MiB of disk (Docker 2,970 MiB) and 342 MiB of page cache (Docker 983 MiB). With a kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 200 MiB)." width="800">
 
 <sub>The same comparison as a video: [perf.mp4](docs/media/perf.mp4).</sub>
 
+<img src="docs/images/kind.svg" alt="kind on podbag: with a one-node kind cluster, the engine&#x27;s processes hold 7.2 MiB (Docker 200 MiB); its start fills 1,402 MiB of page cache (Docker 1,841 MiB); the store takes 1,907 MiB (Docker 2,240 MiB)." width="800">
+
+<sub>The kind benchmark as a video: [kind.mp4](docs/media/kind.mp4).</sub>
+
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Start a container, median ms: podbag rootless 4.1, podbag root 4.4, Kiri 9.1, Podman 46.4, Docker 73.8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Memory for 100 containers, MiB: podbag root 105, Kiri 109, podbag rootless 117, Podman 203, Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Start a container, median ms: podbag root 5.9, Kiri 9.8, Podman 56.9, Docker 73.7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Memory for 100 containers, MiB: podbag root 109, Kiri 120, Podman 217, Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Disk for 8 Spring services in 2 releases, MiB: podbag root 902, podbag rootless 944, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Page cache of 16 Spring services, MiB: podbag rootless 324, podbag root 333, Kiri 960, Podman 975, Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Disk for 8 Spring services in 2 releases, MiB: podbag root 903, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Page cache of 16 Spring services, MiB: podbag root 342, Kiri 964, Podman 971, Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - Medians on one Linux VM: 4 CPUs, 3.8 GiB, arm64.
-- Versions: podbag 0.1.0, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
+- Versions: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - All numbers and how they were measured: [docs/benchmarks.md](docs/benchmarks.md) and
   [docs/benchmarks-msa.md](docs/benchmarks-msa.md).
 - As a Kubernetes node's runtime under k3s, with 30 pods: 2 processes in 3.5 MiB, against
   containerd's 63 (276 MiB) and CRI-O's 32 (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md).
+- With a local kind cluster of one node: podbag's processes hold 7.2 MiB, against Kiri's
+  8.4 MiB, Podman's 18.0 MiB and Docker's 199.7 MiB: [docs/benchmarks-kind.md](docs/benchmarks-kind.md).
 
 ## Compared with other tools
 

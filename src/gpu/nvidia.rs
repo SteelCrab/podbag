@@ -67,6 +67,9 @@ struct Node {
     kind: Option<String>,
     major: Option<u32>,
     minor: Option<u32>,
+    file_mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
     permissions: Option<String>,
 }
 
@@ -335,11 +338,21 @@ impl Node {
                 "incorrect device type or numbers for {host}"
             )));
         }
+        // Bind mounting preserves the host node's mode and ownership.
+        if !self.matches_permissions(&info) {
+            return Err(invalid(format!("incorrect mode or ownership for {host}")));
+        }
         Device::new(
             host,
             &self.path,
             self.permissions.as_deref().unwrap_or("rwm"),
         )
+    }
+    fn matches_permissions(&self, info: &std::fs::Metadata) -> bool {
+        self.file_mode
+            .is_none_or(|mode| mode == (info.mode() & 0o7777))
+            && self.uid.is_none_or(|uid| uid == info.uid())
+            && self.gid.is_none_or(|gid| gid == info.gid())
     }
 }
 
@@ -353,6 +366,15 @@ impl Bind {
                 "unsupported NVIDIA mount {:?}",
                 self.container_path
             )));
+        }
+        // NVIDIA's legacy runtime reads this marker to avoid injecting devices twice.
+        // Podbag applies the CDI plan directly and never invokes that runtime.
+        if self.host_path == "/dev/null"
+            && self.container_path == "/var/run/nvidia-container-devices/void"
+            && self.options.iter().any(|option| option == "ro")
+            && !self.options.iter().any(|option| option == "rw")
+        {
+            return Ok(None);
         }
         let src = Path::new(&self.host_path);
         let info = std::fs::metadata(src).map_err(|error| {
@@ -629,6 +651,48 @@ mod tests {
             spec.select(&[&"driver=nvidia,device=all".parse().unwrap()])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn checks_optional_cdi_device_mode_and_ownership() {
+        let info = std::fs::metadata("/dev/null").unwrap();
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "path": "/dev/nvidia0",
+            "fileMode": info.mode() & 0o7777,
+            "uid": info.uid(),
+            "gid": info.gid()
+        }))
+        .unwrap();
+        assert!(node.matches_permissions(&info));
+        node.file_mode = Some((info.mode() & 0o7777) ^ 0o002);
+        assert!(!node.matches_permissions(&info));
+        node.file_mode = None;
+        node.uid = Some(info.uid() ^ 1);
+        assert!(!node.matches_permissions(&info));
+        node.uid = None;
+        node.gid = Some(info.gid() ^ 1);
+        assert!(!node.matches_permissions(&info));
+        node.gid = None;
+        assert!(node.matches_permissions(&info));
+    }
+
+    #[test]
+    fn skips_the_toolkit_void_marker_only_at_its_expected_paths() {
+        let mut marker: Bind = serde_json::from_value(serde_json::json!({
+            "hostPath": "/dev/null",
+            "containerPath": "/var/run/nvidia-container-devices/void",
+            "options": ["ro", "nosuid", "nodev", "bind"]
+        }))
+        .unwrap();
+        assert!(marker.mount().unwrap().is_none());
+        marker.options.push("rw".into());
+        assert!(marker.mount().is_err());
+        marker.options.pop();
+        marker.host_path = "/dev/zero".into();
+        assert!(marker.mount().is_err());
+        marker.host_path = "/dev/null".into();
+        marker.container_path = "/var/run/other".into();
+        assert!(marker.mount().is_err());
     }
 
     #[test]

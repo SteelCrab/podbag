@@ -102,7 +102,7 @@ fn run(id: &str, json: &str, status: &mut StatusChannel) -> Result<()> {
         if let Some(_lock) = state::try_shim_lock(&dirs, id)? {
             // Nothing runs it, and nothing starts it until this ends. Its image may need
             // mounting again (after a reboot).
-            crate::store::ensure_image_mount(&dirs, &spec.rootfs)?;
+            crate::store::ensure_image_mounts(&dirs, &spec)?;
             if req.op.reads_layer() {
                 return crate::linux::userns::run_in_namespaces(libc::CLONE_NEWNS, || {
                     let view = match &spec.rootfs {

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const LANGS: [&str; 7] = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi"];
+pub const LANGS: [&str; 8] = ["en", "ko", "ja", "zh-CN", "fil", "es", "vi", "ru"];
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {

@@ -274,8 +274,10 @@ fn search_filters_the_list_and_ctrl_f_focuses_it() {
     h.click_id(row(Kind::Containers, 0));
     let id = app(&h).detail.as_ref().map(|d| d.id.clone()).unwrap();
     assert!(id.starts_with("b2c3"), "the db container: {id}");
+    assert!(h.hitbox(shell::TOP_SEARCH).is_none());
     key(&mut h, NamedKey::Escape);
-    h.click_id(search);
+    h.click_id(shell::TOP_SEARCH);
+    assert_eq!(h.focused(), Some(search));
     type_text(&mut h, "zzz");
     assert!(
         h.hitbox(row(Kind::Containers, 0)).is_none(),

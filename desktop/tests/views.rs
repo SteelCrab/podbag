@@ -1,15 +1,13 @@
 //! Training, Migrate, updates, registry login, the import from Docker and the notices,
 //! on the mock backend through the headless harness.
 
-use podbag_desktop::views::{
-    import, login, migrate, notices, practice, pull, settings, training, updates,
-};
+use podbag_desktop::views::{import, login, migrate, notices, practice, pull, training, updates};
 use podbag_desktop::{Desktop, Msg, Options, Page, dialogs, shell};
 use podbag_desktop_core::Backend;
 use podbag_desktop_core::mock::{Options as MockOptions, Scenario, sample_module};
 use podbag_ui::testing::Harness;
 use podbag_ui::ui::UiView;
-use podbag_ui::{KeyPress, ModifiersState, NamedKey, Synthetic};
+use podbag_ui::{Id, KeyPress, ModifiersState, NamedKey, Point, ScrollDelta, Synthetic};
 
 type H = Harness<UiView<Desktop>>;
 
@@ -319,10 +317,14 @@ fn opening_the_failed_container_is_the_inspect_step() {
 #[test]
 fn an_update_check_shows_the_new_version_and_update_needs_an_administrator() {
     let mut h = window();
-    // Tall enough to show the whole section.
+    h.resize(560., 480.);
+    h.click_id(shell::TOP_UPDATES);
+    assert_eq!(app(&h).page, Page::Settings);
+    assert!(app(&h).open_sections.contains("updates"));
+    assert_eq!(h.focused(), Some(updates::CHECK));
+    assert!(h.hitbox(updates::CHECK).is_some());
+    // Leave room for the administrator instructions after the check.
     h.resize(1200., 1400.);
-    h.click_id(shell::TOP_SETTINGS);
-    h.click_id(settings::section_id("updates"));
     assert!(!app(&h).updates.as_ref().unwrap().newer);
     assert!(h.hitbox(podbag_ui::Id::of("status-update")).is_none());
     h.click_id(updates::CHECK);
@@ -343,6 +345,47 @@ fn an_update_check_shows_the_new_version_and_update_needs_an_administrator() {
     h.timer();
     h.repaint();
     assert!(h.quit_requested(), "the app ends for the new one");
+}
+
+#[test]
+fn the_pull_location_list_scrolls_with_the_mouse_wheel() {
+    let mut h = window();
+    h.click_id(shell::nav_id(Page::Images));
+    h.click_id(Id::of("pull"));
+    h.resize(1200., 420.);
+    h.click_id(pull::LOCATION);
+
+    let hub = Id::of(("loc", "dockerhub"));
+    let custom = Id::of(("loc", "custom"));
+    let first = h.hitbox(hub).unwrap();
+    let pointer = Point::new(first.x + first.w / 2., first.y + first.h / 2.);
+    let wheel = |lines| Synthetic::Scroll(pointer, ScrollDelta::Lines(0., lines));
+    assert!(h.hitbox(custom).is_none_or(|r| r.h == 0.));
+
+    h.input(wheel(-100.));
+    assert!(
+        h.hitbox(custom).is_some_and(|r| r.h > 0.),
+        "scroll down to the last location"
+    );
+    h.input(wheel(100.));
+    assert_eq!(h.hitbox(hub), Some(first));
+
+    h.input(wheel(-100.));
+    h.click_id(pull::MENU_SEARCH);
+    type_text(&mut h, "github");
+    assert_eq!(h.hitbox(Id::of(("loc", "github"))).unwrap().y, first.y);
+    select_all(&mut h);
+    h.press_key(KeyPress::named(NamedKey::Backspace));
+    assert_eq!(h.hitbox(hub), Some(first));
+
+    h.input(wheel(-100.));
+    h.click_id(custom);
+    let panel = app(&h).pull.as_ref().unwrap();
+    assert_eq!(panel.location, "custom");
+    assert_eq!(panel.step, pull::Step::Host);
+
+    h.click_id(pull::LOCATION);
+    assert_eq!(h.hitbox(hub).unwrap().y, first.y);
 }
 
 #[test]

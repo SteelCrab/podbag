@@ -149,6 +149,7 @@ fn main() {
         width: 1200.,
         height: 800.,
         min_size: Some((560., 480.)),
+        titlebar_drag: Some(podbag_desktop::shell::TITLEBAR_DRAG),
         activate: !shot,
         always_on_top: shot,
         debug: std::env::var_os("PODBAG_DESKTOP_LOG").is_some(),

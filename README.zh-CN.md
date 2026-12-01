@@ -12,11 +12,11 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · **简体中文** · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · **简体中文** · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag 介绍视频。其他引擎的守护进程一直在运行；podbag 只在容器运行时工作，空闲时什么也不运行。其他引擎按层存储，podbag 按文件存储，每个文件只存一份：8 个 Spring 服务、2 个版本占用磁盘 902 MiB（而不是 2,970 MiB），页缓存 324 MiB（而不是 982 MiB）。容器 4.1 毫秒启动，比 Docker（73.8 毫秒）快 18 倍。支持 Linux、macOS 和 Windows。podbag.dev。" width="800">
+<img src="docs/images/intro-zh-CN.svg" alt="podbag 介绍视频。其他引擎的守护进程一直在运行；podbag 只在容器运行时工作，空闲时什么也不运行。其他引擎按层存储，podbag 按文件存储，每个文件只存一份：8 个 Spring 服务、2 个版本占用磁盘 903 MiB（而不是 2,970 MiB），页缓存 342 MiB（而不是 983 MiB）。容器 5.9 毫秒启动，比 Docker（73.7 毫秒）快 12 倍。可以在 Podbag Desktop 或终端仪表板（podbag tui）中使用，并通过 27 个实训模块学习。支持 Linux、macOS 和 Windows。podbag.dev。" width="800">
 
-<sub>同样的介绍也有视频版（英文）: [intro.mp4](docs/media/intro.mp4).</sub>
+<sub>同样的介绍也有视频版: [intro-zh-CN.mp4](docs/media/intro-zh-CN.mp4).</sub>
 
 ## 目录
 
@@ -38,7 +38,7 @@
 - **Kubernetes 节点运行时（`v0.2.0`）。** 在 Linux 上运行 `podbag cri serve` 后，kubelet 可以直接通过 Podbag 运行 Pod。
 - **跨引擎迁移（`v0.2.0`）。** 可以在兼容 Docker 的引擎之间复制镜像、卷和已停止的容器。源端会保留原有数据。
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-zh-CN-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-zh-CN-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-zh-CN-dark.svg"><img alt="动画。两个镜像的大部分文件相同。按层存储时，只有完全相同的层才只存一次；镜像 B 的上层有一个文件不同，所以 spring.jar 和 jackson.jar 又存了一次：共 8 个文件。podbag 每个文件只存一次：共 6 个文件。8 个 Spring 服务、2 个版本的实测磁盘用量：按层（Docker）2,970 MiB，podbag 902 MiB。" src="docs/images/storage-zh-CN-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-zh-CN-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-zh-CN-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-zh-CN-dark.svg"><img alt="动画。两个镜像的大部分文件相同。按层存储时，只有完全相同的层才只存一次；镜像 B 的上层有一个文件不同，所以 spring.jar 和 jackson.jar 又存了一次：共 8 个文件。podbag 每个文件只存一次：共 6 个文件。8 个 Spring 服务、2 个版本的实测磁盘用量：按层（Docker）2,970 MiB，podbag 903 MiB。" src="docs/images/storage-zh-CN-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -84,6 +84,8 @@ podbag --version
 安装脚本会核对发行文件的 SHA-256 校验值，然后将 CLI 安装到 `/usr/local/bin`。更新时再次运行此脚本即可。
 
 Linux 需要 5.12 或更高版本的内核以及 cgroup v2。运行 `podbag check` 可检查缺少的依赖。普通用户使用桥接网络时，请检查 `uidmap` 和 `passt` 软件包。[Linux 运行要求](docs/usage.md#requirements-on-linux)
+
+Linux CLI 静态链接了 musl。x86-64 用户请下载 `podbag-x86_64-linux`，ARM64 用户请下载 `podbag-aarch64-linux`。
 
 手动安装时，请下载适合当前操作系统和 CPU 的文件，并用 `SHA256SUMS` 校验。用 `chmod +x` 赋予执行权限。在 Mac 上还需运行 `xattr -d com.apple.quarantine`。[下载发行文件](https://github.com/SteelCrab/podbag/releases/latest)
 
@@ -157,25 +159,30 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## 基准测试
 
-<img src="docs/images/perf.svg" alt="podbag 与 Docker、Podman、Kiri 的比较（一台 Linux 虚拟机）：启动容器 4.1 毫秒（Docker 73.8 毫秒）；100 个容器的内存 105 MiB（Docker 562 MiB）；没有容器时不运行任何进程（Docker 203 MiB）；8 个 Spring 服务、2 个版本的磁盘 902 MiB（Docker 2,970 MiB），页缓存 324 MiB（Docker 982 MiB）。" width="800">
+<img src="docs/images/perf-zh-CN.svg" alt="podbag 与 Docker、Podman、Kiri 的比较（一台 Linux 虚拟机）：启动容器 5.9 毫秒（Docker 73.7 毫秒）；100 个容器的内存 109 MiB（Docker 576 MiB）；没有容器时不运行任何进程（Docker 202 MiB）；8 个 Spring 服务、2 个版本的磁盘 903 MiB（Docker 2,970 MiB），页缓存 342 MiB（Docker 983 MiB）。kind 集群中，引擎进程占用 7.2 MiB（Docker 200 MiB）。" width="800">
 
-<sub>同样的比较，视频版（英文）: [perf.mp4](docs/media/perf.mp4).</sub>
+<sub>同样的比较，视频版: [perf-zh-CN.mp4](docs/media/perf-zh-CN.mp4).</sub>
+
+<img src="docs/images/kind-zh-CN.svg" alt="在 podbag 上运行 kind：单节点 kind 集群中，引擎进程占用 7.2 MiB（Docker 200 MiB）；启动时页缓存 1,402 MiB（Docker 1,841 MiB）；存储占用 1,907 MiB（Docker 2,240 MiB）。" width="800">
+
+<sub>kind 基准测试，视频版: [kind-zh-CN.mp4](docs/media/kind-zh-CN.mp4).</sub>
 
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="容器启动时间（中位数，毫秒）：podbag rootless 4.1，podbag root 4.4，Kiri 9.1，Podman 46.4，Docker 73.8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="100 个容器的内存（MiB）：podbag root 105，Kiri 109，podbag rootless 117，Podman 203，Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="容器启动时间（中位数，毫秒）：podbag root 5.9，Kiri 9.8，Podman 56.9，Docker 73.7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="100 个容器的内存（MiB）：podbag root 109，Kiri 120，Podman 217，Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="8 个 Spring 服务、2 个版本的磁盘（MiB）：podbag root 902，podbag rootless 944，Podman 1783，Kiri 2960，Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="16 个 Spring 服务的页缓存（MiB）：podbag rootless 324，podbag root 333，Kiri 960，Podman 975，Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="8 个 Spring 服务、2 个版本的磁盘（MiB）：podbag root 903，Podman 1783，Kiri 2960，Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="16 个 Spring 服务的页缓存（MiB）：podbag root 342，Kiri 964，Podman 971，Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - 在一台 Linux 虚拟机上测得的中位数：4 个 CPU，3.8 GiB，arm64。
-- 版本：podbag 0.1.0，Podman 5.7.0，Docker 29.1.3，Kiri 0.2.1。
+- 版本：podbag 0.4.1，Podman 5.7.0，Docker 29.1.3，Kiri 0.2.1。
 - 所有数据和测量方法：[docs/benchmarks.md](docs/benchmarks.md)、[docs/benchmarks-msa.md](docs/benchmarks-msa.md)（英文）。
 - 作为 k3s 节点的运行时运行 30 个 pod：podbag 只有 2 个进程，共 3.5 MiB；containerd 有 63 个（276 MiB），CRI-O 有 32 个（85 MiB）。[docs/benchmarks-k8s.md](docs/benchmarks-k8s.md)（英文）。
+- 单节点的本地 kind 集群：podbag 的进程占用 7.2 MiB；Kiri 8.4 MiB，Podman 18.0 MiB，Docker 199.7 MiB。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英文）。
 
 ## 与其他工具比较
 

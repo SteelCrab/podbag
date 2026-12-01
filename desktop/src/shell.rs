@@ -8,7 +8,7 @@ use podbag_ui::widgets::button::{self, IconKind, Kind as ButtonKind};
 use podbag_ui::widgets::layout::Row;
 use podbag_ui::widgets::scroll::scroll_view;
 use podbag_ui::winit::keyboard::NamedKey;
-use podbag_ui::{Color, CursorIcon, Id, Rect, icons};
+use podbag_ui::{Color, CursorIcon, Id, Rect, WindowFrame, WindowRequest, icons};
 
 use crate::app::{Desktop, KubeKind, Page, RAIL, SIDEBAR_WIDTH, SidebarDrag, clamp_width};
 use crate::dialogs;
@@ -26,6 +26,13 @@ pub const SPLITTER: Id = Id(0x7368_656c_6c05);
 pub const KUBE_TOGGLE: Id = Id(0x7368_656c_6c06);
 pub const VM_BUTTON: Id = Id(0x7368_656c_6c07);
 
+pub const TOP_SEARCH: Id = Id(0x7368_656c_6c08);
+pub const TOP_UPDATES: Id = Id(0x7368_656c_6c09);
+pub const TITLEBAR_DRAG: Id = Id(0x7368_656c_6c0a);
+pub const WINDOW_MINIMIZE: Id = Id(0x7368_656c_6c0b);
+pub const WINDOW_MAXIMIZE: Id = Id(0x7368_656c_6c0c);
+pub const WINDOW_CLOSE: Id = Id(0x7368_656c_6c0d);
+
 /// The id of a page's sidebar item.
 pub fn nav_id(page: Page) -> Id {
     Id::of(("nav", page.name()))
@@ -40,12 +47,16 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
     let b = ui.bounds();
     ui.p.fill(b, t.page);
     let mut r = b;
-    let top = r.cut_top(40.);
+    let (top_height, left) = match ui.p.window_frame() {
+        WindowFrame::Overlay(c) => ((2. * c.y + c.h).max(30.), c.right() + 12.),
+        _ => (40., 10.),
+    };
+    let top = r.cut_top(top_height);
     let status = r.cut_bottom(27.);
     let banner = banner_shown(d).then(|| r.cut_bottom(36.));
     let side = r.cut_left(d.sidebar_width());
     // In the Tab order: the top bar, then the sidebar, then the page.
-    topbar(d, ui, top);
+    topbar(d, ui, top, left);
     sidebar(d, ui, side);
     splitter(d, ui, side);
     views::paint_main(d, ui, r);
@@ -63,10 +74,11 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
     d.toasts.popups.paint(ui);
 }
 
-fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect) {
+fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect, left: f32) {
     let t = ui.theme;
     ui.p.border_bottom(top, t.line);
-    let mut row = Row::new(top.inset(10., 0., 10., 1.), 2.);
+
+    let mut row = Row::new(top.inset(left, 0., 10., 1.), 2.);
     let mac = cfg!(target_os = "macos");
     let collapsed = d.collapsed();
     let label = d.t(if collapsed {
@@ -109,6 +121,41 @@ fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect) {
             d.travel(step);
         }
     }
+    let field = d.search_field();
+    let shortcut = if mac { "⌘F" } else { "Ctrl+F" };
+    let tip = format!("{} ({shortcut})", d.t("search.placeholder"));
+    if button::icon_button(
+        ui,
+        TOP_SEARCH,
+        row.left_h(30., 30.),
+        Icon::Search.id(),
+        &tip,
+        IconKind::Plain,
+        field.is_some(),
+    ) {
+        ui.focus(field);
+    }
+
+    if let WindowFrame::Client { maximized } = ui.p.window_frame() {
+        ui.on_layer(podbag_ui::layer::WINDOW_CONTROLS, |ui| {
+            caption_buttons(d, ui, &mut row, maximized)
+        });
+    }
+    let mut updates = Item::new(d.t("settings.updates"));
+    updates.id = Some(TOP_UPDATES);
+    updates.icon = Some(Icon::Update);
+    updates.accent = d.updates.as_ref().is_some_and(|u| u.newer);
+    let width = updates.width(ui);
+    if updates.paint(ui, row.right_h(width, 26.)) {
+        d.open_section("updates");
+        let focus = if d.update.checking || d.update.upgrading {
+            settings::section_id("updates")
+        } else {
+            views::updates::CHECK
+        };
+        ui.focus(Some(focus));
+    }
+
     let settings = row.right_h(30., 30.);
     if button::icon_button(
         ui,
@@ -135,6 +182,53 @@ fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect) {
         true,
     ) {
         d.go(Page::Settings);
+    }
+    // Only the space between the two groups drags. Buttons and modal overlays
+    // keep their own hit targets.
+    if ui.p.window_frame() != WindowFrame::System {
+        ui.p.hitbox(row.rest(), TITLEBAR_DRAG, CursorIcon::Default);
+    }
+}
+
+fn caption_buttons(d: &Desktop, ui: &mut Ui, row: &mut Row, maximized: bool) {
+    let (size_icon, size_label) = if maximized {
+        (Icon::Restore, "window.restore")
+    } else {
+        (Icon::Maximize, "window.maximize")
+    };
+    // Allocate from the right, then register the controls in reading order.
+    let close = row.right_h(38., 30.);
+    let size = row.right_h(38., 30.);
+    let minimize = row.right_h(38., 30.);
+    for (id, rect, icon, label, kind, request) in [
+        (
+            WINDOW_MINIMIZE,
+            minimize,
+            Icon::Minimize,
+            "window.minimize",
+            IconKind::Plain,
+            WindowRequest::Minimize,
+        ),
+        (
+            WINDOW_MAXIMIZE,
+            size,
+            size_icon,
+            size_label,
+            IconKind::Plain,
+            WindowRequest::Maximize(!maximized),
+        ),
+        (
+            WINDOW_CLOSE,
+            close,
+            Icon::Close,
+            "window.close",
+            IconKind::Danger,
+            WindowRequest::Close,
+        ),
+    ] {
+        if button::icon_button(ui, id, rect, icon.id(), &d.t(label), kind, true) {
+            ui.p.request_window(request);
+        }
     }
 }
 

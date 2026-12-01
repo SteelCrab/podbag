@@ -53,9 +53,9 @@ pub struct ContainerInfo {
 /// One mount of a container, as `inspect` shows it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct MountInfo {
-    /// `bind`, `volume` or `tmpfs`.
+    /// `bind`, `volume`, `tmpfs` or `image`.
     pub kind: String,
-    /// The host path, the volume name, or `tmpfs`.
+    /// The host path, the volume name, `tmpfs`, or the image's digest.
     pub source: String,
     pub target: String,
     pub read_only: bool,
@@ -70,6 +70,7 @@ impl From<&crate::volume::Mount> for MountInfo {
             | MountSource::Nfs { name, .. }
             | MountSource::Driver { name, .. } => ("volume", name.clone()),
             MountSource::Tmpfs { .. } => ("tmpfs", "tmpfs".to_string()),
+            MountSource::Image { digest, .. } => ("image", digest.clone()),
         };
         let read_only = m.read_only
             || matches!(&m.source, MountSource::Nfs { options, .. } if options.read_only())
@@ -217,6 +218,15 @@ impl ContainerHandle {
     fn kill_in(&self, dirs: &Dirs, signal: i32) -> Result<()> {
         // Before the signal: whoever cleans up after the end must see it.
         crate::restart::mark_stopped(dirs, &self.id);
+        // An OCI runtime knows which process gets it.
+        #[cfg(target_os = "linux")]
+        if let Ok(spec) = state::read_config(dirs, &self.id)
+            && spec.oci.is_some()
+        {
+            crate::oci::run::kill(dirs, &spec, signal)?;
+            pause::thaw_after_signal(dirs, &self.id);
+            return Ok(());
+        }
         match control::send(
             dirs,
             &self.id,
@@ -309,7 +319,7 @@ impl ContainerHandle {
             use std::process::Stdio;
             let mut opts = options.clone();
             opts.interactive = false;
-            let mut helper = self.spawn_exec(
+            let (mut helper, _) = self.spawn_exec(
                 command,
                 &opts,
                 Stdio::null(),
@@ -337,7 +347,7 @@ impl ContainerHandle {
         #[cfg(target_os = "linux")]
         {
             use std::process::Stdio;
-            let helper = self.spawn_exec(
+            let (helper, pid) = self.spawn_exec(
                 command,
                 options,
                 Stdio::inherit(),
@@ -345,7 +355,7 @@ impl ContainerHandle {
                 Stdio::inherit(),
                 None,
             )?;
-            Ok(crate::Running::for_exec(helper))
+            Ok(crate::Running::for_exec(helper, Some(pid)))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -403,7 +413,7 @@ impl ContainerHandle {
                 stderr,
                 crate::helper::ShimMode::Attached,
             )?;
-            Ok(crate::Running::for_exec(helper))
+            Ok(crate::Running::for_exec(helper, None))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -475,6 +485,14 @@ impl ContainerHandle {
         }
     }
 
+    /// Attach to the terminal of the running container: the connection that carries its
+    /// output, raw, and a copy of the terminal's master for input and size changes.
+    pub fn attach_terminal(
+        &self,
+    ) -> Result<(std::os::unix::net::UnixStream, std::os::fd::OwnedFd)> {
+        control::attach(&paths::dirs()?, &self.id)
+    }
+
     /// Run a command in the running container with these descriptors (the API's exec).
     /// `resize`: the reading end of a pipe of resize records (rows, cols: two
     /// little-endian u16) for the command's terminal.
@@ -490,8 +508,8 @@ impl ContainerHandle {
     ) -> Result<crate::Running> {
         #[cfg(target_os = "linux")]
         {
-            let helper = self.spawn_exec(command, options, stdin, stdout, stderr, resize)?;
-            Ok(crate::Running::for_exec(helper))
+            let (helper, pid) = self.spawn_exec(command, options, stdin, stdout, stderr, resize)?;
+            Ok(crate::Running::for_exec(helper, Some(pid)))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -509,7 +527,7 @@ impl ContainerHandle {
         stdout: std::process::Stdio,
         stderr: std::process::Stdio,
         resize: Option<std::os::fd::OwnedFd>,
-    ) -> Result<crate::helper::HelperChild> {
+    ) -> Result<(crate::helper::HelperChild, u32)> {
         let info = self.info()?;
         if info.state.status != Status::Running {
             return Err(Error::new(
@@ -564,8 +582,8 @@ impl ContainerHandle {
             scope.as_ref(),
             resize,
         )?;
-        helper.wait_started()?;
-        Ok(helper)
+        let command = helper.wait_started()?;
+        Ok((helper, command))
     }
 
     /// The details of `path` in the container (`docker cp` asks before it copies).
@@ -899,6 +917,14 @@ impl ContainerHandle {
         #[cfg(target_os = "linux")]
         let _quiet = self.quiet(&dirs, force)?;
         let gone = || may_vanish && !dirs.container_dir(&self.id).exists();
+        // A crash may have left an OCI runtime's record and the root mounted: removing
+        // through a mounted overlay must not happen. (The runtime removes its cgroup.)
+        #[cfg(target_os = "linux")]
+        if let Ok(spec) = state::read_config(&dirs, &self.id)
+            && spec.oci.is_some()
+        {
+            crate::oci::run::release(&dirs, &spec);
+        }
         // The last chance to find the container's cgroup: its record goes away now.
         #[cfg(target_os = "linux")]
         match state::read_state(&dirs, &self.id) {
@@ -1002,7 +1028,7 @@ mod tests {
             for stream in listener.incoming().take(3) {
                 let Ok(stream) = stream else { return };
                 let response = match control::read_request(&stream) {
-                    Some(Request::Kill { .. }) => Response::Failed {
+                    Some(Request::Kill { .. } | Request::Attach) => Response::Failed {
                         error: control::not_running(&id),
                     },
                     Some(Request::Wait) => Response::Exited { exit_code: code },
@@ -1015,6 +1041,20 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn an_image_mount_shows_its_digest() {
+        let view = crate::volume::ImageView {
+            digest: "sha256:ab".into(),
+            lower: "/s/images/ab".into(),
+            data: None,
+            stage: "/c/image-stage".into(),
+        };
+        let info = MountInfo::from(&view.mount("/img", ""));
+        assert_eq!(info.kind, "image");
+        assert_eq!(info.source, "sha256:ab");
+        assert!(info.read_only);
     }
 
     // The shim refuses kill while it reads the last output of a container that has just

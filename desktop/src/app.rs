@@ -1803,7 +1803,7 @@ impl Desktop {
     }
 
     /// The search box of the page, if it shows one.
-    fn search_field(&self) -> Option<Id> {
+    pub(crate) fn search_field(&self) -> Option<Id> {
         match self.page {
             Page::Settings => Some(self.settings_search.input.id),
             Page::Training if self.training.view.is_none() => Some(self.training.search.id),

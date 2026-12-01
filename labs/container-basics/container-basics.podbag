@@ -56,6 +56,14 @@
         "text": "Image chứa các tệp cần để chạy chương trình. Container chạy chương trình từ image đó. Khởi động máy chủ web trong CLI và dừng nó trong Podbag Desktop."
       },
       "guide": "Chạy máy chủ web tại dấu nhắc container-lab.\n  podbag run -d --name hello-web --network none docker.io/library/busybox:1.37.0 httpd -f -p 8080\nMở Container thực hành trong Desktop và dừng hello-web.\n  podbag ps -a\nKiểm tra hello-web ở trạng thái Exited rồi kết thúc phiên.\n  exit"
+    },
+    "ru": {
+      "title": "Обучение Podbag · Запустите контейнер",
+      "intro": {
+        "title": "Образ и контейнер",
+        "text": "Образ содержит файлы, которые нужны программе. Контейнер запускает программу из этого образа. Запустите небольшой веб-сервер в CLI и остановите его в Podbag Desktop."
+      },
+      "guide": "Запустите веб-сервер в приглашении container-lab.\n  podbag run -d --name hello-web --network none docker.io/library/busybox:1.37.0 httpd -f -p 8080\nВ Desktop откройте «Учебные контейнеры» и остановите hello-web.\n  podbag ps -a\nУбедитесь, что hello-web в состоянии Exited, и завершите сессию.\n  exit"
     }
   }
 }

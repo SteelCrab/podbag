@@ -103,6 +103,24 @@ pub fn recv_fd(sock: i32) -> std::io::Result<OwnedFd> {
     }
 }
 
+/// The container side of the terminal whose controlling side is `master`
+/// (`TIOCGPTPEER`): opened through the master, so it needs no path in any /dev/pts.
+pub fn peer(master: &OwnedFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: TIOCGPTPEER takes open flags and returns a new descriptor or -1.
+    let fd = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(master),
+            libc::TIOCGPTPEER,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Copy the window size of terminal `from` to terminal `to`. Does nothing if `from` is not a terminal.
 pub fn copy_size(from: i32, to: i32) {
     // SAFETY: winsize is plain data; ioctl fails harmlessly on a non-terminal.

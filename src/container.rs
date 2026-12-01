@@ -617,6 +617,7 @@ impl Container {
             Ok(Running {
                 cleanup: Some(cleanup),
                 helper,
+                command: None,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -702,15 +703,24 @@ pub struct Running {
     cleanup: Option<linux_launch::Cleanup>,
     #[cfg(target_os = "linux")]
     helper: crate::helper::HelperChild,
+    /// The command an exec runs, when the helper reported it.
+    command: Option<u32>,
 }
 
 impl Running {
     #[cfg(target_os = "linux")]
-    pub(crate) fn for_exec(helper: crate::helper::HelperChild) -> Running {
+    pub(crate) fn for_exec(helper: crate::helper::HelperChild, command: Option<u32>) -> Running {
         Running {
             cleanup: None,
             helper,
+            command,
         }
+    }
+
+    /// The PID of the command an exec runs (in the container's runtime's view of the
+    /// host): a command of an OCI runtime does not die with its helper.
+    pub fn command_pid(&self) -> Option<u32> {
+        self.command
     }
 
     /// The PID of the helper process that watches the container.
@@ -770,7 +780,7 @@ mod linux_launch {
     use crate::spec::{ContainerSpec, Rootfs};
     use crate::store::ops::StoreOp;
     use crate::store::{ImageRoot, Store};
-    use crate::volume::{self, Access, Mount, MountRequest, MountSource};
+    use crate::volume::{self, Access, ImageView, Mount, MountRequest, MountSource};
     use crate::{Error, ErrorKind, Result, id, paths, state};
 
     /// Removes the container directory when dropped. Files that container users created
@@ -1202,6 +1212,7 @@ mod linux_launch {
                     log_config: c.log_config.clone(),
                     cri_log: None,
                     stdin_fifo: None,
+                    oci: None,
                 };
                 spec.validate()?;
                 state::create(&dirs, &spec)?;
@@ -1211,7 +1222,7 @@ mod linux_launch {
                     command_line(&image.config, c.entrypoint.as_deref(), c.command.as_deref())?;
                 let mut env = image.config.env.clone();
                 env.extend(c.env);
-                create_on_image(&dirs, image, &id.clone(), |rootfs, digest| {
+                create_on_image(&dirs, image, &id.clone(), &[], |rootfs, digest, _| {
                     Ok(ContainerSpec {
                         rootfs,
                         id,
@@ -1249,6 +1260,7 @@ mod linux_launch {
                         log_config: c.log_config.clone(),
                         cri_log: None,
                         stdin_fifo: None,
+                        oci: None,
                     })
                 })?;
             }
@@ -1257,16 +1269,30 @@ mod linux_launch {
         Ok((cleanup, auto_remove))
     }
 
+    /// The images a container reads: its root's `root`, then those of its image mounts,
+    /// each once.
+    pub(super) fn images_read(root: &str, views: &[ImageView]) -> Vec<String> {
+        let mut images = vec![root.to_string()];
+        for view in views {
+            if !images.contains(&view.digest) {
+                images.push(view.digest.clone());
+            }
+        }
+        images
+    }
+
     /// Record container `id` on `image`: `build` makes its settings from its root (the
-    /// image below a writable layer in the container directory) and the image's digest.
-    /// The store's shared lock is held until the record names the image: prune and rmi
+    /// image below a writable layer in the container directory), the image's digest, and
+    /// a view of each image in `volumes` for its image mounts (Kubernetes image volumes).
+    /// The store's shared lock is held until the record names the images: prune and rmi
     /// skip images that a container record names. The caller removes the container
     /// directory when this fails.
     pub(crate) fn create_on_image(
         dirs: &Dirs,
         image: &crate::image::Image,
         id: &str,
-        build: impl FnOnce(Rootfs, String) -> Result<ContainerSpec>,
+        volumes: &[crate::image::Image],
+        build: impl FnOnce(Rootfs, String, Vec<ImageView>) -> Result<ContainerSpec>,
     ) -> Result<()> {
         // SAFETY: geteuid has no preconditions.
         let rootless = unsafe { libc::geteuid() } != 0;
@@ -1290,36 +1316,72 @@ mod linux_launch {
         store.use_mount_method(rootless, config.image_mount);
         let _ = store.touch(&image.name);
         let lock = store.lock_shared()?;
-        let (_, record) = store.find(&image.digest)?;
-        // A compressed image has no tree; only the store helper can build it rootless.
-        if rootless && !store.has_artifact(&record.digest) {
-            crate::image::ensure_artifact_with_helper(&record.digest)?;
-        }
-        if config.image_compression != crate::config::ImageCompression::Off {
-            let _ = store.note_use(&record.digest);
-        }
-        let (lower, data) = match store.image_root(&record.digest)? {
-            ImageRoot::Tree(tree) => (tree, None),
-            ImageRoot::Composefs { lower, objects } => (lower, Some(objects)),
-        };
         let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // The lower layer of an image (and the object store under EROFS metadata).
+        let root_of = |digest: &str| -> Result<(String, Option<String>)> {
+            // A compressed image has no tree; only the store helper can build it rootless.
+            if rootless && !store.has_artifact(digest) {
+                crate::image::ensure_artifact_with_helper(digest)?;
+            }
+            if config.image_compression != crate::config::ImageCompression::Off {
+                let _ = store.note_use(digest);
+            }
+            Ok(match store.image_root(digest)? {
+                ImageRoot::Tree(tree) => (text(&tree), None),
+                ImageRoot::Composefs { lower, objects } => (text(&lower), Some(text(&objects))),
+            })
+        };
+        let (_, record) = store.find(&image.digest)?;
+        let (lower, data) = root_of(&record.digest)?;
         let dir = dirs.container_dir(id);
         let sub = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let views = volumes
+            .iter()
+            .map(|volume| {
+                let (_, record) = store.find(&volume.digest)?;
+                let (lower, data) = root_of(&record.digest)?;
+                Ok(ImageView {
+                    digest: record.digest,
+                    lower,
+                    data,
+                    stage: sub("image-stage"),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let rootfs = Rootfs::Overlay {
-            lower: text(&lower),
+            lower,
             upper: sub("upper"),
             work: sub("work"),
             merged: sub("merged"),
-            data: data.as_deref().map(text),
+            data,
         };
-        let spec = build(rootfs, record.digest)?;
+        let images = images_read(&record.digest, &views);
+        let spec = build(rootfs, record.digest.clone(), views)?;
         spec.validate()?;
+        // Where SELinux labels the container, the files of the images it reads (its root
+        // and its image mounts) get the label containers read images with: once per image
+        // while its files stay the same.
+        #[cfg(target_os = "linux")]
+        if spec.security.mount_label.is_some() {
+            for digest in &images {
+                store.label_image_files(
+                    digest,
+                    crate::lsm::IMAGE_FILE_LABEL,
+                    crate::linux::lsm::label_image_file,
+                )?;
+            }
+        }
         state::create(dirs, &spec)?;
-        for name in ["upper", "work", "merged"] {
+        let mut made = vec![("upper", 0o755), ("work", 0o755), ("merged", 0o755)];
+        if !volumes.is_empty() {
+            // Where image mounts of composefs images are put together, for a moment.
+            made.push(("image-stage", 0o700));
+        }
+        for (name, mode) in made {
             use std::os::unix::fs::DirBuilderExt;
             let path = dir.join(name);
             std::fs::DirBuilder::new()
-                .mode(0o755)
+                .mode(mode)
                 .create(&path)
                 .map_err(|e| {
                     Error::io(
@@ -1443,6 +1505,26 @@ mod linux_launch {
 mod tests {
     use super::*;
     use crate::ImageConfig;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_container_reads_its_root_image_and_its_image_mounts() {
+        let view = |digest: &str| crate::volume::ImageView {
+            digest: digest.into(),
+            lower: format!("/s/images/{digest}"),
+            data: None,
+            stage: "/c/image-stage".into(),
+        };
+        // SELinux labels each image once: the root's first, then each image mount's.
+        assert_eq!(
+            linux_launch::images_read(
+                "sha256:r",
+                &[view("sha256:v"), view("sha256:r"), view("sha256:v")]
+            ),
+            ["sha256:r", "sha256:v"]
+        );
+        assert_eq!(linux_launch::images_read("sha256:r", &[]), ["sha256:r"]);
+    }
 
     fn image(entrypoint: &[&str], cmd: &[&str]) -> ImageConfig {
         ImageConfig {

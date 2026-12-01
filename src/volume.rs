@@ -793,6 +793,22 @@ pub enum MountSource {
     Tmpfs {
         options: String,
     },
+    /// A read-only view of a stored image (a Kubernetes image volume).
+    Image {
+        /// The image's digest: the store keeps the image while a container names it.
+        digest: String,
+        /// The image's root: a hard-link tree, or its EROFS metadata (composefs).
+        lower: String,
+        /// The object store, when `lower` is EROFS metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        /// An empty folder of the container where the composefs overlay is mounted
+        /// for a moment, in the container's own mount namespace.
+        stage: String,
+        /// The folder or file of the image to mount, relative; empty for its root.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sub_path: String,
+    },
 }
 
 /// How mounts made later below a bind mount pass between the host and the container.
@@ -823,6 +839,33 @@ pub struct Mount {
     /// Fill the (empty, new) volume with the image's files at the target first.
     #[serde(default)]
     pub copy_up: bool,
+}
+
+/// An image's root for image mounts, found while the store lock is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageView {
+    pub digest: String,
+    pub lower: String,
+    pub data: Option<String>,
+    pub stage: String,
+}
+
+impl ImageView {
+    /// A read-only mount of the image's `sub_path` (its root when empty) at `target`.
+    pub fn mount(&self, target: &str, sub_path: &str) -> Mount {
+        Mount {
+            source: MountSource::Image {
+                digest: self.digest.clone(),
+                lower: self.lower.clone(),
+                data: self.data.clone(),
+                stage: self.stage.clone(),
+                sub_path: sub_path.to_string(),
+            },
+            target: target.to_string(),
+            read_only: true,
+            copy_up: false,
+        }
+    }
 }
 
 fn invalid(what: String, why: &str, next: &str) -> Error {
@@ -1359,6 +1402,24 @@ mod tests {
         for bad in ["/x:foo=1", "relative", "/proc/x", "/x:size"] {
             assert!(parse_tmpfs_arg(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_image_mount_is_read_only_and_names_its_image() {
+        let view = ImageView {
+            digest: "sha256:ab".into(),
+            lower: "/s/images/ab".into(),
+            data: Some("/s/objects".into()),
+            stage: "/c/image-stage".into(),
+        };
+        let m = view.mount("/img", "etc");
+        assert!(m.read_only);
+        assert!(!m.copy_up);
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["source"]["type"], "image");
+        assert_eq!(json["source"]["digest"], "sha256:ab");
+        assert_eq!(json["source"]["sub_path"], "etc");
+        assert_eq!(serde_json::from_value::<Mount>(json).unwrap(), m);
     }
 
     #[test]

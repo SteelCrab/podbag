@@ -6,15 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::vm::shares;
+use objc2_virtualization::VZVirtualMachineConfiguration as Vz;
 
 /// The least memory a VM gets.
 pub const MEMORY_MIN_MIB: u64 = 1024;
 /// What macOS keeps for itself: the VM may take the Mac's memory minus this.
 pub const MAC_KEEPS_MIB: u64 = 4096;
-/// The defaults: memory, idle power-off, and at most this many CPUs.
-pub const DEFAULT_MEMORY_MIB: u64 = 2048;
+pub(super) const MEMORY_STEP_MIB: u64 = 256;
 pub const DEFAULT_IDLE_SECS: u64 = 60;
-pub const DEFAULT_CPUS_MAX: u32 = 8;
+const DEFAULT_CPUS_MAX: u32 = 16;
+const DEFAULT_MEMORY_MAX_MIB: u64 = 16 * 1024;
 
 /// What `vm.json` holds; a missing value takes the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,13 +84,36 @@ pub struct Resources {
 pub struct Mac {
     pub cpus: u32,
     pub memory_mib: u64,
+    pub(super) vm_cpus_max: u32,
+    pub(super) vm_memory_max_mib: u64,
 }
 
 impl Mac {
     pub fn this() -> Mac {
-        Mac {
-            cpus: std::thread::available_parallelism().map_or(2, |n| n.get() as u32),
-            memory_mib: mac_memory() >> 20,
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
+        let memory_mib = mac_memory() >> 20;
+        // SAFETY: these class methods only read the framework's supported range.
+        unsafe {
+            Mac {
+                cpus,
+                memory_mib,
+                vm_cpus_max: Vz::maximumAllowedCPUCount().min(cpus as usize) as u32,
+                vm_memory_max_mib: (Vz::maximumAllowedMemorySize() >> 20).min(memory_mib),
+            }
+        }
+    }
+
+    pub(super) fn default_resources(&self) -> Resources {
+        let memory_mib = (self.memory_mib / 4)
+            .clamp(MEMORY_MIN_MIB, DEFAULT_MEMORY_MAX_MIB)
+            .min(self.memory_max_mib())
+            .min(self.vm_memory_max_mib);
+        Resources {
+            cpus: (self.cpus / 2)
+                .clamp(1, DEFAULT_CPUS_MAX)
+                .min(self.vm_cpus_max),
+            memory_mib: memory_mib / MEMORY_STEP_MIB * MEMORY_STEP_MIB,
+            idle_seconds: DEFAULT_IDLE_SECS,
         }
     }
 
@@ -213,6 +237,7 @@ pub fn effective(
     env: &dyn Fn(&str) -> Option<String>,
     mac: &Mac,
 ) -> (Resources, Vec<&'static str>) {
+    let defaults = mac.default_resources();
     let mut used = Vec::new();
     let mut number = |name: &'static str| -> Option<u64> {
         let v = env(name)?.trim().parse().ok()?;
@@ -221,11 +246,11 @@ pub fn effective(
     };
     let cpus = match number("PODBAG_VM_CPUS").or(s.cpus.map(u64::from)) {
         Some(n) => (n as u32).clamp(1, mac.cpus.max(1)),
-        None => mac.cpus.clamp(1, DEFAULT_CPUS_MAX),
+        None => defaults.cpus,
     };
     let memory_mib = match number("PODBAG_VM_MEMORY") {
         Some(m) => m.max(1),
-        None => s.memory_mib.map_or(DEFAULT_MEMORY_MIB, |m| {
+        None => s.memory_mib.map_or(defaults.memory_mib, |m| {
             if m > mac.memory_mib {
                 mac.memory_max_mib()
             } else {
@@ -235,7 +260,7 @@ pub fn effective(
     };
     let idle_seconds = number("PODBAG_VM_IDLE")
         .or(s.idle_seconds)
-        .unwrap_or(DEFAULT_IDLE_SECS);
+        .unwrap_or(defaults.idle_seconds);
     (
         Resources {
             cpus,
@@ -305,6 +330,8 @@ mod tests {
     const MAC: Mac = Mac {
         cpus: 10,
         memory_mib: 24 * 1024,
+        vm_cpus_max: 10,
+        vm_memory_max_mib: 24 * 1024,
     };
 
     fn no_env(_: &str) -> Option<String> {
@@ -412,6 +439,8 @@ mod tests {
         let small = Mac {
             cpus: 4,
             memory_mib: 4096,
+            vm_cpus_max: 4,
+            vm_memory_max_mib: 4096,
         };
         assert_eq!(small.memory_max_mib(), 1024);
     }
@@ -422,8 +451,8 @@ mod tests {
         assert_eq!(
             r,
             Resources {
-                cpus: 8,
-                memory_mib: 2048,
+                cpus: 5,
+                memory_mib: 6144,
                 idle_seconds: 60
             }
         );
@@ -436,6 +465,15 @@ mod tests {
         };
         let (r, _) = effective(&saved, &no_env, &MAC);
         assert_eq!((r.cpus, r.memory_mib, r.idle_seconds), (2, 4096, 0));
+        let (r, _) = effective(
+            &Saved {
+                memory_mib: None,
+                ..saved.clone()
+            },
+            &no_env,
+            &MAC,
+        );
+        assert_eq!((r.cpus, r.memory_mib), (2, 6144));
         let env = |k: &str| (k == "PODBAG_VM_MEMORY").then(|| "1024".to_string());
         let (r, used) = effective(&saved, &env, &MAC);
         assert_eq!((r.cpus, r.memory_mib), (2, 1024));
@@ -449,6 +487,47 @@ mod tests {
         };
         let (r, _) = effective(&big, &no_env, &MAC);
         assert_eq!((r.cpus, r.memory_mib), (10, 20 * 1024));
+    }
+
+    #[test]
+    fn automatic_resources_fit_the_host_and_framework() {
+        let large = Mac {
+            cpus: 64,
+            memory_mib: 621 * 1024,
+            vm_cpus_max: 64,
+            vm_memory_max_mib: 621 * 1024,
+        };
+        for (mac, expected) in [
+            (
+                Mac {
+                    cpus: 1,
+                    memory_mib: 5 * 1024,
+                    vm_cpus_max: 1,
+                    vm_memory_max_mib: 5 * 1024,
+                },
+                (1, 1024),
+            ),
+            (
+                Mac {
+                    cpus: 7,
+                    memory_mib: 10 * 1024 + 512,
+                    ..MAC
+                },
+                (3, 2560),
+            ),
+            (large, (16, 16 * 1024)),
+            (
+                Mac {
+                    vm_cpus_max: 12,
+                    vm_memory_max_mib: 12 * 1024 + 64,
+                    ..large
+                },
+                (12, 12 * 1024),
+            ),
+        ] {
+            let (r, _) = effective(&Saved::default(), &no_env, &mac);
+            assert_eq!((r.cpus, r.memory_mib), expected, "{mac:?}");
+        }
     }
 
     #[test]

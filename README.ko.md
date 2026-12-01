@@ -12,11 +12,11 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+[English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag 소개 영상. 다른 엔진은 데몬이 계속 실행되지만, podbag은 컨테이너가 실행될 때만 동작하고 쉴 때는 아무것도 실행하지 않습니다. 다른 엔진은 레이어로, podbag은 파일로 저장하며 파일마다 한 번만 저장합니다: Spring 서비스 8개, 릴리스 2개에서 디스크 902 MiB(2,970 MiB 대신), 페이지 캐시 324 MiB(982 MiB 대신). 컨테이너는 4.1 ms 만에 시작해 Docker(73.8 ms)보다 18배 빠릅니다. Linux, macOS, Windows. podbag.dev." width="800">
+<img src="docs/images/intro-ko.svg" alt="podbag 소개 영상. 다른 엔진은 데몬이 계속 실행되지만, podbag은 컨테이너가 실행될 때만 동작하고 쉴 때는 아무것도 실행하지 않습니다. 다른 엔진은 레이어로, podbag은 파일로 저장하며 파일마다 한 번만 저장합니다: Spring 서비스 8개, 릴리스 2개에서 디스크 903 MiB(2,970 MiB 대신), 페이지 캐시 342 MiB(983 MiB 대신). 컨테이너는 5.9 ms 만에 시작해 Docker(73.7 ms)보다 12배 빠릅니다. Podbag Desktop이나 터미널 대시보드(podbag tui)로 쓰고, 트레이닝 모듈 27개로 배웁니다. Linux, macOS, Windows. podbag.dev." width="800">
 
-<sub>같은 소개를 영상으로도 볼 수 있습니다(영문): [intro.mp4](docs/media/intro.mp4).</sub>
+<sub>같은 소개를 영상으로도 볼 수 있습니다: [intro-ko.mp4](docs/media/intro-ko.mp4).</sub>
 
 ## 목차
 
@@ -38,7 +38,7 @@
 - **Kubernetes 노드 런타임(`v0.2.0`).** Linux에서 `podbag cri serve`를 실행하면 kubelet이 Podbag으로 파드를 실행할 수 있습니다.
 - **엔진 간 이전(`v0.2.0`).** Docker 호환 엔진 사이에서 이미지, 볼륨, 중지된 컨테이너를 복사합니다. 원본은 그대로 유지합니다.
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-ko-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-ko-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-ko-dark.svg"><img alt="애니메이션. 두 이미지는 파일 대부분이 같습니다. 레이어 방식은 레이어가 똑같을 때만 한 번 저장합니다. 이미지 B의 위쪽 레이어는 파일 하나가 달라서 spring.jar와 jackson.jar를 다시 저장합니다: 파일 8개. podbag은 파일마다 한 번만 저장합니다: 파일 6개. Spring 서비스 8개, 릴리스 2개로 잰 디스크: 레이어(Docker) 2,970 MiB, podbag 902 MiB." src="docs/images/storage-ko-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-ko-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-ko-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-ko-dark.svg"><img alt="애니메이션. 두 이미지는 파일 대부분이 같습니다. 레이어 방식은 레이어가 똑같을 때만 한 번 저장합니다. 이미지 B의 위쪽 레이어는 파일 하나가 달라서 spring.jar와 jackson.jar를 다시 저장합니다: 파일 8개. podbag은 파일마다 한 번만 저장합니다: 파일 6개. Spring 서비스 8개, 릴리스 2개로 잰 디스크: 레이어(Docker) 2,970 MiB, podbag 903 MiB." src="docs/images/storage-ko-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -84,6 +84,8 @@ podbag --version
 설치 스크립트는 릴리스 파일의 SHA-256 값을 확인하고 CLI를 `/usr/local/bin`에 설치합니다. 업데이트할 때도 같은 스크립트를 실행합니다.
 
 Linux 커널 5.12 이상과 cgroup v2가 필요합니다. `podbag check`로 빠진 항목을 확인합니다. 일반 사용자로 브리지 네트워크를 사용하려면 `uidmap`과 `passt` 패키지를 확인합니다. [Linux 실행 요건](docs/usage.md#requirements-on-linux)
+
+Linux CLI는 musl을 정적으로 링크합니다. x86-64에서는 `podbag-x86_64-linux`를, ARM64에서는 `podbag-aarch64-linux`를 받습니다.
 
 직접 설치하려면 운영체제와 CPU에 맞는 파일을 받고 `SHA256SUMS`로 검증합니다. `chmod +x`로 실행 권한을 줍니다. Mac에서는 `xattr -d com.apple.quarantine`도 실행합니다. [릴리스 다운로드](https://github.com/SteelCrab/podbag/releases/latest)
 
@@ -157,25 +159,30 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## 벤치마크
 
-<img src="docs/images/perf.svg" alt="podbag과 Docker, Podman, Kiri 비교(Linux VM 한 대): 컨테이너 시작 4.1 ms(Docker 73.8 ms), 컨테이너 100개의 메모리 105 MiB(Docker 562 MiB), 컨테이너가 없을 때 실행 중인 것 없음(Docker 203 MiB), Spring 서비스 8개·릴리스 2개의 디스크 902 MiB(Docker 2,970 MiB), 페이지 캐시 324 MiB(Docker 982 MiB)." width="800">
+<img src="docs/images/perf-ko.svg" alt="podbag과 Docker, Podman, Kiri 비교(Linux VM 한 대): 컨테이너 시작 5.9 ms(Docker 73.7 ms), 컨테이너 100개의 메모리 109 MiB(Docker 576 MiB), 컨테이너가 없을 때 실행 중인 것 없음(Docker 202 MiB), Spring 서비스 8개·릴리스 2개의 디스크 903 MiB(Docker 2,970 MiB), 페이지 캐시 342 MiB(Docker 983 MiB). kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 200 MiB)." width="800">
 
-<sub>같은 비교를 영상으로 (영어): [perf.mp4](docs/media/perf.mp4).</sub>
+<sub>같은 비교를 영상으로: [perf-ko.mp4](docs/media/perf-ko.mp4).</sub>
+
+<img src="docs/images/kind-ko.svg" alt="podbag에서 kind: 노드 하나짜리 kind 클러스터에서 엔진 프로세스는 7.2 MiB(Docker 200 MiB), 시작할 때 페이지 캐시 1,402 MiB(Docker 1,841 MiB), 저장소 1,907 MiB(Docker 2,240 MiB)." width="800">
+
+<sub>kind 벤치마크를 영상으로: [kind-ko.mp4](docs/media/kind-ko.mp4).</sub>
 
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="컨테이너 시작 시간(중앙값, ms): podbag rootless 4.1, podbag root 4.4, Kiri 9.1, Podman 46.4, Docker 73.8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="컨테이너 100개의 메모리(MiB): podbag root 105, Kiri 109, podbag rootless 117, Podman 203, Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="컨테이너 시작 시간(중앙값, ms): podbag root 5.9, Kiri 9.8, Podman 56.9, Docker 73.7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="컨테이너 100개의 메모리(MiB): podbag root 109, Kiri 120, Podman 217, Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Spring 서비스 8개, 릴리스 2개의 디스크(MiB): podbag root 902, podbag rootless 944, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Spring 서비스 16개의 페이지 캐시(MiB): podbag rootless 324, podbag root 333, Kiri 960, Podman 975, Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Spring 서비스 8개, 릴리스 2개의 디스크(MiB): podbag root 903, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Spring 서비스 16개의 페이지 캐시(MiB): podbag root 342, Kiri 964, Podman 971, Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - Linux VM 한 대에서 잰 중앙값입니다: 4 CPU, 3.8 GiB, arm64.
-- 버전: podbag 0.1.0, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
+- 버전: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - 모든 수치와 측정 방법: [docs/benchmarks.md](docs/benchmarks.md), [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (영문).
 - k3s 노드의 런타임으로 pod 30개를 실행할 때: podbag은 프로세스 2개, 3.5 MiB입니다. containerd는 63개(276 MiB), CRI-O는 32개(85 MiB)입니다. [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (영문).
+- 노드 하나짜리 로컬 kind 클러스터에서: podbag 프로세스는 7.2 MiB입니다. Kiri는 8.4 MiB, Podman은 18.0 MiB, Docker는 199.7 MiB입니다. [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (영문).
 
 ## 다른 도구와 비교
 

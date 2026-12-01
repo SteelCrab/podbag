@@ -1058,9 +1058,12 @@ impl Runtime {
         run: impl FnOnce() -> T,
     ) -> std::io::Result<T> {
         use ratatui::crossterm::terminal as term;
+        // On Windows, Crossterm can only restore a mouse mode it has saved.
+        if self.app.mouse {
+            execute!(std::io::stdout(), DisableMouseCapture)?;
+        }
         execute!(
             std::io::stdout(),
-            DisableMouseCapture,
             DisableBracketedPaste,
             term::LeaveAlternateScreen
         )?;

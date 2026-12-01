@@ -121,7 +121,61 @@ fn serve(root: &Path) -> io::Result<(io::Result<()>, io::Result<()>)> {
     })();
     let _ = service.kill();
     service.wait()?;
+    #[cfg(target_os = "linux")]
+    let cleanup = cleanup.and_then(|()| release_image_mounts(root));
     Ok((result, cleanup))
+}
+
+#[cfg(target_os = "linux")]
+fn release_image_mounts(root: &Path) -> io::Result<()> {
+    let images = root.join("run/images");
+    match fs::symlink_metadata(&images) {
+        Ok(info) if info.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "The practice image mount directory is invalid.",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    // The private engine is gone. Its cached EROFS mounts can outlive its containers
+    // in this namespace, so release them before removing the workspace.
+    for entry in fs::read_dir(images)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() == 64
+            && bytes.iter().all(u8::is_ascii_hexdigit)
+            && entry.file_type()?.is_dir()
+        {
+            podbag::store::composefs::unmount_shared(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releases_only_private_image_mount_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let images = workspace.path().join("run/images");
+        let image = images.join("a".repeat(64));
+        let link = images.join("b".repeat(64));
+        let outside = tempfile::tempdir().unwrap();
+        release_image_mounts(workspace.path()).unwrap();
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.with_extension("lock"), []).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        release_image_mounts(workspace.path()).unwrap();
+        assert!(!image.exists());
+        assert!(!image.with_extension("lock").exists());
+        assert!(link.is_symlink());
+        assert!(outside.path().is_dir());
+    }
 }
 
 pub fn scoped(root: &Path, cmd: Cmd) -> io::Result<i32> {

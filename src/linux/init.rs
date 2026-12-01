@@ -18,7 +18,7 @@ pub(super) fn child_main(
     status_write: OwnedFd,
     stdio: super::spawn::ContainerStdio,
     joins: &super::spawn::Joins,
-    nfs: &super::mounts::NfsMounts,
+    detached: &super::mounts::Detached,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> ! {
     let mut sync = File::from(sync_read);
@@ -36,9 +36,17 @@ pub(super) fn child_main(
     } else {
         Ok(())
     };
-    let error = match early
-        .and_then(|()| setup_and_exec(spec, rootless, status_fd, stdio.tty_socket, joins, nfs, gpu))
-    {
+    let error = match early.and_then(|()| {
+        setup_and_exec(
+            spec,
+            rootless,
+            status_fd,
+            stdio.tty_socket,
+            joins,
+            detached,
+            gpu,
+        )
+    }) {
         Err(e) => e,
         Ok(never) => match never {},
     };
@@ -83,11 +91,13 @@ fn setup_and_exec(
     status_fd: i32,
     tty_socket: Option<i32>,
     joins: &super::spawn::Joins,
-    nfs: &super::mounts::NfsMounts,
+    detached: &super::mounts::Detached,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> Result<Infallible> {
     // First, while the host's files are in view: the pod's namespaces.
     joins.enter()?;
+    // While /proc is the host's: the labels the container's command gets at execve.
+    super::lsm::set_exec_labels(&spec.security)?;
     if rootless {
         become_root().map_err(|e| {
             setup_error(
@@ -122,7 +132,7 @@ fn setup_and_exec(
         spec.network != crate::network::NetworkMode::Host,
         rootless,
         &spec.security,
-        nfs,
+        detached,
         gpu,
     )?;
     if let Some(sock) = tty_socket {
@@ -169,8 +179,9 @@ fn setup_and_exec(
         &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
         &std::fs::read_to_string("/etc/group").unwrap_or_default(),
     )?;
-    super::security::apply(&spec.security)?;
-    switch_user(&with_groups(creds.clone(), &spec.security))?;
+    let late = super::security::apply(&spec.security)?;
+    switch_user(&with_groups(creds.clone(), &spec.security))
+        .map_err(|e| super::security::after_seccomp(&spec.security, e))?;
     die_with_parent(status_fd);
     std::env::set_current_dir(workdir).map_err(workdir_error)?;
 
@@ -180,6 +191,9 @@ fn setup_and_exec(
     // Tell the parent the setup worked. The pipe closes on a successful exec.
     // SAFETY: writing one byte from a valid buffer to our own descriptor.
     unsafe { libc::write(status_fd, [0u8].as_ptr().cast(), 1) };
+    if let Some(filter) = &late {
+        super::security::install_seccomp(filter)?;
+    }
     exec(&program, &spec.command, &env)
 }
 
@@ -242,7 +256,7 @@ pub(super) fn die_with_parent(status_fd: i32) {
 
 /// Start the command like Docker does: no blocked signals, every signal at its default action.
 /// Ignored signals survive execve, and this process inherited podbag's (Rust ignores SIGPIPE).
-pub(super) fn reset_signals() {
+pub(crate) fn reset_signals() {
     // SAFETY: sa and set are initialized before use; SIG_DFL needs no handler code.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -276,7 +290,7 @@ pub(super) fn become_root() -> std::io::Result<()> {
 
 /// The user's credentials with further supplementary groups (sorted, each once), and its
 /// own group among them when the settings ask (Kubernetes runtimes do that).
-pub(super) fn with_groups(
+pub(crate) fn with_groups(
     mut c: crate::credentials::Credentials,
     security: &crate::spec::Security,
 ) -> crate::credentials::Credentials {

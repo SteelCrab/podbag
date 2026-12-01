@@ -98,6 +98,74 @@ fn closing_quits_without_a_tray() {
 }
 
 #[test]
+fn client_caption_fits_the_minimum_width_and_uses_the_system_close_policy() {
+    use podbag_ui::WindowFrame;
+
+    for hide_on_close in [false, true] {
+        let (mut h, _) = window(hide_on_close);
+        h.resize(560., 480.);
+        h.set_window_frame(WindowFrame::Client { maximized: false });
+
+        let drag = h.hitbox(shell::TITLEBAR_DRAG).unwrap();
+        assert!(drag.w > 0.);
+        let mut right = drag.right();
+        for id in [
+            podbag_desktop::views::notifications::OPEN,
+            shell::TOP_SETTINGS,
+            shell::TOP_UPDATES,
+            shell::WINDOW_MINIMIZE,
+            shell::WINDOW_MAXIMIZE,
+            shell::WINDOW_CLOSE,
+        ] {
+            let rect = h.hitbox(id).unwrap();
+            assert!(rect.x >= right && rect.right() <= 560.);
+            right = rect.right();
+        }
+        h.click_id(shell::WINDOW_MAXIMIZE);
+        assert_eq!(h.window_frame(), WindowFrame::Client { maximized: true });
+        h.click_id(shell::WINDOW_MAXIMIZE);
+        assert_eq!(h.window_frame(), WindowFrame::Client { maximized: false });
+        h.click_id(shell::TOP_UPDATES);
+        assert!(app(&h).open_sections.contains("updates"));
+        h.click_id(shell::WINDOW_CLOSE);
+        assert_eq!(h.quit_requested(), !hide_on_close);
+        if hide_on_close {
+            assert!(!h.window_visible());
+            h.reopen();
+            assert!(h.window_visible());
+        }
+    }
+}
+
+#[test]
+fn client_window_controls_work_above_a_modal() {
+    use podbag_ui::WindowFrame;
+
+    let (mut h, _) = window(true);
+    h.set_window_frame(WindowFrame::Client { maximized: false });
+    h.view_mut().app.desktop.open_pull();
+    h.repaint();
+    h.click_id(shell::WINDOW_MAXIMIZE);
+    assert_eq!(h.window_frame(), WindowFrame::Client { maximized: true });
+    assert!(app(&h).in_dialog());
+    let minimize = h.hitbox(shell::WINDOW_MINIMIZE).unwrap().center(0., 0.);
+    let hit = h.scene().hit(podbag_ui::Point::new(minimize.x, minimize.y));
+    assert_eq!(hit.map(|hit| hit.id), Some(shell::WINDOW_MINIMIZE));
+    h.tab();
+    assert!(
+        ![
+            shell::WINDOW_MINIMIZE,
+            shell::WINDOW_MAXIMIZE,
+            shell::WINDOW_CLOSE
+        ]
+        .contains(&h.focused().unwrap())
+    );
+    h.click_id(shell::WINDOW_CLOSE);
+    assert!(!h.window_visible());
+    assert!(!h.quit_requested());
+}
+
+#[test]
 fn tray_items_open_the_window_where_they_say() {
     let (mut h, _) = window(true);
     h.close_window();

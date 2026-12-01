@@ -12,11 +12,11 @@ Bạn có thể dùng dòng lệnh hoặc [Podbag Desktop](#podbag-desktop).
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · **Tiếng Việt**
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · **Tiếng Việt** · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="Video giới thiệu podbag. Các công cụ khác luôn chạy daemon; podbag chỉ chạy khi có container, và không chạy gì khi nghỉ. Các công cụ khác lưu theo lớp; podbag lưu theo tệp, mỗi tệp một lần: 902 MiB đĩa thay vì 2.970 MiB cho 8 dịch vụ Spring ở 2 bản phát hành, và 324 MiB page cache thay vì 982 MiB. Container khởi động trong 4,1 ms, nhanh hơn 18 lần so với 73,8 ms của Docker. Linux, macOS và Windows; podbag.dev." width="800">
+<img src="docs/images/intro-vi.svg" alt="Video giới thiệu podbag. Các công cụ khác luôn chạy daemon; podbag chỉ chạy khi có container, và không chạy gì khi nghỉ. Các công cụ khác lưu theo lớp; podbag lưu theo tệp, mỗi tệp một lần: 903 MiB đĩa thay vì 2.970 MiB cho 8 dịch vụ Spring ở 2 bản phát hành, và 342 MiB page cache thay vì 983 MiB. Container khởi động trong 5,9 ms, nhanh hơn 12 lần so với 73,7 ms của Docker. Dùng trong Podbag Desktop hoặc bảng điều khiển terminal (podbag tui), và học với 27 mô-đun Thực hành. Linux, macOS và Windows; podbag.dev." width="800">
 
-<sub>Phần giới thiệu này cũng có dạng video (tiếng Anh): [intro.mp4](docs/media/intro.mp4).</sub>
+<sub>Phần giới thiệu này cũng có dạng video: [intro-vi.mp4](docs/media/intro-vi.mp4).</sub>
 
 ## Mục lục
 
@@ -38,7 +38,7 @@ Bạn có thể dùng dòng lệnh hoặc [Podbag Desktop](#podbag-desktop).
 - **Runtime cho nút Kubernetes (`v0.2.0`).** Trên Linux, `podbag cri serve` cho phép kubelet chạy pod trực tiếp bằng Podbag.
 - **Di chuyển giữa các engine (`v0.2.0`).** Sao chép image, volume và container đã dừng giữa các engine tương thích với Docker. Dữ liệu nguồn được giữ nguyên.
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-vi-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-vi-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-vi-dark.svg"><img alt="Hoạt ảnh. Hai image có hầu hết các tệp giống nhau. Khi lưu theo lớp, một lớp chỉ được lưu một lần khi nó giống hệt; lớp trên của image B khác một tệp, nên spring.jar và jackson.jar được lưu lại: 8 tệp. podbag lưu mỗi tệp một lần: 6 tệp. Đo với 8 dịch vụ Spring trong 2 bản phát hành: 2.970 MiB đĩa khi lưu theo lớp (Docker), 902 MiB với podbag." src="docs/images/storage-vi-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-vi-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-vi-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-vi-dark.svg"><img alt="Hoạt ảnh. Hai image có hầu hết các tệp giống nhau. Khi lưu theo lớp, một lớp chỉ được lưu một lần khi nó giống hệt; lớp trên của image B khác một tệp, nên spring.jar và jackson.jar được lưu lại: 8 tệp. podbag lưu mỗi tệp một lần: 6 tệp. Đo với 8 dịch vụ Spring trong 2 bản phát hành: 2.970 MiB đĩa khi lưu theo lớp (Docker), 903 MiB với podbag." src="docs/images/storage-vi-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -84,6 +84,8 @@ podbag --version
 Script kiểm tra mã SHA-256 của tệp phát hành rồi cài CLI vào `/usr/local/bin`. Chạy lại script này khi cần cập nhật.
 
 Linux cần kernel 5.12 trở lên và cgroup v2. Chạy `podbag check` để biết hệ thống còn thiếu gì. Nếu dùng mạng bridge mà không có quyền root, hãy kiểm tra các gói `uidmap` và `passt`. [Yêu cầu trên Linux](docs/usage.md#requirements-on-linux)
+
+CLI cho Linux được liên kết tĩnh với musl. Tải `podbag-x86_64-linux` cho x86-64 hoặc `podbag-aarch64-linux` cho ARM64.
 
 Để cài thủ công, tải tệp phù hợp với hệ điều hành và CPU rồi đối chiếu mã kiểm tra với `SHA256SUMS`. Cấp quyền chạy bằng `chmod +x`. Trên Mac, chạy thêm `xattr -d com.apple.quarantine`. [Tải bản phát hành](https://github.com/SteelCrab/podbag/releases/latest)
 
@@ -157,25 +159,30 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Đo hiệu năng
 
-<img src="docs/images/perf.svg" alt="So sánh podbag với Docker, Podman và Kiri trên một VM Linux: container khởi động trong 4,1 ms (Docker 73,8 ms); 100 container chiếm 105 MiB (Docker 562 MiB); không có gì chạy khi không có container (Docker 203 MiB); 8 dịch vụ Spring ở 2 bản phát hành chiếm 902 MiB đĩa (Docker 2.970 MiB) và 324 MiB page cache (Docker 982 MiB)." width="800">
+<img src="docs/images/perf-vi.svg" alt="So sánh podbag với Docker, Podman và Kiri trên một VM Linux: container khởi động trong 5,9 ms (Docker 73,7 ms); 100 container chiếm 109 MiB (Docker 576 MiB); không có gì chạy khi không có container (Docker 202 MiB); 8 dịch vụ Spring ở 2 bản phát hành chiếm 903 MiB đĩa (Docker 2.970 MiB) và 342 MiB page cache (Docker 983 MiB). Với một cụm kind, các tiến trình của công cụ giữ 7,2 MiB (Docker 200 MiB)." width="800">
 
-<sub>Cùng phép so sánh dưới dạng video (tiếng Anh): [perf.mp4](docs/media/perf.mp4).</sub>
+<sub>Cùng phép so sánh dưới dạng video: [perf-vi.mp4](docs/media/perf-vi.mp4).</sub>
+
+<img src="docs/images/kind-vi.svg" alt="kind trên podbag: với cụm kind một node, các tiến trình của công cụ giữ 7,2 MiB (Docker 200 MiB); khi khởi động dùng 1.402 MiB page cache (Docker 1.841 MiB); kho chiếm 1.907 MiB (Docker 2.240 MiB)." width="800">
+
+<sub>Phép đo kind dưới dạng video: [kind-vi.mp4](docs/media/kind-vi.mp4).</sub>
 
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Thời gian khởi động container, trung vị (ms): podbag không root 4.1, podbag root 4.4, Kiri 9.1, Podman 46.4, Docker 73.8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Bộ nhớ cho 100 container (MiB): podbag root 105, Kiri 109, podbag không root 117, Podman 203, Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="Thời gian khởi động container, trung vị (ms): podbag root 5.9, Kiri 9.8, Podman 56.9, Docker 73.7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="Bộ nhớ cho 100 container (MiB): podbag root 109, Kiri 120, Podman 217, Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Đĩa cho 8 dịch vụ Spring ở 2 bản phát hành (MiB): podbag root 902, podbag không root 944, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Page cache của 16 dịch vụ Spring (MiB): podbag không root 324, podbag root 333, Kiri 960, Podman 975, Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Đĩa cho 8 dịch vụ Spring ở 2 bản phát hành (MiB): podbag root 903, Podman 1783, Kiri 2960, Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Page cache của 16 dịch vụ Spring (MiB): podbag root 342, Kiri 964, Podman 971, Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - Giá trị trung vị trên một máy ảo Linux: 4 CPU, 3.8 GiB, arm64.
-- Phiên bản: podbag 0.1.0, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
+- Phiên bản: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Tất cả số liệu và cách đo: [docs/benchmarks.md](docs/benchmarks.md) và [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (tiếng Anh).
 - Làm runtime cho một node Kubernetes trên k3s, với 30 pod: podbag có 2 tiến trình, 3,5 MiB; containerd có 63 (276 MiB) và CRI-O có 32 (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (tiếng Anh).
+- Với một cụm kind cục bộ một node: các tiến trình của podbag giữ 7,2 MiB, so với 8,4 MiB của Kiri, 18,0 MiB của Podman và 199,7 MiB của Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (tiếng Anh).
 
 ## So sánh với các công cụ khác
 

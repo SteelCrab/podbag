@@ -115,10 +115,21 @@ cat > "$work/CHANGELOG.md" <<'EOF'
 
 - An older change.
 EOF
-sh "$repo/dev/ci/release-notes.sh" v9.8.7 "$work/CHANGELOG.md" > "$work/notes"
-printf '%s\n' '### Desktop' '' '- One change.' '' '- Another change.' > "$work/want"
+GITHUB_REPOSITORY=example/podbag sh "$repo/dev/ci/release-notes.sh" v9.8.7 "$work/CHANGELOG.md" > "$work/notes"
+cat > "$work/want" <<'EOF'
+### Desktop
+
+- One change.
+
+- Another change.
+
+### Linux CLI downloads (static musl builds)
+
+- [podbag-x86_64-linux](https://github.com/example/podbag/releases/download/v9.8.7/podbag-x86_64-linux) for x86-64 (Intel or AMD)
+- [podbag-aarch64-linux](https://github.com/example/podbag/releases/download/v9.8.7/podbag-aarch64-linux) for ARM64
+EOF
 diff "$work/want" "$work/notes"
-echo 'PASS  Take the release notes from the changelog section of the tag'
+echo 'PASS  Include the changelog for the tag and link both static musl CLI builds'
 
 expect_failure "has no section for v9.8" sh "$repo/dev/ci/release-notes.sh" v9.8 "$work/CHANGELOG.md"
 echo 'PASS  Refuse a tag without a changelog section'

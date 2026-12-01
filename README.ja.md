@@ -12,11 +12,11 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-podbag.dev-2a78d6)](https://podbag.dev)
 
-[English](README.md) · [한국어](README.ko.md) · **日本語** · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md)
+[English](README.md) · [한국어](README.ko.md) · **日本語** · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag の紹介動画。ほかのエンジンはデーモンが動き続けますが、podbag はコンテナが動いている間だけ動き、休んでいるときは何も動きません。ほかのエンジンはレイヤーで、podbag はファイルで保存し、ファイルを1回だけ保存します: Spring サービス8個・2リリースで、ディスク 902 MiB（2,970 MiB の代わりに）、ページキャッシュ 324 MiB（982 MiB の代わりに）。コンテナは 4.1 ms で起動し、Docker（73.8 ms）より18倍速いです。Linux、macOS、Windows。podbag.dev。" width="800">
+<img src="docs/images/intro-ja.svg" alt="podbag の紹介動画。ほかのエンジンはデーモンが動き続けますが、podbag はコンテナが動いている間だけ動き、休んでいるときは何も動きません。ほかのエンジンはレイヤーで、podbag はファイルで保存し、ファイルを1回だけ保存します: Spring サービス8個・2リリースで、ディスク 903 MiB（2,970 MiB の代わりに）、ページキャッシュ 342 MiB（983 MiB の代わりに）。コンテナは 5.9 ms で起動し、Docker（73.7 ms）より12倍速いです。Podbag Desktop やターミナルのダッシュボード（podbag tui）で使い、27 個のトレーニングモジュールで学べます。Linux、macOS、Windows。podbag.dev。" width="800">
 
-<sub>同じ紹介を動画でも見られます（英語）: [intro.mp4](docs/media/intro.mp4).</sub>
+<sub>同じ紹介を動画でも見られます: [intro-ja.mp4](docs/media/intro-ja.mp4).</sub>
 
 ## 目次
 
@@ -38,7 +38,7 @@
 - **Kubernetes ノードのランタイム（`v0.2.0`）。** Linux で `podbag cri serve` を実行すると、kubelet が Podbag で Pod を起動できます。
 - **エンジン間の移行（`v0.2.0`）。** Docker 互換エンジン間でイメージ、ボリューム、停止中のコンテナをコピーできます。移行元のデータは保持されます。
 
-<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-ja-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-ja-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-ja-dark.svg"><img alt="アニメーション。2つのイメージは、ほとんどのファイルが同じです。レイヤー方式では、同じレイヤーだけが1回で済みます。イメージ B の上のレイヤーはファイルが1つ違うので、spring.jar と jackson.jar をもう一度保存します: 8ファイル。podbag はファイルを1回だけ保存します: 6ファイル。Spring サービス8個・2リリースの実測ディスク: レイヤー (Docker) 2,970 MiB、podbag 902 MiB。" src="docs/images/storage-ja-light.svg"></picture>
+<picture><source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/storage-ja-tall-dark.svg"><source media="(max-width: 600px)" srcset="docs/images/storage-ja-tall-light.svg"><source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-ja-dark.svg"><img alt="アニメーション。2つのイメージは、ほとんどのファイルが同じです。レイヤー方式では、同じレイヤーだけが1回で済みます。イメージ B の上のレイヤーはファイルが1つ違うので、spring.jar と jackson.jar をもう一度保存します: 8ファイル。podbag はファイルを1回だけ保存します: 6ファイル。Spring サービス8個・2リリースの実測ディスク: レイヤー (Docker) 2,970 MiB、podbag 903 MiB。" src="docs/images/storage-ja-light.svg"></picture>
 
 ## Podbag Desktop
 
@@ -84,6 +84,8 @@ podbag --version
 インストーラーはリリースファイルの SHA-256 を確認し、CLI を `/usr/local/bin` にインストールします。更新時も同じスクリプトを実行します。
 
 Linux カーネル 5.12 以降と cgroup v2 が必要です。`podbag check` で不足している項目を確認できます。一般ユーザーでブリッジネットワークを使う場合は `uidmap` と `passt` パッケージを確認してください。[Linux の要件](docs/usage.md#requirements-on-linux)
+
+Linux CLI は musl を静的にリンクしています。x86-64 では `podbag-x86_64-linux`、ARM64 では `podbag-aarch64-linux` をダウンロードします。
 
 手動でインストールする場合は、OS と CPU に合うファイルをダウンロードし、`SHA256SUMS` と照合します。`chmod +x` で実行権限を付けます。Mac では `xattr -d com.apple.quarantine` も実行します。[リリースのダウンロード](https://github.com/SteelCrab/podbag/releases/latest)
 
@@ -157,25 +159,30 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## ベンチマーク
 
-<img src="docs/images/perf.svg" alt="podbag と Docker、Podman、Kiri の比較（Linux VM 1台）: コンテナの起動 4.1 ms（Docker 73.8 ms）、コンテナ100個のメモリ 105 MiB（Docker 562 MiB）、コンテナがないときに動くものはなし（Docker 203 MiB）、Spring サービス8個・2リリースのディスク 902 MiB（Docker 2,970 MiB）、ページキャッシュ 324 MiB（Docker 982 MiB）。" width="800">
+<img src="docs/images/perf-ja.svg" alt="podbag と Docker、Podman、Kiri の比較（Linux VM 1台）: コンテナの起動 5.9 ms（Docker 73.7 ms）、コンテナ100個のメモリ 109 MiB（Docker 576 MiB）、コンテナがないときに動くものはなし（Docker 202 MiB）、Spring サービス8個・2リリースのディスク 903 MiB（Docker 2,970 MiB）、ページキャッシュ 342 MiB（Docker 983 MiB）。kind クラスターでは、エンジンのプロセスが 7.2 MiB（Docker 200 MiB）。" width="800">
 
-<sub>同じ比較を動画で（英語）: [perf.mp4](docs/media/perf.mp4).</sub>
+<sub>同じ比較を動画で: [perf-ja.mp4](docs/media/perf-ja.mp4).</sub>
+
+<img src="docs/images/kind-ja.svg" alt="podbag で kind: ノード1つの kind クラスターで、エンジンのプロセスは 7.2 MiB（Docker 200 MiB）、起動時のページキャッシュは 1,402 MiB（Docker 1,841 MiB）、ストアは 1,907 MiB（Docker 2,240 MiB）。" width="800">
+
+<sub>kind のベンチマークを動画で: [kind-ja.mp4](docs/media/kind-ja.mp4).</sub>
 
 <table>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="コンテナの起動時間（中央値、ms）: podbag rootless 4.1、podbag root 4.4、Kiri 9.1、Podman 46.4、Docker 73.8" src="docs/images/start-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="コンテナ100個のメモリ（MiB）: podbag root 105、Kiri 109、podbag rootless 117、Podman 203、Docker 562" src="docs/images/memory-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/start-dark.svg"><img alt="コンテナの起動時間（中央値、ms）: podbag root 5.9、Kiri 9.8、Podman 56.9、Docker 73.7" src="docs/images/start-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg"><img alt="コンテナ100個のメモリ（MiB）: podbag root 109、Kiri 120、Podman 217、Docker 576" src="docs/images/memory-light.svg"></picture></td>
 </tr>
 <tr>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Spring サービス8個・2リリースのディスク（MiB）: podbag root 902、podbag rootless 944、Podman 1783、Kiri 2960、Docker 2970" src="docs/images/disk-light.svg"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Spring サービス16個のページキャッシュ（MiB）: podbag rootless 324、podbag root 333、Kiri 960、Podman 975、Docker 982" src="docs/images/cache-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.svg"><img alt="Spring サービス8個・2リリースのディスク（MiB）: podbag root 903、Podman 1783、Kiri 2960、Docker 2970" src="docs/images/disk-light.svg"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/cache-dark.svg"><img alt="Spring サービス16個のページキャッシュ（MiB）: podbag root 342、Kiri 964、Podman 971、Docker 983" src="docs/images/cache-light.svg"></picture></td>
 </tr>
 </table>
 
 - Linux VM 1台で測った中央値です: 4 CPU、3.8 GiB、arm64。
-- バージョン: podbag 0.1.0、Podman 5.7.0、Docker 29.1.3、Kiri 0.2.1。
+- バージョン: podbag 0.4.1、Podman 5.7.0、Docker 29.1.3、Kiri 0.2.1。
 - すべての数値と測り方: [docs/benchmarks.md](docs/benchmarks.md)、[docs/benchmarks-msa.md](docs/benchmarks-msa.md)（英語）。
 - k3s のノードのランタイムとして pod を 30 個動かすと、podbag はプロセス 2 個で 3.5 MiB です。containerd は 63 個（276 MiB）、CRI-O は 32 個（85 MiB）です。[docs/benchmarks-k8s.md](docs/benchmarks-k8s.md)（英語）。
+- ノード1つのローカル kind クラスターでは、podbag のプロセスは 7.2 MiB です。Kiri は 8.4 MiB、Podman は 18.0 MiB、Docker は 199.7 MiB です。[docs/benchmarks-kind.md](docs/benchmarks-kind.md)（英語）。
 
 ## 他のツールとの比較
 

@@ -141,20 +141,20 @@ pub(super) fn paused(service: &ServiceRecord) -> bool {
     )
 }
 
-pub(super) fn spawn_pinned(
+pub(super) fn spawn_remote(
     engine: Engine,
-    worker: Worker,
+    workers: Vec<Worker>,
     service: &ServiceRecord,
     rollback: bool,
 ) {
     let id = service.id.clone();
     let version = service.version;
     launch(&service.id, move || {
-        poll_worker(&engine, &worker, &id, version, rollback)
+        poll_workers(&engine, &workers, &id, version, rollback)
     });
 }
 
-fn pinned_service(engine: &Engine, id: &str, version: u64) -> Option<ServiceRecord> {
+fn remote_service(engine: &Engine, id: &str, version: u64) -> Option<ServiceRecord> {
     engine.find_service(id).ok().filter(|service| {
         service.version == version && !service.removing && active(service).is_some()
     })
@@ -162,27 +162,45 @@ fn pinned_service(engine: &Engine, id: &str, version: u64) -> Option<ServiceReco
 
 /// Keep the manager's revision pending after a lost connection. Reconciliation can
 /// retry it without starting another revision or moving the service to another node.
-fn poll_worker(engine: &Engine, worker: &Worker, id: &str, version: u64, rollback: bool) {
+fn poll_workers(engine: &Engine, workers: &[Worker], id: &str, version: u64, rollback: bool) {
+    let completed = status(rollback, Stage::Completed, "");
     loop {
         let (Ok(Some(cluster)), Some(service)) =
-            (engine.cluster(), pinned_service(engine, id, version))
+            (engine.cluster(), remote_service(engine, id, version))
         else {
             forget(id);
             return;
         };
-        let result = worker.roll(&cluster, &service, rollback);
+        // A worker returns its saved status for a repeated revision. Resume from
+        // the first incomplete worker after a manager restart or lost SSH reply.
+        let mut result = Ok(status(rollback, Stage::Completed, ""));
+        for worker in workers {
+            result = worker.roll(&cluster, &service, rollback);
+            if !matches!(&result, Ok(current) if current["State"] == completed["State"]) {
+                break;
+            }
+        }
         {
             let Ok(_lock) = engine.store.lock() else {
                 forget(id);
                 return;
             };
-            let Some(mut service) = pinned_service(engine, id, version) else {
+            let Some(mut service) = remote_service(engine, id, version) else {
                 forget(id);
                 return;
             };
             let connected = result.is_ok();
             match result {
-                Ok(status) => service.update_status = Some(status),
+                Ok(mut status) => {
+                    if let Some(started) = service
+                        .update_status
+                        .as_ref()
+                        .and_then(|previous| previous.get("StartedAt"))
+                    {
+                        status["StartedAt"] = started.clone();
+                    }
+                    service.update_status = Some(status);
+                }
                 Err(error) => {
                     if let Some(status) = &mut service.update_status {
                         status["Message"] = Value::from(error.to_string());
@@ -280,9 +298,10 @@ fn state(
     Some((cluster, service))
 }
 
-/// Pinned rollouts replace missing slots in the same batches as outdated ones.
-fn pinned_pending<'a>(
+/// Worker rollouts replace missing slots in the same batches as outdated ones.
+fn worker_pending<'a>(
     engine: &Engine,
+    node: &str,
     service: &ServiceRecord,
     all: &'a [Task],
 ) -> BTreeMap<Slot, Vec<&'a Task>> {
@@ -290,6 +309,13 @@ fn pinned_pending<'a>(
         return BTreeMap::new();
     };
     let mut by_slot: BTreeMap<Slot, Vec<&Task>> = (1..=replicas)
+        .filter(|slot| {
+            service.worker_slots.is_empty()
+                || service
+                    .worker_slots
+                    .get(slot)
+                    .is_some_and(|owner| owner == node)
+        })
         .map(|number| (Slot::Replica(number), Vec::new()))
         .collect();
     for task in all.iter().filter(|task| task.service_id == service.id) {
@@ -323,7 +349,7 @@ fn step(engine: &Engine, id: &str, rollback: bool, worker: Option<&WorkerRevisio
     // Missing and extra tasks first, as reconcile does.
     let mut all = tasks::list(&engine.dirs, &cluster.node_id);
     let outdated = if worker.is_some() {
-        pinned_pending(engine, &service, &all)
+        worker_pending(engine, &cluster.node_id, &service, &all)
     } else {
         let _ = engine.reconcile_service(&mut cluster, &mut service, &all);
         all = tasks::list(&engine.dirs, &cluster.node_id);
@@ -399,7 +425,7 @@ fn finish(engine: &Engine, id: &str, rollback: bool, worker: Option<&WorkerRevis
     };
     let all = tasks::list(&engine.dirs, &cluster.node_id);
     let pending = if worker.is_some() {
-        pinned_pending(engine, &service, &all)
+        worker_pending(engine, &cluster.node_id, &service, &all)
     } else {
         outdated(engine, &service, &all)
     };

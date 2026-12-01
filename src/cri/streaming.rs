@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +32,8 @@ pub enum Request {
         cmd: Vec<String>,
         io: Io,
     },
+    /// A container with a terminal is reached through it (input, size, output as it
+    /// comes); one without reads its output from the log and takes input from its pipe.
     Attach {
         container: String,
         log: Option<String>,
@@ -39,6 +42,10 @@ pub enum Request {
         /// with `stdin_once`.
         stdin: Option<super::runtime::Stdin>,
         stdin_once: bool,
+        /// The container was created with a terminal (`tty`).
+        terminal: bool,
+        /// The container was created with input (`stdin`).
+        stdin_open: bool,
     },
     PortForward {
         sandbox: String,
@@ -186,9 +193,20 @@ impl Streaming {
                 io,
                 stdin,
                 stdin_once,
+                terminal,
+                stdin_open,
             } => {
                 let input = stdin.map(|s| (s, stdin_once));
-                attach(&writer, &streams, &container, log.as_deref(), io, input);
+                let terminal = terminal.then_some(stdin_open);
+                attach(
+                    &writer,
+                    &streams,
+                    &container,
+                    log.as_deref(),
+                    io,
+                    input,
+                    terminal,
+                );
             }
             Request::PortForward { sandbox, netns } => {
                 port_forward(&writer, &streams, &sandbox, netns.as_deref());
@@ -443,8 +461,9 @@ fn resizer(data: Receiver<Option<Vec<u8>>>, to: OwnedFd) -> std::thread::JoinHan
     })
 }
 
-/// Attach: the container's output from now on (read from its log), its input (through its
-/// input pipe, for a container without a terminal), and its terminal size.
+/// Attach. A container with a terminal (`terminal`: whether it takes input) is reached
+/// through it: see [`attach_terminal`]. One without: its output from now on (read from its
+/// log) and its input (through its input pipe).
 fn attach(
     writer: &Arc<Writer>,
     streams: &Receiver<spdy::Stream>,
@@ -452,10 +471,14 @@ fn attach(
     log: Option<&str>,
     io: Io,
     input: Option<(super::runtime::Stdin, bool)>,
+    terminal: Option<bool>,
 ) {
     let Some(mut got) = wait_for_streams(streams, &expected(io)) else {
         return;
     };
+    if let Some(stdin_open) = terminal {
+        return attach_terminal(writer, got, container, stdin_open);
+    }
     let error = got.remove("error");
     let handle = ContainerHandle::from_id(container.to_string());
     if let Some(resize) = got.remove("resize") {
@@ -537,6 +560,149 @@ fn attach(
     for s in got.values() {
         let _ = writer.close(s.id);
     }
+}
+
+/// The output chunks that may wait for a slow client before its session ends.
+const TERMINAL_QUEUE: usize = 1024;
+
+/// Attach through the container's terminal: the client's input and size changes go to a
+/// copy of its master, and its output comes raw, as it is written, from the process that
+/// holds the master. The end of the client's input ends the session (detach); the
+/// container's input stays open, even with `stdin_once`, as containerd does: a terminal
+/// has no end of input short of a hangup.
+fn attach_terminal(
+    writer: &Arc<Writer>,
+    mut got: HashMap<String, spdy::Stream>,
+    container: &str,
+    stdin_open: bool,
+) {
+    use std::os::fd::{AsFd, AsRawFd};
+    let error = got.remove("error");
+    let end = |got: &HashMap<String, spdy::Stream>, code: Result<i32, String>| {
+        if let Some(e) = &error {
+            let _ = writer.data(e.id, status(code, &[]).as_bytes());
+            let _ = writer.close(e.id);
+        }
+        for s in got.values() {
+            let _ = writer.close(s.id);
+        }
+    };
+    let (conn, master) = match ContainerHandle::from_id(container.to_string()).attach_terminal() {
+        Ok(t) => t,
+        Err(e) => return end(&got, Err(e.to_string())),
+    };
+    if let (Some(resize), Ok(master)) = (got.remove("resize"), master.try_clone()) {
+        std::thread::spawn(move || {
+            let mut pending = Vec::new();
+            while let Ok(Some(chunk)) = resize.data.recv() {
+                pending.extend_from_slice(&chunk);
+                let (found, used) = sizes(&pending);
+                pending.drain(..used);
+                for (rows, cols) in found {
+                    crate::linux::pty::set_size(master.as_raw_fd(), rows, cols);
+                }
+            }
+        });
+    }
+    // Set when the session ends: input that waits for a full terminal is given up.
+    let ended = Arc::new(AtomicBool::new(false));
+    if let (Some(stdin), Ok(master), Ok(output)) =
+        (got.remove("stdin"), master.try_clone(), conn.try_clone())
+    {
+        let ended = Arc::clone(&ended);
+        std::thread::spawn(move || {
+            let mut open = stdin_open;
+            while let Ok(Some(chunk)) = stdin.data.recv() {
+                // Without `stdin` the input is dropped; after a failed write too.
+                if open && write_input(master.as_fd(), &chunk, &ended).is_err() {
+                    open = false;
+                }
+            }
+            // The client's input ended: the session ends, the container runs on.
+            let _ = output.shutdown(Shutdown::Read);
+        });
+    }
+    let (tx, chunks) = std::sync::mpsc::sync_channel::<Vec<u8>>(TERMINAL_QUEUE);
+    if let Ok(mut from) = conn.try_clone() {
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match from.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    let out = got.get("stdout").map(|s| s.id);
+    loop {
+        match chunks.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => {
+                if let Some(id) = out
+                    && writer.data(id, &chunk).is_err()
+                {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The client went away: its streams have ended.
+                let gone = error.as_ref().is_some_and(|e| {
+                    matches!(
+                        e.data.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    )
+                });
+                if gone {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    ended.store(true, Ordering::Relaxed);
+    end(&got, Ok(0));
+    let _ = conn.shutdown(Shutdown::Both);
+    drop(master);
+}
+
+/// Write the client's input to the terminal's master. The keeper's master does not wait
+/// (`O_NONBLOCK`, shared by every copy): a full terminal is waited for here, until the
+/// session has `ended`, and the master's flags are never changed.
+fn write_input(
+    master: std::os::fd::BorrowedFd<'_>,
+    mut bytes: &[u8],
+    ended: &AtomicBool,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    while !bytes.is_empty() {
+        match rustix::io::write(master, bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::AGAIN) => {
+                let mut pfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd.
+                unsafe { libc::poll(&mut pfd, 1, 1000) };
+                // A container that does not read its input must not hold this thread
+                // (and its copies of the master and the connection) past the session.
+                if ended.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other("the session has ended"));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Port forwarding: each pair of streams (error, data) with a request ID is one connection
@@ -687,6 +853,60 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(expected(io), ["error", "stdout", "stderr"]);
+    }
+
+    #[test]
+    fn input_waits_for_a_full_terminal() {
+        use rustix::pipe::{PipeFlags, pipe_with};
+        use std::os::fd::AsFd;
+        let (r, w) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).unwrap();
+        let mut filler = 0usize;
+        loop {
+            match rustix::io::write(&w, &[b'x'; 4096]) {
+                Ok(n) => filler += n,
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let mut got = Vec::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match rustix::io::read(&r, &mut buf) {
+                    Ok(0) => return got,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(rustix::io::Errno::AGAIN) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        write_input(w.as_fd(), &[b'y'; 100_000], &AtomicBool::new(false)).unwrap();
+        drop(w);
+        let got = reader.join().unwrap();
+        assert_eq!(got.len(), filler + 100_000);
+        assert!(got[..filler].iter().all(|&b| b == b'x'));
+        assert!(got[filler..].iter().all(|&b| b == b'y'));
+    }
+
+    #[test]
+    fn input_to_a_full_terminal_stops_when_the_session_ends() {
+        use rustix::pipe::{PipeFlags, pipe_with};
+        use std::os::fd::AsFd;
+        let (_r, w) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).unwrap();
+        while rustix::io::write(&w, &[b'x'; 4096]).is_ok() {}
+        let ended = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ended);
+        let ender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert!(write_input(w.as_fd(), b"y", &ended).is_err());
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        ender.join().unwrap();
     }
 
     #[test]

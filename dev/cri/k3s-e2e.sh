@@ -1,12 +1,15 @@
 #!/bin/sh
 # End-to-end checks on the k3s + podbag cluster that dev/cri/k3s.sh started: a Deployment
 # behind a Service, logs, exec, attach, port forwarding, a Job, probes, a restart after a
-# failure and an out-of-memory kill. Runs as root, on the node.
+# failure, an out-of-memory kill and image volumes. Runs as root, on the node.
 #
 # usage: sudo dev/cri/k3s-e2e.sh K3S
 set -eu
 k3s=${1:?usage: k3s-e2e.sh K3S}
 k() { "$k3s" kubectl "$@"; }
+crictl_() {
+  crictl --config /dev/null -r unix:///run/podbag/cri.sock -i unix:///run/podbag/cri.sock "$@"
+}
 ns=pbg-e2e
 check() {
   if ! echo "$2" | grep -q -- "$3"; then
@@ -92,6 +95,30 @@ spec:
   - name: talker
     image: busybox:1.36
     command: [sh, -c, "while true; do echo tick; sleep 1; done"]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: imgvol}
+spec:
+  containers:
+  - name: reader
+    image: busybox:1.36
+    command: [sleep, "3600"]
+    volumeMounts:
+    - {name: alpine, mountPath: /img}
+    - {name: alpine, mountPath: /etc-of-image, subPath: etc}
+  volumes:
+  - {name: alpine, image: {reference: "docker.io/library/alpine:3.20", pullPolicy: IfNotPresent}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: imgvol-missing}
+spec:
+  containers:
+  - {name: reader, image: busybox:1.36, command: [sleep, "3600"],
+     volumeMounts: [{name: alpine, mountPath: /x, subPath: no-such-dir}]}
+  volumes:
+  - {name: alpine, image: {reference: "docker.io/library/alpine:3.20", pullPolicy: IfNotPresent}}
 EOF
 
 k -n $ns rollout status deploy/web --timeout=300s
@@ -122,4 +149,23 @@ done
 check "out of memory" \
   "$(k -n $ns get pod hungry -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}')" 'OOMKilled'
 check "probes keep it ready" "$(k -n $ns get pods -l app=web -o jsonpath='{.items[*].status.containerStatuses[0].ready}')" '^true true$'
+k -n $ns wait --for=condition=Ready pod/imgvol --timeout=180s
+check "image volume" "$(k -n $ns exec imgvol -- cat /img/etc/alpine-release)" '^3\.20'
+check "image volume subPath" "$(k -n $ns exec imgvol -- cat /etc-of-image/alpine-release)" '^3\.20'
+check "image volume is read-only" "$(k -n $ns exec imgvol -- sh -c 'touch /img/x 2>&1; true')" 'Read-only file system'
+check "image volume is noexec" "$(k -n $ns exec imgvol -- sh -c '/img/bin/busybox true 2>&1; echo rc=$?')" 'rc=126'
+check "image volume mount flags" "$(k -n $ns exec imgvol -- grep ' /img ' /proc/mounts)" 'ro,.*noexec'
+missing_reason() {
+  k -n $ns get pod imgvol-missing -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}'
+}
+# The reason comes after a pull and a first try: wait up to 90 s, as for "out of memory".
+i=0
+until missing_reason | grep -q CreateContainerError; do
+  i=$((i + 1)); [ $i -lt 90 ] || break; sleep 1
+done
+check "missing subPath" "$(missing_reason)" 'CreateContainerError'
+check "image of a volume is kept" "$(crictl_ rmi docker.io/library/alpine:3.20 2>&1 || true)" 'uses it'
+k -n $ns delete pod imgvol imgvol-missing --wait --timeout=120s
+check "image of a volume is free after the pod" "$(crictl_ rmi docker.io/library/alpine:3.20 2>&1 && echo removed)" 'removed'
+check "no image mount left on the host" "$(grep -c image-stage /proc/1/mountinfo || true)" '^0$'
 echo "PASS"

@@ -10,6 +10,7 @@ use super::handover::KEEPER_FD;
 use super::proto::{self, Handover, Incoming, Progress, Reply, Request};
 use crate::helper::{ShimMode, StatusChannel, StatusMessage};
 use crate::paths::Dirs;
+use crate::shim::Watchers;
 use crate::shim::control;
 use crate::shim::logbook::{LOG_FILE_LIMIT, LogWriter, Stream};
 use crate::{Error, ErrorKind};
@@ -43,6 +44,8 @@ const TERM_GRACE: Duration = Duration::from_secs(10);
 /// Exits of children nobody has claimed yet are remembered this long (a container can
 /// end before its starter has handed it over).
 const EARLY_EXIT_KEPT: Duration = Duration::from_secs(30);
+/// At most this many such exits are remembered; the oldest go first.
+const EARLY_EXITS: usize = 1024;
 /// How long a connection has to send its whole request.
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 /// The most connections that may be in the middle of a request.
@@ -73,6 +76,8 @@ struct Kept {
     /// None when the log cannot be written: the output is dropped, the container runs on.
     log: Option<LogWriter>,
     waiters: Vec<UnixStream>,
+    /// Clients attached to its terminal: each gets the terminal's output as it comes.
+    watchers: Watchers,
     /// Connections whose request was on its way when the container ended: the finisher
     /// answers them (a connection closed before the state says "exited" would tell its
     /// client that the container vanished).
@@ -183,6 +188,14 @@ pub fn keeper_main(runtime: &str) -> i32 {
         .unwrap_or(10_000);
     if let Err(e) = leave_the_caller() {
         return status.fail(os_error("start", e));
+    }
+    // An OCI runtime's `create` leaves the container's init behind; it comes here, to be
+    // reaped like the containers the starters make with CLONE_PARENT. Orphans of other
+    // descendants (a host-PID container's daemons) also come here; `reap()` takes any
+    // child, and keeps the exits nobody claims only for a while (`remember_early`).
+    // SAFETY: prctl with integer arguments has no memory preconditions.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return status.fail(os_error("start", std::io::Error::last_os_error()));
     }
     let (sig_r, sig_w) = match rustix::pipe::pipe_with(
         rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
@@ -654,7 +667,7 @@ impl Keeper {
                         &c.id,
                         c.pid,
                         c.exit,
-                        master,
+                        master.map(|m| (m, &mut c.watchers)),
                         &mut c.waiters,
                     );
                 }
@@ -809,7 +822,7 @@ impl Keeper {
             .early
             .iter()
             .position(|(pid, _, _)| *pid == h.pid)
-            .map(|at| self.early.swap_remove(at).1);
+            .map(|at| self.early.remove(at).1);
         let (second, terminal_slave) = if h.tty {
             (None, if exit.is_none() { second } else { None })
         } else {
@@ -841,6 +854,7 @@ impl Keeper {
             lock,
             log,
             waiters: Vec::new(),
+            watchers: Watchers::default(),
             late: Vec::new(),
             exit,
             drain_until: exit.map(|_| now + crate::shim::DRAIN),
@@ -966,9 +980,13 @@ impl Keeper {
         } else {
             Stream::Stderr
         };
-        if let (Some(log), Some(data)) = (c.log.as_mut(), self.buf.get(..got as usize)) {
+        let data = self.buf.get(..got as usize).unwrap_or_default();
+        if let Some(log) = c.log.as_mut() {
             // A full disk loses output, not the container or the keeper.
             let _ = log.write(stream, data);
+        }
+        if c.tty && n == 0 {
+            c.watchers.send(data);
         }
     }
 
@@ -982,6 +1000,8 @@ impl Keeper {
         if let Some(log) = kept.log.as_mut() {
             let _ = log.flush_partial();
         }
+        // Attached clients see the end now; the finisher holds no copy of them.
+        drop(std::mem::take(&mut kept.watchers));
         // Requests for it that have not come in full go along to the finisher.
         let late = self.late_requests(slot, kept.pid);
         kept.late.extend(late);
@@ -1144,14 +1164,25 @@ impl Keeper {
             } else if let Some(at) = self.dead_probes.iter().position(|p| *p == pid) {
                 self.dead_probes.swap_remove(at);
             } else {
-                // A container whose starter has not handed it over yet (or never will).
-                self.early
-                    .retain(|(_, _, at)| now.duration_since(*at) < EARLY_EXIT_KEPT);
-                if self.early.len() < 1024 {
-                    self.early.push((pid, code, now));
-                }
+                self.remember_early(pid, code, now);
             }
         }
+    }
+
+    /// A child nobody has claimed ended: a container whose starter has not handed it over
+    /// yet (or never will), or an orphan that came to this subreaper. Only a starter can
+    /// claim it, so without one it is forgotten at once; otherwise it is kept for
+    /// [`EARLY_EXIT_KEPT`], and at most [`EARLY_EXITS`] of them (the oldest go).
+    fn remember_early(&mut self, pid: u32, code: i32, now: Instant) {
+        self.early
+            .retain(|(_, _, at)| now.duration_since(*at) < EARLY_EXIT_KEPT);
+        if self.starters.is_empty() {
+            return;
+        }
+        if self.early.len() >= EARLY_EXITS {
+            self.early.remove(0);
+        }
+        self.early.push((pid, code, now));
     }
 }
 
@@ -1361,6 +1392,7 @@ mod tests {
                 .into(),
             log: None,
             waiters: Vec::new(),
+            watchers: Watchers::default(),
             late: Vec::new(),
             exit: None,
             drain_until: None,
@@ -1377,6 +1409,34 @@ mod tests {
             let mut events: [libc::epoll_event; 8] = std::mem::zeroed();
             libc::epoll_wait(keeper.epoll.as_raw_fd(), events.as_mut_ptr(), 8, 100)
         }
+    }
+
+    #[test]
+    fn exits_nobody_can_claim_do_not_pile_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = keeper(dir.path());
+        let now = Instant::now();
+        // No starter runs: an orphan's exit is nobody's.
+        k.remember_early(10, 0, now);
+        assert!(k.early.is_empty());
+        k.starters.push(Starter {
+            pid: 1,
+            conn: None,
+            handover: None,
+        });
+        for pid in 0..EARLY_EXITS as u32 + 5 {
+            k.remember_early(100 + pid, 0, now);
+        }
+        // The newest are kept, the oldest went.
+        assert_eq!(k.early.len(), EARLY_EXITS);
+        assert_eq!(k.early[0].0, 105);
+        assert_eq!(k.early.last().unwrap().0, 100 + EARLY_EXITS as u32 + 4);
+        // Old ones expire.
+        k.remember_early(7, 3, now + EARLY_EXIT_KEPT + Duration::from_secs(1));
+        assert_eq!(
+            k.early.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(),
+            [(7, 3)]
+        );
     }
 
     #[test]
@@ -1489,5 +1549,38 @@ mod tests {
         k.accept();
         assert_eq!(k.pending.iter().flatten().count(), MAX_PENDING);
         drop(many);
+    }
+
+    #[test]
+    fn a_terminals_output_reaches_an_attached_client() {
+        for tty in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut k = keeper(dir.path());
+            let (mut kept, [mut out_w, _err_w]) = container(dir.path(), "c.sock");
+            kept.tty = tty;
+            assert!(k.take_in(kept));
+            let client = UnixStream::connect(dir.path().join("c.sock")).unwrap();
+            (&client).write_all(b"{\"op\":\"attach\"}\n").unwrap();
+            k.control(0);
+            let index = k.pending.iter().position(Option::is_some).unwrap();
+            k.request(index);
+            let (body, fds) = proto::recv_with_fds(&client, 1).unwrap();
+            let answer: control::Response = serde_json::from_slice(&body).unwrap();
+            if !tty {
+                assert!(
+                    matches!(answer, control::Response::Failed { .. }),
+                    "{answer:?}"
+                );
+                assert!(fds.is_empty());
+                continue;
+            }
+            assert_eq!(answer, control::Response::Ok { ok: true });
+            assert_eq!(fds.len(), 1);
+            out_w.write_all(b"prompt$ ").unwrap();
+            k.output(0, 0);
+            let mut got = [0u8; 8];
+            std::io::Read::read_exact(&mut &client, &mut got).unwrap();
+            assert_eq!(&got, b"prompt$ ");
+        }
     }
 }

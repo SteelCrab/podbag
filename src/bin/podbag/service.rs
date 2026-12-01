@@ -34,7 +34,6 @@ pub fn service(socket: Option<PathBuf>, timeout: u64, print_units: bool, buildki
 /// until the socket closes.
 pub fn dial_stdio(socket: Option<PathBuf>) -> i32 {
     use podbag::client::{Endpoint, podbag_program};
-    use std::io::Write;
     let exe = podbag_program();
     let endpoint = match socket {
         Some(path) => Ok(Endpoint::Socket { path, own: false }),
@@ -69,7 +68,78 @@ pub fn dial_stdio(socket: Option<PathBuf>) -> i32 {
     });
     let mut out = std::io::stdout().lock();
     let mut from_socket = socket;
-    let copied = std::io::copy(&mut from_socket, &mut out);
-    let _ = out.flush();
-    i32::from(copied.is_err())
+    i32::from(relay_response(&mut from_socket, &mut out).is_err())
+}
+
+// A followed log or event stream can stay open with no new bytes for a long
+// time. Make each batch visible to the other side of the stdio pipe before
+// blocking on the next read.
+fn relay_response(
+    input: &mut impl std::io::Read,
+    output: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let read = match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        output.write_all(&buffer[..read])?;
+        output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn relay_flushes_before_waiting_on_the_open_stream() {
+        struct Input<'a> {
+            flushed: &'a Cell<bool>,
+            sent: bool,
+        }
+        impl std::io::Read for Input<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.sent {
+                    assert!(self.flushed.get());
+                    return Ok(0);
+                }
+                self.sent = true;
+                buffer[..3].copy_from_slice(b"log");
+                Ok(3)
+            }
+        }
+        struct Output<'a> {
+            flushed: &'a Cell<bool>,
+            bytes: Vec<u8>,
+        }
+        impl std::io::Write for Output<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed.set(true);
+                Ok(())
+            }
+        }
+        let flushed = Cell::new(false);
+        let mut output = Output {
+            flushed: &flushed,
+            bytes: Vec::new(),
+        };
+        relay_response(
+            &mut Input {
+                flushed: &flushed,
+                sent: false,
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output.bytes, b"log");
+    }
 }

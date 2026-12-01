@@ -114,7 +114,7 @@ pub(crate) fn spawn_with_gpu(
     let (status_read, status_write) = pipe()?;
 
     let joins = Joins::open(&spec.namespaces)?;
-    let nfs = super::mounts::prepare_nfs(rootless, &spec.mounts)?;
+    let detached = super::mounts::prepare_detached(rootless, &spec.mounts)?;
     let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP;
     if userns == UserNs::New {
         flags |= libc::CLONE_NEWUSER;
@@ -183,11 +183,11 @@ pub(crate) fn spawn_with_gpu(
             status_write,
             stdio,
             &joins,
-            &nfs,
+            &detached,
             gpu,
         );
     }
-    drop(nfs);
+    drop(detached);
     drop(joins);
 
     let pid = ret as u32;

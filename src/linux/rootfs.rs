@@ -15,13 +15,15 @@ pub(super) fn enter_rootfs(
     own_netns: bool,
     rootless: bool,
     security: &crate::spec::Security,
-    nfs: &super::mounts::NfsMounts,
+    detached: &super::mounts::Detached,
     gpu: Option<&crate::gpu::nvidia::Setup>,
 ) -> Result<()> {
     let privileged = security.privileged;
     // Mounts of the host reach the container only through a mount that asks for them:
     // then the copies of the host's mounts stay slaves (they receive, never send), as with
-    // runc's rslave. New mounts made here are private either way.
+    // runc's rslave. A Bidirectional mount is the exception: it is a peer copy taken before
+    // the container was cloned (`prepare_detached`), so it sends as well as receives. New
+    // mounts made here are private either way.
     let receive = mounts.iter().any(|m| {
         matches!(&m.source, crate::volume::MountSource::Bind { propagation, .. } if !propagation.is_private())
     });
@@ -39,7 +41,10 @@ pub(super) fn enter_rootfs(
         ),
     )?;
     let (masked, read_only) = kernel_paths(security);
-    let rootfs = mount_root(spec, rootless)?;
+    // Where SELinux is on: the file label of the container's root and of the mounts made
+    // here, as `context=` options.
+    let label = security.mount_label.as_deref();
+    let rootfs = mount_root(spec, rootless, label)?;
     if gpu.is_some() && rootfs == Path::new("/") {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -54,6 +59,12 @@ pub(super) fn enter_rootfs(
     let mount_fs = |source, target: &Path, fstype, flags, data| {
         mount_fs(rootless, source, target, fstype, flags, data)
     };
+    let labelled = |options: &str| mount_data(&crate::lsm::with_context(options, label));
+    let (dev_data, pts_data, shm_data) = (
+        labelled("mode=0755")?,
+        labelled("newinstance,ptmxmode=0666,mode=0620")?,
+        labelled("mode=1777")?,
+    );
     let make_dir = |path: &Path| make_dir(rootless, path);
 
     mount_fs(
@@ -85,7 +96,7 @@ pub(super) fn enter_rootfs(
         &at("dev"),
         "tmpfs",
         MountFlags::NOSUID,
-        Some(c"mode=0755"),
+        Some(dev_data.as_c_str()),
     )?;
 
     for dev in ["null", "zero", "full", "random", "urandom", "tty"] {
@@ -107,7 +118,7 @@ pub(super) fn enter_rootfs(
         &at("dev/pts"),
         "devpts",
         MountFlags::NOSUID | MountFlags::NOEXEC,
-        Some(c"newinstance,ptmxmode=0666,mode=0620"),
+        Some(pts_data.as_c_str()),
     )?;
     for (link, target) in [
         ("ptmx", "pts/ptmx"),
@@ -127,15 +138,34 @@ pub(super) fn enter_rootfs(
         &at("dev/shm"),
         "tmpfs",
         MountFlags::NOSUID | MountFlags::NODEV,
-        Some(c"mode=1777"),
+        Some(shm_data.as_c_str()),
     )?;
-    mount_fs(
-        "mqueue",
-        &at("dev/mqueue"),
-        "mqueue",
-        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-        None,
-    )?;
+    let mqueue_flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    let mqueue = at("dev/mqueue");
+    // A kernel may not label mqueue: then it is mounted without a context, as by runc.
+    let labelled_mqueue = match label {
+        Some(_) => {
+            make_dir(&mqueue)?;
+            let data = labelled("")?;
+            match rustix::mount::mount(
+                "mqueue",
+                &mqueue,
+                "mqueue",
+                mqueue_flags,
+                Some(data.as_c_str()),
+            ) {
+                Err(rustix::io::Errno::INVAL) => false,
+                other => {
+                    step(rootless, "mount dev/mqueue", other)?;
+                    true
+                }
+            }
+        }
+        None => false,
+    };
+    if !labelled_mqueue {
+        mount_fs("mqueue", &mqueue, "mqueue", mqueue_flags, None)?;
+    }
 
     // A new sysfs shows the container's own network devices, and needs a network namespace
     // of its own (owned by its user namespace). Without one, bind the host's.
@@ -201,11 +231,11 @@ pub(super) fn enter_rootfs(
         )?;
     }
     if let Some(gpu) = gpu {
-        super::mounts::mount_all(rootless, rootfs, &gpu.mounts, nfs)?;
+        super::mounts::mount_all(rootless, rootfs, &gpu.mounts, detached, label)?;
         gpu.run_hooks(rootfs)?;
     }
     // The container's own mounts come last, as with runc, so they may cover /dev/shm.
-    super::mounts::mount_all(rootless, rootfs, mounts, nfs)?;
+    super::mounts::mount_all(rootless, rootfs, mounts, detached, label)?;
     // Other kernel paths a caller listed.
     mask(rootless, rootfs, &masked, "")?;
     for rel in read_only
@@ -249,7 +279,7 @@ pub(super) fn enter_rootfs(
 /// The kernel paths to hide and to make read-only, relative to the root: the caller's
 /// lists, or Docker's; none for a privileged container (it sees the kernel's files as
 /// they are).
-fn kernel_paths(security: &crate::spec::Security) -> (Vec<String>, Vec<String>) {
+pub(crate) fn kernel_paths(security: &crate::spec::Security) -> (Vec<String>, Vec<String>) {
     if security.privileged {
         return (Vec::new(), Vec::new());
     }
@@ -305,8 +335,9 @@ const READ_ONLY: [&str; 5] = [
 ];
 
 /// Mount the container's root filesystem (the image overlay, or bind its directory onto
-/// itself, as pivot_root needs a mount). Returns where it is.
-fn mount_root(spec: &Rootfs, rootless: bool) -> Result<&Path> {
+/// itself, as pivot_root needs a mount). Returns where it is. The overlay gets the SELinux
+/// file label `label`, if any (a plain directory keeps its own labels).
+fn mount_root<'a>(spec: &'a Rootfs, rootless: bool, label: Option<&str>) -> Result<&'a Path> {
     let rootfs = match spec {
         Rootfs::Dir { path } => Path::new(path),
         Rootfs::Overlay {
@@ -317,6 +348,7 @@ fn mount_root(spec: &Rootfs, rootless: bool) -> Result<&Path> {
             data,
         } => {
             let options = overlay_options(lower, data.as_deref(), upper, work, rootless);
+            let options = crate::lsm::with_context(&options, label);
             let options = std::ffi::CString::new(options).map_err(|_| {
                 Error::new(
                     ErrorKind::InvalidInput,
@@ -371,19 +403,15 @@ pub(super) fn enter_files(spec: &crate::spec::ContainerSpec, rootless: bool) -> 
             MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
         ),
     )?;
-    let rootfs = mount_root(&spec.rootfs, rootless)?;
+    let rootfs = mount_root(&spec.rootfs, rootless, None)?;
     let lasting: Vec<crate::volume::Mount> = spec
         .mounts
         .iter()
         .filter(|m| !matches!(m.source, crate::volume::MountSource::Tmpfs { .. }))
-        .map(|m| crate::volume::Mount {
-            // A new volume is filled with the image's files at the first start.
-            copy_up: false,
-            ..m.clone()
-        })
+        .map(for_copy)
         .collect();
-    let nfs = super::mounts::prepare_nfs(rootless, &lasting)?;
-    super::mounts::mount_all(rootless, rootfs, &lasting, &nfs)?;
+    let detached = super::mounts::prepare_detached(rootless, &lasting)?;
+    super::mounts::mount_all(rootless, rootfs, &lasting, &detached, None)?;
     step(
         rootless,
         "enter the root filesystem",
@@ -391,6 +419,27 @@ pub(super) fn enter_files(spec: &crate::spec::ContainerSpec, rootless: bool) -> 
     )?;
     step(rootless, "make it the root", rustix::process::chroot("."))?;
     step(rootless, "enter the root", rustix::process::chdir("/"))
+}
+
+/// A mount as a file copy into a stopped container makes it. A new volume is filled with
+/// the image's files at the first start, not here. A copy needs no propagation, so a bind
+/// becomes private (a Bidirectional bind would need a shared host mount).
+fn for_copy(m: &crate::volume::Mount) -> crate::volume::Mount {
+    let source = match &m.source {
+        crate::volume::MountSource::Bind {
+            path, shallow_ro, ..
+        } => crate::volume::MountSource::Bind {
+            path: path.clone(),
+            propagation: crate::volume::Propagation::Private,
+            shallow_ro: *shallow_ro,
+        },
+        other => other.clone(),
+    };
+    crate::volume::Mount {
+        source,
+        copy_up: false,
+        ..m.clone()
+    }
 }
 
 /// For reading what a container that does not run changed: in a mount namespace of this
@@ -417,7 +466,7 @@ pub(super) fn mount_changes(
             MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
         ),
     )?;
-    mount_root(&spec.rootfs, rootless)?;
+    mount_root(&spec.rootfs, rootless, None)?;
     Ok((upper.clone(), merged.clone(), lower.clone()))
 }
 
@@ -461,6 +510,17 @@ pub(crate) fn overlay_options(
     options
 }
 
+/// overlayfs options for an image mount (a Kubernetes image volume) of an image kept as
+/// EROFS metadata over the object store. overlayfs needs two layers without an upper one,
+/// so the data-only layer is the second, as libcomposefs mounts it. It is only read.
+/// Where SELinux is on, it gets the container's file `label`, as the root overlay does.
+pub(crate) fn image_overlay_options(lower: &str, data: &str, label: Option<&str>) -> String {
+    crate::lsm::with_context(
+        &format!("lowerdir={lower}::{data},metacopy=on,redirect_dir=on"),
+        label,
+    )
+}
+
 /// `prefix` "" takes the paths outside /proc and /sys.
 fn mask(rootless: bool, root: &Path, masked: &[String], prefix: &str) -> Result<()> {
     let wanted = |p: &&String| match prefix {
@@ -502,6 +562,18 @@ fn mount_fs(
         &format!("mount {}", target_name(target)),
         rustix::mount::mount(source, target, fstype, flags, data),
     )
+}
+
+/// Mount options as the C string `mount(2)` takes.
+fn mount_data(options: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(options).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "cannot set up the container root filesystem",
+            "a mount option contains a NUL byte",
+            "check the SELinux options",
+        )
+    })
 }
 
 fn make_dir(rootless: bool, path: &Path) -> Result<()> {
@@ -606,6 +678,24 @@ mod tests {
     }
 
     #[test]
+    fn image_overlay_options_have_no_upper_layer() {
+        assert_eq!(
+            image_overlay_options("/r/images/ab", "/s/objects", None),
+            "lowerdir=/r/images/ab::/s/objects,metacopy=on,redirect_dir=on"
+        );
+        // With SELinux: the container's file label, like the root overlay.
+        assert_eq!(
+            image_overlay_options(
+                "/r/images/ab",
+                "/s/objects",
+                Some("system_u:object_r:container_file_t:s0:c1,c2")
+            ),
+            "lowerdir=/r/images/ab::/s/objects,metacopy=on,redirect_dir=on,\
+             context=\"system_u:object_r:container_file_t:s0:c1,c2\""
+        );
+    }
+
+    #[test]
     fn overlay_options_for_both_methods() {
         assert_eq!(
             overlay_options("/s/img", None, "/c/upper", "/c/work", false),
@@ -702,5 +792,43 @@ mod tests {
             std::fs::read_to_string(merged.join("b")).map_err(|e| crate::Error::io("read", &e, ""))
         });
         seen.unwrap()
+    }
+
+    #[test]
+    fn a_copy_mounts_volumes_without_propagation() {
+        use crate::volume::{Mount, MountSource, Propagation};
+        // A Bidirectional bind and a new volume, as `podbag cp` of a stopped container sees them.
+        let copied = for_copy(&Mount {
+            source: MountSource::Bind {
+                path: "/x".into(),
+                propagation: Propagation::Bidirectional,
+                shallow_ro: true,
+            },
+            target: "/data".into(),
+            read_only: true,
+            copy_up: true,
+        });
+        assert_eq!(
+            copied.source,
+            MountSource::Bind {
+                path: "/x".into(),
+                propagation: Propagation::Private,
+                shallow_ro: true
+            }
+        );
+        assert!(copied.read_only && !copied.copy_up);
+    }
+
+    #[test]
+    fn a_copy_keeps_image_mounts() {
+        // An image mount needs no propagation: a copy mounts it as the start does.
+        let image = crate::volume::ImageView {
+            digest: "sha256:ab".into(),
+            lower: "/s/images/ab".into(),
+            data: Some("/s/objects".into()),
+            stage: "/c/image-stage".into(),
+        }
+        .mount("/img", "data");
+        assert_eq!(for_copy(&image), image);
     }
 }

@@ -293,3 +293,57 @@ pub fn stdout(o: &Output) -> String {
 pub fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
+
+/// Run `cmd` with a new terminal of `rows` x `cols` as its controlling terminal, like a
+/// user's shell does. The terminal's other side, to type and read.
+#[cfg(target_os = "linux")]
+pub fn on_terminal(mut cmd: Command, rows: u16, cols: u16) -> (std::process::Child, std::fs::File) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (master, slave) = podbag::linux::pty::open(None).unwrap();
+    podbag::linux::pty::set_size(master.as_raw_fd(), rows, cols);
+    let slave = std::fs::File::from(slave);
+    cmd.stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY, 0);
+            Ok(())
+        });
+    }
+    (cmd.spawn().unwrap(), std::fs::File::from(master))
+}
+
+/// Read the terminal until `needle` appears. Returns everything read.
+#[cfg(target_os = "linux")]
+pub fn read_until(term: &mut std::fs::File, needle: &str, timeout: std::time::Duration) -> String {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut seen = String::new();
+    while !seen.contains(needle) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "no {needle:?} on the terminal; got {seen:?}"
+        );
+        let mut pfd = libc::pollfd {
+            fd: term.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32) } <= 0 {
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        match term.read(&mut buf) {
+            Ok(n) if n > 0 => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => panic!("terminal closed before {needle:?}; got {seen:?}"),
+        }
+    }
+    seen
+}

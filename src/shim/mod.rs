@@ -11,11 +11,15 @@ mod net;
 mod proxy;
 #[cfg(target_os = "linux")]
 mod supervise;
+#[cfg(target_os = "linux")]
+mod watchers;
 
 use crate::helper::StatusChannel;
 use crate::{paths, state};
 #[cfg(target_os = "linux")]
 pub(crate) use supervise::{DRAIN, finish, handle_request};
+#[cfg(target_os = "linux")]
+pub(crate) use watchers::Watchers;
 
 /// Run the shim for container `id`. `mode` says whether it serves an attached caller
 /// (`None`: what the container was created with). With `keep_on_failure` a failed start

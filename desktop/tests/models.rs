@@ -209,7 +209,7 @@ fn models_show_in_every_language() {
     let calls = Calls::default();
     let mut h = window(ModelOptions::default(), &calls, true);
     h.click_id(START);
-    for lang in ["ko", "ja", "zh-CN", "es", "vi", "fil"] {
+    for lang in ["ko", "ja", "zh-CN", "es", "vi", "fil", "ru"] {
         h.view_mut().app.set_language(lang);
         h.repaint();
         let title = app(&h).t("nav.models");

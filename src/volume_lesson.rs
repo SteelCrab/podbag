@@ -146,6 +146,7 @@ impl Module {
                     "es" => "es/",
                     "fil" => "fil/",
                     "vi" => "vi/",
+                    "ru" => "ru/",
                     _ => "",
                 },
             ),
@@ -522,6 +523,10 @@ mod tests {
             "zh-CN/blog/cli-tui-volumes/"
         );
         assert_eq!(path(Module::Volumes, "es_ES"), "es/blog/cli-tui-volumes/");
+        assert_eq!(
+            path(Module::Volumes, "ru_RU.UTF-8"),
+            "ru/blog/cli-tui-volumes/"
+        );
         assert!(Module::Tui.guide_url("en").is_none());
     }
 

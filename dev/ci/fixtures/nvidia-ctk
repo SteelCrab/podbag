@@ -2,6 +2,7 @@
 # Simulate the device inventory when the runner has no physical NVIDIA GPU.
 import json
 import os
+import stat
 import sys
 
 if sys.argv[1:] == ["--version"]:
@@ -29,6 +30,8 @@ def hook(command, *arguments):
 
 def device(name, number):
     node = {"path": f"/dev/nvidia{number}", "major": 195, "minor": number}
+    info = os.stat(node["path"])
+    node.update(fileMode=stat.S_IMODE(info.st_mode), uid=info.st_uid, gid=info.st_gid)
     return {"name": name, "containerEdits": {"deviceNodes": [node]}}
 
 
@@ -39,6 +42,10 @@ plan = {
         "env": ["NVIDIA_VISIBLE_DEVICES=void", f"NVIDIA_CTK_LIBCUDA_DIR={directory}"],
         "deviceNodes": [{"path": "/dev/nvidiactl"}],
         "mounts": [{
+            "hostPath": "/dev/null",
+            "containerPath": "/var/run/nvidia-container-devices/void",
+            "options": ["ro", "nosuid", "nodev", "bind"],
+        }, {
             "hostPath": source,
             "containerPath": source,
             "options": ["ro", "nosuid", "nodev", "rbind", "rprivate"],

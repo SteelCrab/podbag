@@ -72,6 +72,13 @@ fn the_distribution_holds_the_engine_and_wsl_conf() {
         let mut e = entry.unwrap();
         let path = e.path().unwrap().to_string_lossy().into_owned();
         let mode = e.header().mode().unwrap();
+        if path == "bin/mount" {
+            assert!(e.header().entry_type().is_symlink());
+            assert_eq!(
+                e.link_name().unwrap().unwrap(),
+                std::path::Path::new(ENGINE)
+            );
+        }
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut e, &mut data).unwrap();
         seen.insert(path, (mode, data));
@@ -82,6 +89,7 @@ fn the_distribution_holds_the_engine_and_wsl_conf() {
         "the engine"
     );
     assert_eq!(seen["tmp"].0, 0o1777);
+    assert!(seen.contains_key("bin/mount"));
     let conf = String::from_utf8(seen["etc/wsl.conf"].1.clone()).unwrap();
     assert!(conf.contains("systemd = false") && conf.contains("default = root"));
     let release = String::from_utf8(seen["etc/os-release"].1.clone()).unwrap();

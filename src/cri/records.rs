@@ -31,6 +31,12 @@ pub struct Sandbox {
     pub cni_file: Option<String>,
     pub cni_result: Option<serde_json::Value>,
     pub ips: Vec<String>,
+    /// The SELinux level (`s0:c1,c2`) of the pod's containers, where SELinux is on. Pods
+    /// made by an older podbag have none: their containers stay unlabelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selinux_level: Option<String>,
+    /// The RuntimeClass handler; "" is podbag's default.
+    pub runtime_handler: String,
 }
 
 /// A container's record. Its state is podbag's container state.

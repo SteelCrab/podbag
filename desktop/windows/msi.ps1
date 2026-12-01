@@ -84,3 +84,62 @@ function Assert-PeMachine([string]$Path, [string]$Arch) {
         $stream.Dispose()
     }
 }
+
+# Convert an address from the import directory into a file offset using the PE sections.
+function Get-PeFileOffset([uint32]$Address, [object[]]$Sections) {
+    foreach ($section in $Sections) {
+        if ($Address -ge $section.Address -and ($Address - $section.Address) -lt $section.RawSize) {
+            return $section.RawOffset + ($Address - $section.Address)
+        }
+    }
+    throw "PE address $Address does not belong to a file-backed section"
+}
+
+# The Windows loader must be able to start the program without a separately installed VC runtime.
+function Assert-NoDynamicMsvcCrt([string]$Path) {
+    $stream = [IO.File]::OpenRead((Resolve-Path $Path).Path)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $stream.Position = 0x3c
+        $stream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "$Path is not a PE file" }
+        $stream.Position += 2 # Machine
+        $sectionCount = $reader.ReadUInt16()
+        $stream.Position += 12 # Timestamp and symbol table
+        $optionalSize = $reader.ReadUInt16()
+        $stream.Position += 2 # Characteristics
+        $optionalStart = $stream.Position
+        if ($reader.ReadUInt16() -ne 0x20b -or $optionalSize -lt 128) { throw "$Path is not a 64-bit PE image" }
+        $stream.Position = $optionalStart + 120 # PE32+ import data directory
+        $importAddress = $reader.ReadUInt32()
+        $importSize = $reader.ReadUInt32()
+        if ($importAddress -eq 0) { return }
+        $stream.Position = $optionalStart + $optionalSize
+        $sections = @(
+            for ($i = 0; $i -lt $sectionCount; $i++) {
+                $stream.Position += 12 # Name and virtual size
+                [pscustomobject]@{
+                    Address = $reader.ReadUInt32()
+                    RawSize = $reader.ReadUInt32()
+                    RawOffset = $reader.ReadUInt32()
+                }
+                $stream.Position += 16 # Remaining section fields
+            }
+        )
+        $imports = Get-PeFileOffset $importAddress $sections
+        for ($offset = 0; $offset + 20 -le $importSize; $offset += 20) {
+            $stream.Position = $imports + $offset + 12 # Name address in the import descriptor
+            $nameAddress = $reader.ReadUInt32()
+            if ($nameAddress -eq 0) { break }
+            $stream.Position = Get-PeFileOffset $nameAddress $sections
+            $bytes = [Collections.Generic.List[byte]]::new()
+            while (($byte = $reader.ReadByte()) -ne 0) { $bytes.Add($byte) }
+            $name = [Text.Encoding]::ASCII.GetString($bytes.ToArray())
+            if ($name -match '^(vcruntime|msvcp|msvcr|concrt|vccorlib)[0-9].*\.dll$') {
+                throw "$Path imports $name and needs a separately installed Visual C++ runtime"
+            }
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}

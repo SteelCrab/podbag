@@ -5,6 +5,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 ## Contents
 
 - [Commands](#commands)
+- [Coding task sandboxes](#coding-task-sandboxes)
 - [How containers run](#how-containers-run)
   - [Forward container logs](#forward-container-logs)
   - [No daemon](#no-daemon)
@@ -156,6 +157,44 @@ podbag tutorial status                       # the volume and HTTP tutorial
 podbag system docker use                     # point the docker command at podbag
 podbag upgrade                               # install the latest release
 ```
+
+## Coding task sandboxes
+
+`podbag sandbox` runs commands in a normal Podbag container with its own copy of a
+workspace. Create one sandbox per task. Give each sandbox a different name to run
+tasks concurrently.
+
+```sh
+podbag sandbox create --name agent-tests --image node:22 --workspace .
+podbag sandbox exec agent-tests -- npm test
+podbag sandbox stop agent-tests
+podbag sandbox export agent-tests > agent-tests.tar
+podbag sandbox rm agent-tests
+```
+
+- Ask a local coding agent, such as Codex, to use `podbag sandbox exec agent-tests --`
+  for test commands. Each command starts in `/workspace`. Output streams to stdout and
+  stderr, and Podbag returns the command's exit code. Use `--interactive` to pass stdin.
+- Prepare the dependencies in the image if tests need them. The image needs `/bin/sh`
+  and `sleep`. Podbag can pull the image during creation. The running sandbox has no
+  network unless you create it with `--network`, which grants access through the
+  Podbag bridge.
+- The workspace is copied with its hidden files. Choose the directory deliberately
+  and keep secrets outside it. Symbolic links are copied as links. The sandbox gets
+  no host directory mounts, host environment variables, or host credential sockets.
+- The default limits are one CPU, 1 GiB of memory, and 256 processes and threads.
+  Adjust them with `--cpus`, `--memory`, and `--pids-limit`. The Linux engine needs
+  cgroup v2 with the controllers available, including user delegation for rootless
+  operation. The sandbox drops all capabilities and blocks gaining privileges.
+- Stopping a sandbox keeps its files. Use `sandbox start` to resume it. Export after
+  stopping to capture a stable copy. Inspect the archive before extracting the
+  `workspace/` directory to a separate location. Removing the sandbox discards its
+  private files without changing the source directory or the export. Use `rm --force`
+  to stop and remove a running sandbox.
+- The engine runs directly on Linux and inside the Podbag Linux VM on macOS. A Mac
+  source directory must be shared with the VM so the CLI can read it for the copy.
+  Each sandbox shares the Linux kernel with the engine and its other containers.
+  Use a dedicated VM for code that requires a stronger isolation boundary.
 
 ## How containers run
 
@@ -1563,8 +1602,8 @@ podbag lab remove container-network
 - Open shell opens a terminal window: Terminal on macOS, the first terminal found on
   Linux, a console window on Windows.
 - Light and dark themes follow the system. Settings can change the theme.
-- Languages: English, 한국어, 日本語, 简体中文, Filipino, Español and Tiếng Việt. The app
-  follows the system language. Settings can change it.
+- Languages: English, 한국어, 日本語, 简体中文, Filipino, Español, Tiếng Việt and Русский.
+  The app follows the system language. Settings can change it.
 
 #### Local development cluster
 
@@ -2043,8 +2082,12 @@ docker service scale jobs=6
 - Jobs (`replicated-job`, `global-job`), worker failover, multiple
   managers, `--autolock`, secret drivers and templating.
 - Worker services use node-local networking. Cross-host overlay networking, ingress
-  publishing, custom networks, mounts, secrets, configs, streaming logs and rolling
-  updates are unavailable for those services.
+  publishing, custom networks, mounts, secrets, configs and streaming logs are unavailable
+  for those services.
+- Worker rollouts keep the same replica assignments and replica count. They update
+  one worker at a time in stop-first order and pause on the first failed task. Use a
+  separate update to scale the service. The manager can resume a pending revision
+  after an SSH worker reconnects.
 - Restart delays and windows: podbag's own restart timing applies.
 - Registry logins sent with `--with-registry-auth`: tasks pull with podbag's own
   credentials.
@@ -2094,28 +2137,137 @@ sudo k3s server --container-runtime-endpoint unix:///run/podbag/cri.sock
 - Images are podbag's images: `podbag images` lists what the node pulled.
 - Logs go where the kubelet says, in its format, so `kubectl logs` works.
 
+### Runtime handlers
+
+- A RuntimeClass names a runtime handler. podbag's handler `""` is the default.
+- `--runtime-handlers <file>` adds handlers from a JSON file.
+- A `podbag` handler is podbag under another name.
+- An `oci` handler runs the containers with an OCI runtime such as runc or crun: `path`
+  (absolute), and `root` (default `/run/podbag/oci/<name>`) and `args` if needed.
+- podbag still makes the pod, its network, the images and the logs. The runtime makes
+  the container's processes, from a bundle in the container's folder.
+- The keeper is the parent of each container's first process. No runtime process stays.
+- A pod with an unknown handler fails to start: `no runtime handler "<name>"`.
+- An `oci` handler's containers get the same security settings in the bundle: the
+  seccomp profile (podbag's default, a `Localhost` profile, or none), the AppArmor profile
+  (`process.apparmorProfile`) and the SELinux labels (`process.selinuxLabel`,
+  `linux.mountLabel`). podbag relabels volumes before the runtime starts.
+- A `Bidirectional` mount reaches the runtime as `rshared`, with `rootfsPropagation`
+  `rshared`, as with containerd. Its host path must be on a shared mount.
+- An image volume is mounted read-only and noexec on the host, in the bundle, and the
+  runtime binds it into the container.
+- `kubectl attach -it` reaches the terminal of an `oci` handler's container too.
+- runsc (gVisor) is not tested. Each container is a sandbox of its own: one-container pods
+  only, and no `kubectl port-forward`.
+
+```sh
+sudo tee /etc/podbag/runtime-handlers.json <<'EOF'
+{"handlers": [
+  {"name": "runc", "kind": "oci", "path": "/usr/sbin/runc"},
+  {"name": "crun", "kind": "oci", "path": "/usr/bin/crun"},
+  {"name": "fast", "kind": "podbag"}
+]}
+EOF
+sudo podbag cri serve --runtime-handlers /etc/podbag/runtime-handlers.json ...
+```
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: runc}
+handler: runc
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: web}
+spec:
+  runtimeClassName: runc
+  containers:
+  - name: web
+    image: docker.io/library/nginx
+```
+
 ### What works
 
 - Pods and containers: create, start, stop, remove, status and lists, with filters.
 - `kubectl logs`, `exec`, `attach` and `port-forward` (over SPDY, as the kubelet sends them).
+- `kubectl attach -it` and `kubectl run -it` reach a container's terminal (`tty: true`):
+  the input, size changes, and the output as it comes.
+- Leaving an attach keeps the container running. A new attach reaches the same terminal.
+- With a terminal, `stdinOnce` does not end the container's input. A terminal has no end
+  of input. containerd does the same.
+- Output written before the attach does not show. `kubectl logs` has it.
 - Probes: exec probes (ExecSync, with a timeout), and HTTP and TCP probes.
 - Resources: CPU, memory, swap, cpusets, huge pages, and live updates of them.
 - The reason `OOMKilled` when a container ran out of memory.
 - Statistics of containers and pods, from their cgroups (`crictl stats`, `crictl statsp`).
 - Security: users and groups, a read-only root, privileged containers, capabilities,
-  `allowPrivilegeEscalation: false`, the default seccomp filter, masked and read-only
+  `allowPrivilegeEscalation: false`, seccomp profiles (see below), masked and read-only
   paths, kernel settings (sysctls), devices.
-- Mounts, with host-to-container propagation.
+- Mounts, with host-to-container and bidirectional propagation.
+- A `Bidirectional` mount needs a host path on a shared mount (`findmnt -o PROPAGATION`).
+  The kubelet's folder is shared. podbag does not change the host's mounts.
+- A mount that a container makes below a `Bidirectional` mount stays on the host after the
+  container stops, as with runc.
+- Image volumes (`volumes[].image`), with or without `subPath`. They are read-only and
+  noexec.
+- An image that an image volume uses stays until its container is removed.
 - Container events (GetContainerEvents).
+- RuntimeClasses: podbag under other names, and OCI runtimes such as runc and crun.
+
+### Security profiles
+
+- `RuntimeDefault` seccomp is podbag's default filter. No profile means no filter, as with
+  containerd.
+- A `Localhost` seccomp profile is a JSON file on the node, in the OCI or the Docker
+  format. podbag reads it when it creates the container.
+- The rules apply to the node's CPU type. Calls of other CPU types (32-bit calls on
+  x86_64) fail with `ENOSYS`.
+- Unknown system call names are skipped, as with runc.
+- A rule without argument conditions wins over the rules with conditions for the same
+  call, as with runc and crun.
+- `errnoRet` values above 4095 are refused.
+- In a profile that denies by default, calls newer than the newest call it names fail
+  with `ENOSYS`, as with runc.
+- With `allowPrivilegeEscalation: false`, the profile starts just before the command.
+  Without it, it starts before podbag switches to the container user, as with runc. Then
+  the profile must allow `setgroups`, `setresgid` and `setresuid` too.
+- Commands that `kubectl exec` starts get the same profile.
+- Where AppArmor is on, a container runs under `podbag-default` when it asks for
+  `RuntimeDefault` or for nothing. The profile is like Docker's `docker-default`.
+- podbag loads `podbag-default` with `apparmor_parser` when `podbag cri serve` creates its
+  first container.
+- `podbag-default` takes signals from podbag, and from runc and crun: an `oci` handler
+  stops a container with the runtime's `kill`.
+- A `Localhost` AppArmor profile must be loaded on the node already.
+- Privileged containers run without AppArmor, unless they name a `Localhost` profile.
+- Where AppArmor is off, or `apparmor_parser` is not installed, a container that asks for
+  no profile runs without it. A container that asks for `RuntimeDefault` or a `Localhost`
+  profile is refused, as with containerd.
+- Where SELinux is on, a container runs as `system_u:system_r:container_t:s0:cX,cY`.
+- Each pod gets its own random pair of categories (`cX,cY`). Its containers share it.
+- `seLinuxOptions` change the user, the role, the type and the level.
+- The container's root filesystem, `/dev`, `/dev/pts`, `/dev/mqueue` and the pod's
+  `/dev/shm` get the file label `system_u:object_r:container_file_t` with the same level.
+- The image's files get the label `container_ro_file_t`: containers may read them, as
+  with containerd and Podman.
+- It needs the container-selinux policy.
+- Volumes that the kubelet asks to relabel get the container's file label, with every
+  file in them.
+- Other host paths keep the host's labels, `Bidirectional` ones too, as with containerd.
+- Image volumes from composefs images get the container's file label, like the root
+  filesystem. The files of their images get `container_ro_file_t`.
+- System folders such as `/`, `/etc`, `/usr` and `/var/lib` are never relabeled: such a
+  mount is refused.
+- Where SELinux is off, the labels are ignored, as with containerd.
 
 ### What does not work
 
 - User namespaces for pods (`hostUsers: false`).
-- SELinux labels, AppArmor profiles, and seccomp profiles from files (`Localhost`).
-- Mounts that propagate from the container back to the host (`Bidirectional`).
-- Image volumes, checkpoints, runtime classes other than the default one.
-- Input to a container that has a terminal, through `kubectl attach`. Input works without
-  a terminal (`stdin: true`, `tty: false`).
+- seccomp profiles that need a seccomp agent (`SCMP_ACT_NOTIFY`), and the `OCI` seccomp
+  profile type.
+- Checkpoints.
+- Recursive read-only mounts and user namespaces with an OCI runtime.
 
 ## macOS
 
@@ -2243,7 +2395,12 @@ The synchronizer ignores its recovery and temporary files.
 
 ### Resources
 
-- Memory: 2 GiB. CPUs: the Mac's, up to 8. Idle power-off: 60 seconds.
+- The default CPU count is half of the Mac's logical CPUs, rounded down, with a minimum
+  of 1 and a maximum of 16. The default memory is a quarter of the Mac's memory, rounded
+  down to 256 MiB steps, with a minimum of 1 GiB and a maximum of 16 GiB. The defaults
+  also respect the Mac's memory limit below and the upper limits of Apple's virtualization
+  framework. For example, a Mac with 10 logical CPUs and 24 GiB gets 5 CPUs and 6 GiB.
+  Idle power-off: 60 seconds.
 - `podbag vm set` changes them and saves them in `~/.podbag/vm.json`:
 
 ```sh
@@ -2320,6 +2477,9 @@ docker buildx build --load -t app .
 - The first command imports the distribution into `%LOCALAPPDATA%\podbag\wsl`, with the
   engine that `podbag.exe` carries.
 - A newer `podbag.exe` updates the engine there. Images, containers and volumes stay.
+- After upgrading from a version without the drive-mount helper, run
+  `podbag vm restart` if the Windows drives are still missing. This stops its containers
+  and lets WSL mount the drives with the new helper.
 
 ### How it works
 

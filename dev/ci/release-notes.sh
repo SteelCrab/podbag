@@ -1,5 +1,5 @@
 #!/bin/sh
-# Print a release's section of the changelog, without its heading.
+# Print a release's changelog section followed by its Linux CLI downloads.
 #   dev/ci/release-notes.sh vX.Y.Z [CHANGELOG.md]
 # The section starts at "## vX.Y.Z" and ends at the next "## " heading.
 set -eu
@@ -19,3 +19,12 @@ if [ -z "$notes" ]; then
   exit 1
 fi
 printf '%s\n' "$notes"
+
+downloads="https://github.com/${GITHUB_REPOSITORY:-SteelCrab/podbag}/releases/download/$tag"
+cat <<EOF
+
+### Linux CLI downloads (static musl builds)
+
+- [podbag-x86_64-linux]($downloads/podbag-x86_64-linux) for x86-64 (Intel or AMD)
+- [podbag-aarch64-linux]($downloads/podbag-aarch64-linux) for ARM64
+EOF

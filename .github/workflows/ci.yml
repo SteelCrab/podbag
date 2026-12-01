@@ -117,6 +117,9 @@ jobs:
       - name: Store tests
         timeout-minutes: 30
         run: cargo test --test store --test image_mount
+      - name: Coding task sandbox tests
+        timeout-minutes: 5
+        run: cargo test --locked --test agent_sandboxes
       - name: Exercise NVIDIA device selection and driver hooks
         if: matrix.mode == 'root'
         timeout-minutes: 5
@@ -249,9 +252,17 @@ jobs:
         run: cargo test --test wsl --bin podbag
       - name: Build
         shell: pwsh
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.arch }}-pc-windows-msvc
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $env:PODBAG_LINUX_BIN = Join-Path $PWD "linux\podbag"
           cargo build --release --features embed-linux
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force target/release | Out-Null
+          Copy-Item "target/$env:CARGO_BUILD_TARGET/release/podbag.exe" target/release/podbag.exe
+          . ./desktop/windows/msi.ps1
+          Assert-NoDynamicMsvcCrt target/release/podbag.exe
           ./target/release/podbag.exe --version
       - uses: actions/upload-artifact@v7
         with:
@@ -263,10 +274,15 @@ jobs:
       # The installer carries the engine built above, as target/windows-engine/podbag.exe.
       - name: Build Windows desktop
         shell: pwsh
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.arch }}-pc-windows-msvc
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           New-Item -ItemType Directory -Force target/windows-engine | Out-Null
           Copy-Item target/release/podbag.exe target/windows-engine/podbag.exe
           cargo build --locked --release -p podbag-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "target/$env:CARGO_BUILD_TARGET/release/podbag-desktop.exe" target/release/podbag-desktop.exe
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x

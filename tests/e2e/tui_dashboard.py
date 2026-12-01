@@ -19,10 +19,10 @@ def check_translations():
     labels = json.loads((repo / "src/bin/podbag/tui/labels.json").read_text())
     # The tutorial navigation and empty-state wording differ between the interfaces.
     interface_copy = {"empty.containers.text", "nav.tutorials", "tutorial.empty"}
-    for index, language in enumerate(("en", "ko", "ja", "zh-CN", "fil", "es", "vi")):
+    for index, language in enumerate(("en", "ko", "ja", "zh-CN", "fil", "es", "vi", "ru")):
         desktop = json.loads((repo / "desktop-core/i18n" / (language + ".json")).read_text())
         for key, translations in labels.items():
-            assert len(translations) == 7 and translations[index], (language, key)
+            assert len(translations) == 8 and translations[index], (language, key)
             if key in desktop and key not in interface_copy:
                 assert translations[index] == desktop[key], (language, key)
 

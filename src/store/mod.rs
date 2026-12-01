@@ -167,6 +167,9 @@ impl Artifact {
 /// Next to an image that EROFS cannot hold: the reason. The image uses its hard-link tree.
 const REFUSED: &str = "rootfs.erofs.refused";
 
+/// Next to an image whose files got their SELinux label: what they were labelled for.
+const LABELLED: &str = "selinux-labelled";
+
 /// Where a container's lower layer comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageRoot {
@@ -554,6 +557,7 @@ impl Store {
 
     /// Write `kind` into `dir` under a temporary name, then rename it into place. When
     /// another process finished first (a directory cannot replace one), theirs stays.
+    /// The SELinux marker goes before the rename: new files need the label again.
     fn place(&self, dir: &Path, kind: Artifact, tree: &tree::Tree, created: u64) -> Result<()> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dest = dir.join(kind.name());
@@ -567,6 +571,7 @@ impl Store {
             .write_artifact(kind, tree, &tmp, created)
             // The artifact (and the copies its tree made) reach the disk before its name.
             .and_then(|()| self.objects.sync())
+            .and_then(|()| forget_labels(dir))
             .and_then(|()| match std::fs::rename(&tmp, &dest) {
                 Ok(()) => Ok(()),
                 Err(_) if dest.exists() => Ok(()),
@@ -1836,6 +1841,7 @@ impl Store {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(&mark, e)),
             _ => {}
         }
+        forget_labels(&dir)?;
         let mut doomed = Vec::new();
         for artifact in [Artifact::Erofs, Artifact::Tree] {
             let path = dir.join(artifact.name());
@@ -2130,6 +2136,75 @@ impl Store {
         Ok(index)
     }
 
+    /// Run `label` on every path a container of image `digest` reads from the store: the
+    /// object files of its layers (and their folders) under composefs, else its hard-link
+    /// tree. A marker next to the image remembers `key`, the objects' generation and the
+    /// artifact: while they stay the same, a later call does nothing. Building or removing
+    /// an artifact removes the marker. Returns whether it labelled. Call it under the
+    /// shared lock, after `image_root`.
+    #[cfg(unix)]
+    pub fn label_image_files(
+        &self,
+        digest: &str,
+        key: &str,
+        mut label: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<bool> {
+        let artifact = self.artifact(digest);
+        let built = self.image_dir(digest).join(artifact.name());
+        let stamp = format!(
+            "{key}\n{}\n{}\n",
+            self.objects.cold_generation(),
+            artifact.name()
+        );
+        let marker = self.image_dir(digest).join(LABELLED);
+        if std::fs::read_to_string(&marker).is_ok_and(|m| m == stamp) {
+            return Ok(false);
+        }
+        match artifact {
+            Artifact::Erofs => {
+                let mut folders = HashSet::new();
+                label(&self.objects_dir())?;
+                for id in &self.read_record(digest)?.diff_ids {
+                    for e in self.read_layer_index(id)?.entries {
+                        let EntryKind::File { object, .. } = e.kind else {
+                            continue;
+                        };
+                        let variant = e.mtime.map(|t| ObjectStore::variant_key(&object, t));
+                        for key in std::iter::once(object).chain(variant) {
+                            let path = self.objects.path(&key);
+                            if !path.exists() {
+                                continue; // no copy with this time, or compressed
+                            }
+                            if let Some(dir) = path.parent()
+                                && folders.insert(dir.to_path_buf())
+                            {
+                                label(dir)?;
+                            }
+                            label(&path)?;
+                        }
+                    }
+                }
+            }
+            Artifact::Tree => {
+                // Its files are hard links to the objects: those get the label too.
+                let mut folders = vec![built];
+                label(&folders[0])?;
+                while let Some(dir) = folders.pop() {
+                    for entry in std::fs::read_dir(&dir).map_err(|e| io_error(&dir, e))? {
+                        let entry = entry.map_err(|e| io_error(&dir, e))?;
+                        let path = entry.path();
+                        label(&path)?;
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            folders.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::write(&marker, stamp).map_err(|e| io_error(&marker, e))?;
+        Ok(true)
+    }
+
     fn read_record(&self, digest: &str) -> Result<ImageRecord> {
         read_json(&self.image_dir(digest).join("image.json"))
     }
@@ -2284,20 +2359,36 @@ impl Drop for Lock {
     }
 }
 
-/// Mount the image of a container's root filesystem again when its mount is gone: image
-/// mounts live in the runtime directory, which a reboot empties. Only composefs images
-/// have one (root mode); a tree needs nothing.
+/// Mount the images of a container again when their mounts are gone: image mounts live
+/// in the runtime directory, which a reboot empties. Its root filesystem and each of its
+/// image mounts (Kubernetes image volumes) may have one. Only composefs images have one
+/// (root mode); a tree needs nothing.
 #[cfg(target_os = "linux")]
-pub fn ensure_image_mount(dirs: &Dirs, rootfs: &crate::spec::Rootfs) -> Result<()> {
-    let crate::spec::Rootfs::Overlay {
+pub fn ensure_image_mounts(dirs: &Dirs, spec: &crate::spec::ContainerSpec) -> Result<()> {
+    if let crate::spec::Rootfs::Overlay {
         lower,
         data: Some(_),
         ..
-    } = rootfs
-    else {
-        return Ok(());
-    };
-    let lower = Path::new(lower);
+    } = &spec.rootfs
+    {
+        ensure_lower(dirs, Path::new(lower))?;
+    }
+    for m in &spec.mounts {
+        if let crate::volume::MountSource::Image {
+            lower,
+            data: Some(_),
+            ..
+        } = &m.source
+        {
+            ensure_lower(dirs, Path::new(lower))?;
+        }
+    }
+    Ok(())
+}
+
+/// Mount one image's EROFS metadata at `lower` (`<runtime>/images/<hex>`) if it is gone.
+#[cfg(target_os = "linux")]
+fn ensure_lower(dirs: &Dirs, lower: &Path) -> Result<()> {
     if composefs::is_erofs(lower) {
         return Ok(());
     }
@@ -2312,13 +2403,16 @@ pub fn ensure_image_mount(dirs: &Dirs, rootfs: &crate::spec::Rootfs) -> Result<(
     composefs::mount_shared(&store.erofs_path(&digest), lower)
 }
 
-/// Digests of images used by existing containers, mapped to one container ID each.
+/// Digests of images used by existing containers, mapped to one container ID each: their
+/// own images and the images they mount (Kubernetes image volumes).
 pub fn images_in_use(dirs: &Dirs) -> HashMap<String, String> {
     #[derive(Deserialize)]
     struct Partial {
         id: String,
         #[serde(default)]
         image: Option<String>,
+        #[serde(default)]
+        mounts: Vec<serde_json::Value>,
     }
     let mut out = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dirs.data.join("containers")) else {
@@ -2326,6 +2420,15 @@ pub fn images_in_use(dirs: &Dirs) -> HashMap<String, String> {
     };
     for e in entries.flatten() {
         if let Ok(p) = read_json::<Partial>(&e.path().join("config.json")) {
+            // A broken mount entry is skipped: it names no image.
+            for m in &p.mounts {
+                if m.pointer("/source/type").and_then(|t| t.as_str()) != Some("image") {
+                    continue;
+                }
+                if let Some(digest) = m.pointer("/source/digest").and_then(|d| d.as_str()) {
+                    out.insert(digest.to_string(), p.id.clone());
+                }
+            }
             if let Some(image) = p.image {
                 out.insert(image, p.id);
             }
@@ -2362,6 +2465,15 @@ fn remove_tree_once(path: &Path) -> std::io::Result<()> {
             std::fs::remove_dir_all(path)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Remove the image's SELinux marker (see [`Store::label_image_files`]), if it has one.
+fn forget_labels(dir: &Path) -> Result<()> {
+    let marker = dir.join(LABELLED);
+    match std::fs::remove_file(&marker) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(&marker, e)),
+        _ => Ok(()),
     }
 }
 
@@ -2882,6 +2994,71 @@ mod tests {
         let names: Vec<String> = s.list().unwrap().into_iter().map(|(n, _, _)| n).collect();
         assert_eq!(names, ["docker.io/library/new:latest"]);
         assert_eq!(s.objects.total_size().unwrap(), (1, 3000));
+    }
+
+    #[test]
+    fn images_in_use_counts_image_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            data: tmp.path().join("data"),
+            runtime: tmp.path().join("run"),
+            config: tmp.path().join("config"),
+        };
+        let dir = dirs.container_dir(&"c".repeat(64));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "id": "c".repeat(64), "image": "sha256:aa",
+                "mounts": [{"source": {"type": "image", "digest": "sha256:bb", "lower": "/l",
+                    "stage": "/s"}, "target": "/img", "read_only": true},
+                    {"source": {"type": "tmpfs", "options": ""}, "target": "/t", "read_only": false}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let used = images_in_use(&dirs);
+        assert_eq!(used.get("sha256:aa"), Some(&"c".repeat(64)));
+        assert_eq!(used.get("sha256:bb"), Some(&"c".repeat(64)));
+        assert_eq!(used.len(), 2);
+    }
+
+    /// After a reboot the EROFS lower of an image mount is gone, like the root's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root: dev/vm.sh test-root"]
+    fn ensure_image_mounts_covers_image_mounts_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            data: tmp.path().join("data"),
+            runtime: tmp.path().join("run"),
+            config: tmp.path().join("config"),
+        };
+        composefs::in_private_mount_ns(|| {
+            let mut s = Store::open_at_dirs_for_test(&dirs)?;
+            s.method = MountMethod::Composefs;
+            let rec = s.import_for_test("vol", vec![file_layer(&[("x", b"1")])], 1)?;
+            let _shared = s.lock(false)?;
+            let ImageRoot::Composefs { lower, objects } = s.image_root(&rec.digest)? else {
+                panic!("not a composefs image");
+            };
+            drop(_shared);
+            composefs::unmount_shared(&lower).unwrap();
+            assert!(!composefs::is_erofs(&lower));
+            let view = crate::volume::ImageView {
+                digest: rec.digest.clone(),
+                lower: lower.display().to_string(),
+                data: Some(objects.display().to_string()),
+                stage: tmp.path().join("stage").display().to_string(),
+            };
+            let mut spec = crate::spec::spec_fixture();
+            spec.mounts = vec![view.mount("/img", "")];
+            ensure_image_mounts(&dirs, &spec)?;
+            assert!(composefs::is_erofs(&lower));
+            composefs::unmount_shared(&lower).unwrap();
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -3554,6 +3731,44 @@ mod tests {
         assert!(s.has_artifact(&rec.digest));
         assert_eq!(snapshot(&s.rootfs_path(&rec.digest)), before);
         assert_eq!(s.objects.cold_stats().unwrap().objects, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_files_are_labelled_once_until_they_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = open(&tmp);
+        let rec = s
+            .import_for_test(
+                "a",
+                vec![file_layer(&[("big", &[3u8; 20_000]), ("small", b"x")])],
+                1,
+            )
+            .unwrap();
+        s.ensure_artifact(&rec.digest).unwrap();
+        let mut seen = Vec::new();
+        let walk = |seen: &mut Vec<PathBuf>, key: &str| {
+            s.label_image_files(&rec.digest, key, |p| {
+                seen.push(p.to_path_buf());
+                Ok(())
+            })
+            .unwrap()
+        };
+        assert!(walk(&mut seen, "l1"));
+        assert!(seen.iter().any(|p| p.ends_with("big")), "{seen:?}");
+        let first = seen.len();
+        // The second create of a container of the image does not walk again.
+        assert!(!walk(&mut seen, "l1"));
+        assert_eq!(seen.len(), first);
+        // Another label, or files built again, are labelled again.
+        assert!(walk(&mut seen, "l2"));
+        assert_eq!(seen.len(), 2 * first);
+        // The rebuilt tree may get the old one's inode number: the build itself drops
+        // the marker.
+        remove_tree(&s.rootfs_path(&rec.digest)).unwrap();
+        s.ensure_artifact(&rec.digest).unwrap();
+        assert!(!s.image_dir(&rec.digest).join(LABELLED).exists());
+        assert!(walk(&mut seen, "l2"));
     }
 
     #[cfg(unix)]

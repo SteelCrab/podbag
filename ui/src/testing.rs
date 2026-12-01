@@ -97,8 +97,26 @@ impl<V: View> Harness<V> {
         self.host.visible
     }
 
+    pub fn window_frame(&self) -> crate::WindowFrame {
+        self.host.window_frame
+    }
+
+    pub fn set_window_frame(&mut self, frame: crate::WindowFrame) {
+        self.host.window_frame = frame;
+        self.repaint();
+    }
+
     fn apply_window(&mut self) {
-        self.host.take_window_request();
+        while let Some(request) = self.host.take_window_request() {
+            match request {
+                crate::WindowRequest::Close => self.host.close_requested(),
+                crate::WindowRequest::Maximize(maximized) => {
+                    self.host.window_frame = crate::WindowFrame::Client { maximized };
+                    self.host.dirty = true;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn tab(&mut self) {
@@ -136,6 +154,7 @@ impl<V: View> Harness<V> {
                 break;
             }
             self.host.paint();
+            self.apply_window();
         }
     }
 
