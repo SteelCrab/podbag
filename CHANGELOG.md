@@ -38,12 +38,6 @@
   reaches a restored terminal. Containers of an OCI runtime handler, in pods with
   `hostUsers: false` or with mounts that propagate get no checkpoint and no restore.
 
-### Container runtime
-
-- Run root containers on the host's network or on a pod's network with a `/sys` of their
-  own, as runc does, instead of the host's `/sys` with all its mounts. This applies to
-  the Docker API too.
-
 ### Runtime
 
 - Swarm managers roll out services across assigned SSH workers. The CLI can also
@@ -55,6 +49,9 @@
 - Read-only container roots retain their existing mount restrictions.
 - Podbag flushes API streams over stdio and releases composefs mounts when a
   Training session ends.
+- Root containers on the host's network or on a pod's network mount a `/sys` of their
+  own, as runc does, instead of the host's `/sys` with all its mounts. This applies to
+  the Docker API too.
 
 ### Desktop and platform fixes
 
