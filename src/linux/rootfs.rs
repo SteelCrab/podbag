@@ -88,7 +88,7 @@ pub(super) fn enter_rootfs(
         step(
             rootless,
             &format!("make {rel} read-only"),
-            set_read_only_recursive(&path),
+            set_read_only(&path, true),
         )?;
     }
     mount_fs(
@@ -224,11 +224,7 @@ pub(super) fn enter_rootfs(
     // lets its user namespace write).
     mask(rootless, rootfs, &masked, "sys/")?;
     if !privileged {
-        step(
-            rootless,
-            "make /sys read-only",
-            set_read_only_recursive(&sys),
-        )?;
+        step(rootless, "make /sys read-only", set_read_only(&sys, true))?;
     }
     if let Some(gpu) = gpu {
         super::mounts::mount_all(rootless, rootfs, &gpu.mounts, detached, label)?;
@@ -254,7 +250,7 @@ pub(super) fn enter_rootfs(
         step(
             rootless,
             &format!("make {rel} read-only"),
-            set_read_only_recursive(&path),
+            set_read_only(&path, true),
         )?;
     }
 
@@ -304,7 +300,7 @@ pub(super) fn make_root_read_only(rootless: bool) -> Result<()> {
     step(
         rootless,
         "make the root filesystem read-only",
-        rustix::mount::mount_remount("/", MountFlags::BIND | MountFlags::RDONLY, ""),
+        set_read_only(Path::new("/"), false),
     )
 }
 
@@ -595,8 +591,9 @@ fn target_name(path: &Path) -> String {
         .join("/")
 }
 
-/// mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY): read-only for the mount and all submounts.
-fn set_read_only_recursive(path: &Path) -> std::io::Result<()> {
+/// Add RDONLY while preserving inherited mount restrictions, including flags
+/// locked by the parent user namespace. Only kernel paths include submounts.
+fn set_read_only(path: &Path, recursive: bool) -> std::io::Result<()> {
     #[repr(C)]
     struct MountAttr {
         attr_set: u64,
@@ -619,7 +616,11 @@ fn set_read_only_recursive(path: &Path) -> std::io::Result<()> {
             libc::SYS_mount_setattr,
             libc::AT_FDCWD,
             c_path.as_ptr(),
-            libc::AT_RECURSIVE as libc::c_uint,
+            if recursive {
+                libc::AT_RECURSIVE as libc::c_uint
+            } else {
+                0
+            },
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
         )

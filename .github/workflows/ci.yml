@@ -114,6 +114,16 @@ jobs:
         run: dev/ci/setup.sh
       - name: Test root filesystem
         run: dev/fetch-rootfs.sh "$PODBAG_TEST_ROOTFS"
+      - name: Rootless read-only root on a nosuid,nodev mount
+        if: matrix.mode == 'rootless'
+        run: |
+          sudo unshare --mount --propagation private sh -ec '
+            mount --bind "$1" "$1"
+            mount -o remount,bind,nosuid,nodev "$1"
+            exec setpriv --reuid="$2" --regid="$3" --init-groups env PATH="$4" HOME="$5" \
+              PODBAG_TEST_ROOTFS="$1" cargo test --locked --test security \
+              read_only_root_keeps_tmpfs_writable -- --exact
+          ' sh "$PODBAG_TEST_ROOTFS" "$(id -u)" "$(id -g)" "$PATH" "$HOME"
       - name: Store tests
         timeout-minutes: 30
         run: cargo test --test store --test image_mount

@@ -381,6 +381,104 @@ fn containers(engine: &Sandbox, service: &Service, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_partitioned_drain_keeps_its_slots_while_other_workers_recover() {
+    if std::env::var("PODBAG_TEST_SWARM_SSH").as_deref() != Ok("1") || !root_mode() {
+        eprintln!("set PODBAG_TEST_SWARM_SSH=1 and PODBAG_TEST_ROOT=1 to run the OpenSSH fixture");
+        return;
+    }
+    let _turn = network_turn();
+    let registry = FakeRegistry::start(false);
+    registry.push(
+        "app",
+        "drain",
+        &TestImage {
+            layers: vec![alpine_layer()],
+            config: serde_json::json!({"Cmd": ["sleep", "600"]}),
+        },
+    );
+    let manager = Sandbox::new();
+    let mut api = Service::start(&manager, &["--timeout", "0"]);
+    checked(docker_out(&manager, &api, &["swarm", "init"]));
+    let workers = ["alpha", "beta", "gamma"].map(|name| {
+        let engine = Sandbox::new();
+        let service = Service::start(&engine, &["--timeout", "0"]);
+        let ssh = SshWorker::start(&service, name);
+        let id = enroll(&manager, name, &ssh);
+        (engine, service, ssh, id)
+    });
+    checked(docker_out(
+        &manager,
+        &api,
+        &[
+            "service",
+            "create",
+            "--detach=true",
+            "--name",
+            "pool",
+            "--replicas",
+            "3",
+            "--constraint",
+            "node.role==worker",
+            "--stop-grace-period",
+            "1s",
+            &format!("{}/app:drain", registry.host),
+        ],
+    ));
+    let slots = |index: usize| {
+        let (engine, service, _, _) = &workers[index];
+        let mut names: Vec<String> = checked(docker_out(
+            engine,
+            service,
+            &[
+                "ps",
+                "--filter",
+                "label=com.docker.swarm.service.name=pool",
+                "--format",
+                "{{.Names}}",
+            ],
+        ))
+        .lines()
+        .map(|name| name.rsplit_once('.').unwrap().0.to_owned())
+        .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(slots(0), ["pool.1"]);
+    assert_eq!(slots(1), ["pool.2"]);
+    assert_eq!(slots(2), ["pool.3"]);
+    workers[0].2.set_reachable(false);
+    for (_, _, _, id) in &workers[..2] {
+        checked(docker_out(
+            &manager,
+            &api,
+            &["node", "update", "--availability", "drain", id],
+        ));
+    }
+    // Beta acknowledged its release even though alpha could not.
+    assert!(slots(1).is_empty());
+    assert_eq!(slots(2), ["pool.2", "pool.3"]);
+
+    let (gamma, gamma_api, _, _) = &workers[2];
+    let lost = containers(gamma, gamma_api, "pool");
+    checked(docker_out(
+        gamma,
+        gamma_api,
+        &["rm", "-f", lost[0].split_whitespace().next().unwrap()],
+    ));
+    drop(api);
+    api = Service::start(&manager, &["--timeout", "0"]);
+    checked(docker_out(&manager, &api, &["service", "ps", "pool"]));
+    assert_eq!(slots(2), ["pool.2", "pool.3"]);
+    assert_eq!(slots(0), ["pool.1"]);
+
+    workers[0].2.set_reachable(true);
+    checked(docker_out(&manager, &api, &["service", "ps", "pool"]));
+    assert!(slots(0).is_empty());
+    assert_eq!(slots(2), ["pool.1", "pool.2", "pool.3"]);
+    checked(docker_out(&manager, &api, &["service", "rm", "pool"]));
+}
+
+#[test]
 fn distributed_replicas_move_only_after_the_old_worker_confirms_removal() {
     if std::env::var("PODBAG_TEST_SWARM_SSH").as_deref() != Ok("1") || !root_mode() {
         eprintln!("set PODBAG_TEST_SWARM_SSH=1 and PODBAG_TEST_ROOT=1 to run the OpenSSH fixture");
