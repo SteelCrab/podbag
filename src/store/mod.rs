@@ -1175,16 +1175,27 @@ impl Store {
         name: &str,
         in_use: &dyn Fn() -> HashMap<String, String>,
     ) -> Result<Vec<String>> {
+        let refuse_in_use =
+            |full_name: &str, record: &ImageRecord| match in_use().get(&record.digest) {
+                Some(container) => Err(Error::new(
+                    ErrorKind::Conflict,
+                    format!("cannot remove image {full_name}"),
+                    format!("container {} uses it", crate::id::short_id(container)),
+                    "remove the container first",
+                )),
+                None => Ok(()),
+            };
+        // An image in use is refused before the exclusive lock, which waits for every pull
+        // and container start in progress: the refusal stays quick (crictl gives up after
+        // 2 s). Reading without the lock is safe here (refs are replaced whole); a lookup
+        // that fails is left to the checks under the lock.
+        if let Ok((full_name, record)) = self.find(name) {
+            refuse_in_use(&full_name, &record)?;
+        }
         let _lock = self.lock(true)?;
         let (full_name, record) = self.find(name)?;
-        if let Some(container) = in_use().get(&record.digest) {
-            return Err(Error::new(
-                ErrorKind::Conflict,
-                format!("cannot remove image {full_name}"),
-                format!("container {} uses it", crate::id::short_id(container)),
-                "remove the container first",
-            ));
-        }
+        // Again under the lock: a container may have started meanwhile.
+        refuse_in_use(&full_name, &record)?;
         let by_digest = name.strip_prefix("sha256:").unwrap_or(name);
         let (removed, still_named) = self.update_refs(|refs| {
             let removed: Vec<String> =
@@ -3556,7 +3567,8 @@ mod tests {
     }
 
     /// "Who uses which image" must be read after the exclusive lock is taken; otherwise a
-    /// container created in between loses its image.
+    /// container created in between loses its image. (A removal may read it before too,
+    /// only to refuse at once; the read that lets it remove is the one under the lock.)
     #[test]
     fn in_use_is_read_while_the_store_is_locked() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3564,7 +3576,7 @@ mod tests {
         s.import_for_test("a", vec![file_layer(&[("x", b"1")])], 1)
             .unwrap();
         let lock_path = s.root.join("lock");
-        let locked = || {
+        let is_locked = || {
             let f = std::fs::File::open(&lock_path).unwrap();
             // SAFETY: flock on an open descriptor.
             let rc = unsafe {
@@ -3573,13 +3585,25 @@ mod tests {
                     libc::LOCK_EX | libc::LOCK_NB,
                 )
             };
-            assert_ne!(rc, 0, "the store was not locked when in_use was read");
+            rc != 0
+        };
+        let locked = || {
+            assert!(is_locked(), "the store was not locked when in_use was read");
             HashMap::new()
         };
         s.enforce_limit(0, &locked, "").unwrap();
         s.import_for_test("b", vec![file_layer(&[("y", b"2")])], 1)
             .unwrap();
-        s.remove_image("b", &locked).unwrap();
+        let last_read_locked = std::cell::Cell::new(false);
+        let recorded = || {
+            last_read_locked.set(is_locked());
+            HashMap::new()
+        };
+        s.remove_image("b", &recorded).unwrap();
+        assert!(
+            last_read_locked.get(),
+            "the removal read in_use without the lock"
+        );
         s.prune(&locked).unwrap();
     }
 
@@ -3661,6 +3685,29 @@ mod tests {
         let e = s.remove_image("a", &in_use).unwrap_err();
         assert_eq!(e.what, "cannot remove image docker.io/library/a:latest");
         assert!(e.why.contains("cccccccccccc uses it"), "{}", e.why);
+    }
+
+    #[test]
+    fn image_in_use_is_refused_without_waiting_for_the_store_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = open(&tmp);
+        let rec = s
+            .import_for_test("a", vec![file_layer(&[("x", b"1")])], 1)
+            .unwrap();
+        let in_use = || HashMap::from([(rec.digest.clone(), "c".repeat(64))]);
+        // A pull or a container start in progress holds the shared lock.
+        let shared = s.lock(false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| tx.send(s.remove_image("a", &in_use)).unwrap());
+            let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(shared);
+            let e = answer
+                .expect("the refusal waited for the lock")
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Conflict);
+        });
+        assert!(s.find("a").is_ok());
     }
 
     /// Every file of an image tree: path → (contents, mode, mtime).
