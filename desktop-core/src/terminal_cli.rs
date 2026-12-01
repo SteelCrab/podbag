@@ -111,7 +111,7 @@ pub fn link(dir: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// The same as [`link`] in [`LINK_DIR`], for `sh -c` with the target as `$1`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn link_script() -> String {
     format!(
         "set -e; mkdir -p {LINK_DIR}; l={LINK_DIR}/podbag; \
@@ -119,7 +119,7 @@ fn link_script() -> String {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn make(target: &Path, prompt: &str) -> Result<bool, String> {
     use std::io::ErrorKind;
     match link(Path::new(LINK_DIR), target) {
@@ -131,6 +131,25 @@ fn make(target: &Path, prompt: &str) -> Result<bool, String> {
             Err(format!("{LINK_DIR}/podbag already exists"))
         }
         Err(e) => Err(format!("cannot make {LINK_DIR}/podbag: {e}")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn link_script() -> String {
+    include_str!("install-terminal-macos.sh").into()
+}
+
+#[cfg(target_os = "macos")]
+fn make(target: &Path, prompt: &str) -> Result<bool, String> {
+    let out = Command::new("/bin/sh")
+        .args(["-c", &link_script(), "sh"])
+        .arg(target)
+        .output()
+        .map_err(|e| format!("cannot install the terminal command: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(77) => as_admin(target, prompt),
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
     }
 }
 

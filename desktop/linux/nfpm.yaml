@@ -10,6 +10,15 @@ license: Apache-2.0
 section: utils
 
 contents:
+  - src: ${COMPLETION_DIR}/podbag.bash
+    dst: /usr/share/bash-completion/completions/podbag
+    expand: true
+  - src: ${COMPLETION_DIR}/podbag.fish
+    dst: /usr/share/fish/vendor_completions.d/podbag.fish
+    expand: true
+  - src: ${COMPLETION_DIR}/podbag.zsh
+    dst: /usr/share/zsh/vendor-completions/_podbag
+    expand: true
   - src: ${BIN_DIR}/podbag-desktop
     dst: /usr/lib/podbag-desktop/podbag-desktop
     expand: true

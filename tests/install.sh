@@ -60,6 +60,32 @@ write_manifest
 expect_failure 'cannot run'
 echo 'PASS  Preserve the installed binary when the new version check fails'
 
+# A standard prefix gets the three shell discovery files, including on upgrade.
+prefix="$work/completion prefix"
+cat > "$fixture/podbag" <<'EOF'
+#!/bin/sh
+case "$1" in
+  --version) echo podbag-test ;;
+  completions) echo "podbag completion for $2" ;;
+  *) exit 2 ;;
+esac
+EOF
+write_manifest
+PODBAG_INSTALL_DIR="$prefix/bin" sh "$installer" > "$work/log" 2>&1
+grep -Fx 'podbag completion for bash' "$prefix/share/bash-completion/completions/podbag" >/dev/null
+grep -Fx 'podbag completion for zsh' "$prefix/share/zsh/site-functions/_podbag" >/dev/null
+grep -Fx 'podbag completion for fish' "$prefix/share/fish/vendor_completions.d/podbag.fish" >/dev/null
+echo 'PASS  Install Bash, Zsh and Fish rules under a custom prefix'
+
+cat > "$fixture/podbag" <<'EOF'
+#!/bin/sh
+[ "$1" = --version ] && echo old-podbag
+EOF
+write_manifest
+PODBAG_INSTALL_DIR="$work/older/bin" sh "$installer" > "$work/log" 2>&1
+[ ! -d "$work/older/share" ]
+echo 'PASS  Install an older release without a completion command'
+
 # On a Mac: the build for its CPU, also from a shell that Rosetta runs.
 printf '%s\n' '#!/bin/sh' 'echo podbag-test' > "$fixture/podbag"
 write_manifest
@@ -150,6 +176,17 @@ if desktop || ! grep -F 'does not match SHA256SUMS' "$work/log" >/dev/null; then
 fi
 diff -r "$work/app-before" "$PODBAG_APP_DIR/podbag.app"
 echo 'PASS  Keep the installed Podbag Desktop when the new one fails its checks'
+
+# Updating the app also enables completions for a CLI link made by an old release.
+linked_bin="$work/linked prefix/bin"
+mkdir -p "$linked_bin"
+ln -s "$PODBAG_APP_DIR/podbag.app/Contents/MacOS/podbag" "$linked_bin/podbag"
+# The fixture expands its own positional arguments when the installer runs it.
+# shellcheck disable=SC2016
+make_app 'case $1 in --version) echo podbag-test ;; completions) echo "completion for $2" ;; esac'
+PODBAG_INSTALL_DIR="$linked_bin" desktop
+grep -Fx 'completion for zsh' "$work/linked prefix/share/zsh/site-functions/_podbag" >/dev/null
+echo 'PASS  Enable completions when upgrading an already linked Desktop CLI'
 
 cat > "$work/bin/uname" <<'EOF'
 #!/bin/sh

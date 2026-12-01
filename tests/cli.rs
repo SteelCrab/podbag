@@ -3,6 +3,42 @@ use std::process::Command;
 const BIN: &str = env!("CARGO_BIN_EXE_podbag");
 
 #[test]
+fn shell_completions_follow_the_public_cli_without_an_engine() {
+    for shell in [
+        "bash",
+        "zsh",
+        "fish",
+        "powershell",
+        "elvish",
+        "nushell",
+        "carapace",
+    ] {
+        let out = Command::new(BIN)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).unwrap();
+        for word in ["volume", "create", "password-stdin"] {
+            assert!(script.contains(word), "{shell}: missing {word}");
+        }
+        for hidden in ["__keeper", "__install-self", "desktop-view"] {
+            assert!(!script.contains(hidden), "{shell}: exposed {hidden}");
+        }
+    }
+    let out = Command::new(BIN)
+        .args(["completions", "no-such-shell"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn version_prints_package_version() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
     assert!(out.status.success());

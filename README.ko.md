@@ -97,6 +97,12 @@ Linux CLI는 musl을 정적으로 링크합니다. x86-64에서는 `podbag-x86_6
 .\podbag.exe run --rm alpine echo hello
 ```
 
+### 셸 자동 완성
+
+`podbag vol`을 입력하고 Tab을 누르면 `podbag volume`으로 완성됩니다. 하위 명령과 옵션도 완성할 수 있습니다.
+
+Bash, Zsh, Fish, PowerShell, Elvish, Nushell을 지원합니다. Tcsh, Xonsh, Oil/OSH, Windows Cmd는 Carapace로 연결합니다. Cmd에는 Clink가 필요합니다. [셸별 설정 방법](README.md#shell-completions)
+
 ### 다른 설치 방법
 
 - **Linux용 Cargo 패키지.** `cargo install --locked podbag`으로 배포된 CLI를 설치합니다.

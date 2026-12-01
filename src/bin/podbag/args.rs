@@ -9,6 +9,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Generate shell completions for podbag
+    Completions { shell: crate::completions::Format },
     /// Install or run a hands-on volume lesson
     Lab {
         #[command(subcommand)]

@@ -451,6 +451,9 @@ pub fn docker_step(root: &Path, args: Vec<std::ffi::OsString>) -> i32 {
 pub fn scoped(root: &Path, cmd: crate::args::Cmd) -> i32 {
     use crate::args::{Cmd, SystemCmd, VolumeCmd};
     use podbag::{Volume, client::Choice};
+    if let Cmd::Completions { shell } = cmd {
+        return crate::completions::print(shell);
+    }
     let socket = root.join("api.sock");
     if !root.is_absolute()
         || !root.is_dir()

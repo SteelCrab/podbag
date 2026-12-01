@@ -92,6 +92,27 @@ else
 fi
 [ "$got" = "$want" ] || fail "the download does not match SHA256SUMS"
 
+# Releases before the completions command can still be installed by version.
+install_completions() {
+  cli=$1
+  case ${dir%/} in
+    */bin) share=${dir%/}; share=${share%/bin}/share ;;
+    *) return 0 ;;
+  esac
+  "$cli" completions zsh > "$tmp/_podbag" 2>/dev/null || return 0
+  for spec in 'zsh zsh/site-functions/_podbag' 'bash bash-completion/completions/podbag' 'fish fish/vendor_completions.d/podbag.fish'; do
+    shell=${spec%% *}
+    dest=$share/${spec#* }
+    if [ "$shell" = zsh ]; then
+      source_file=$tmp/_podbag
+    else
+      source_file=$tmp/$shell
+      "$cli" completions "$shell" > "$source_file" || return 1
+    fi
+    $install_sudo mkdir -p "${dest%/*}" && $install_sudo install -m 0644 "$source_file" "$dest" || return 1
+  done
+}
+
 # 4. Podbag Desktop: unpack the app, check that its podbag runs, then put it in place of
 #    the old one (the same way as the app's own updates).
 if [ "$desktop" = 1 ]; then
@@ -112,6 +133,10 @@ if [ "$desktop" = 1 ]; then
   if [ -e "$app" ]; then $install_sudo mv "$app" "$staged/old.app"; fi
   $install_sudo mv "$staged/podbag.app" "$app"
   say "Installed $app ($installed_version)"
+  # A CLI linked by an earlier Desktop version already points at the new bundle.
+  if [ -L "$dir/podbag" ] && [ "$(readlink "$dir/podbag")" = "$app/Contents/MacOS/podbag" ]; then
+    install_completions "$dir/podbag" || say "Load shell completions with podbag completions SHELL."
+  fi
   say "Next: open $app    (quit podbag first if it is running)"
   say "      It offers to install the podbag command for the terminal."
   exit 0
@@ -130,6 +155,7 @@ installed_version=$("$staged" --version) || fail "cannot run the downloaded $fil
 $install_sudo mv -f "$staged" "$dir/podbag"
 staged=
 say "Installed $dir/podbag ($installed_version)"
+install_completions "$dir/podbag" || say "Load shell completions with podbag completions SHELL."
 
 # 6. Ubuntu 24.04 and later allow user namespaces (rootless containers) only to programs
 #    with an AppArmor profile.

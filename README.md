@@ -97,6 +97,29 @@ Enable WSL 2 with `wsl --install` in an administrator PowerShell window and rest
 .\podbag.exe run --rm alpine echo hello
 ```
 
+### Shell completions
+
+Type `podbag vol` and press Tab to complete `volume`. Tab also completes nested commands and options, such as `podbag volume cr` and `podbag volume create --dri`.
+
+The CLI installer installs rules for Bash, Zsh and Fish under the installation prefix when the CLI directory is named `bin`. Linux Desktop packages and the macOS Desktop terminal-command installer also register these shells. Open a new terminal. Bash uses the bash-completion loader. Zsh uses `compinit`.
+
+For a manual installation or an existing Desktop installation, add the line for your shell to its startup file.
+
+| Shell | Startup file | Line to add |
+| --- | --- | --- |
+| Bash | `~/.bashrc` | `source <(podbag completions bash)` |
+| Zsh | `~/.zshrc`, after `compinit` | `source <(podbag completions zsh)` |
+| Fish | Fish's `config.fish` | `podbag completions fish \| source` |
+| PowerShell | `$PROFILE` | `podbag completions powershell \| Out-String \| Invoke-Expression` |
+| Elvish | Elvish's `rc.elv` | `eval (podbag completions elvish \| slurp)` |
+| Nushell | Nushell's `config.nu` | `source podbag.nu` |
+
+For Nushell, first run `podbag completions nushell | save --force ($nu.default-config-dir | path join podbag.nu)`. Run it again after upgrading the CLI.
+
+For Tcsh, Xonsh, Oil/OSH or Windows Cmd with Clink, install Carapace. Run `carapace --help` to find its specs directory. Save the output of `podbag completions carapace` there as `podbag.yaml`, then enable Carapace in the shell. Regenerate the file after upgrading. [Carapace shell setup](https://carapace-sh.github.io/carapace-bin/setup.html)
+
+Other line editors can read the same candidates as JSON. For example, after loading the Carapace spec, `carapace podbag export podbag volume cr` returns `create`.
+
 ### Other installation options
 
 - **Cargo on Linux.** Run `cargo install --locked podbag` to install the published CLI.
