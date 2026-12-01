@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The README's intro: docs/images/intro.svg, a 35-second animation (CSS, looping) of how
-podbag differs from other container engines, and the ways to use it. With --video, also
+"""The README's intro: docs/images/intro.svg, a 66-second animation (CSS, looping) of how
+podbag differs from other container engines, what it works with, and the ways to use it. With --video, also
 docs/media/intro.mp4 (needs Google Chrome, Node.js 22 and ffmpeg). The numbers are the ones
 of dev/docs/perf.py.
 
@@ -16,12 +16,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from motion import (DARK as C, FILL_BOX_CENTRE, FILL_BOX_LEFT, LANGS, MONO, REPO, SANS,  # noqa: E402
-                    Motion, clip, counter, icon_ram, icon_stopwatch, logo, named, number,
-                    render_video, shine, svg_doc, text, text_width, typed)
-from perf import (CACHE, DISK, KEEPER, REST, START, best, figures, less, langs,  # noqa: E402
+                    Motion, clip, counter, flow, icon_moon, icon_ram, icon_stopwatch, logo, named,
+                    number, ping, render_video, shine, stroke, svg_doc, text, text_width, typed)
+from perf import (CACHE, DISK, KEEPER, NODE, REST, START, best, figures, less, langs,  # noqa: E402
                   shown, times, value_of)
 
-W, H, T = 800, 450, 35.0
+W, H, T = 800, 450, 53.2
+# The video's length. The scene times below count to T; the whole plays at SECONDS / T of that
+# speed, slow enough to read each scene.
+SECONDS = 66.0
 EASE = "animation-timing-function:cubic-bezier(.2,.7,.2,1)"
 # The window of a desktop app and of a terminal, in the "ways to use it" scene.
 WINDOW = "#141519"
@@ -55,6 +58,18 @@ WORDS = {
         "fast_sub": "Start a container: median of 100 runs on Linux",
         "fast_big": "{x}× faster start",
         "fast_line": "One static binary. No daemon to ask. No shim to start.",
+        "tools_title": "Your Docker tools keep working",
+        "tools_sub": "docker, Compose, buildx and kind talk to podbag's Docker API",
+        "migrate_line": "Images, volumes and stopped containers copy over. The source stays in place.",
+        "k8s_title": "It runs Kubernetes pods too",
+        "k8s_sub": "The kubelet talks to podbag directly: no pause container, no process per pod",
+        "k8s_line": "The runtime's own processes with 30 pods (k3s), MiB",
+        "mac_title": "On a Mac, the Linux VM rests too",
+        "mac_sub": "It shuts down after 60 idle seconds. The next command starts it again.",
+        "vm_on": "running",
+        "vm_off": "off",
+        "vm_idle": "idle",
+        "aria_more": " Docker's CLI, Compose, buildx and kind work through its Docker API. It runs Kubernetes pods as a node's runtime: with 30 pods its processes hold {node} MiB (containerd {node_containerd} MiB). On a Mac, its Linux VM shuts down after 60 idle seconds.",
         "ways_title": "Use it your way",
         "ways_sub": "The same engine in an app, in a terminal dashboard and in lessons",
         "desktop_s": "For Linux, macOS and Windows",
@@ -104,6 +119,18 @@ WORDS = {
         "fast_sub": "컨테이너 시작: Linux에서 100번 실행한 중앙값",
         "fast_big": "{x}배 빠른 시작",
         "fast_line": "정적 바이너리 하나. 물어볼 데몬도, 띄울 shim도 없습니다.",
+        "tools_title": "쓰던 Docker 도구를 그대로 씁니다",
+        "tools_sub": "docker, Compose, buildx, kind가 podbag의 Docker API로 동작합니다",
+        "migrate_line": "이미지, 볼륨, 중지된 컨테이너를 복사합니다. 원본은 그대로 남습니다.",
+        "k8s_title": "Kubernetes 파드도 실행합니다",
+        "k8s_sub": "kubelet이 podbag과 직접 통신합니다. pause 컨테이너도, 파드별 프로세스도 없습니다",
+        "k8s_line": "파드 30개일 때 런타임 자체 프로세스 (k3s), MiB",
+        "mac_title": "Mac에서는 Linux VM도 쉽니다",
+        "mac_sub": "60초 동안 쉬면 VM이 꺼집니다. 다음 명령이 다시 켭니다.",
+        "vm_on": "실행 중",
+        "vm_off": "꺼짐",
+        "vm_idle": "대기",
+        "aria_more": " Docker CLI, Compose, buildx, kind가 podbag의 Docker API로 동작합니다. 노드의 런타임으로 Kubernetes 파드를 실행합니다: 파드 30개일 때 프로세스는 {node} MiB(containerd {node_containerd} MiB). Mac에서는 Linux VM이 60초 쉬면 꺼집니다.",
         "ways_title": "원하는 방식으로 쓰세요",
         "ways_sub": "같은 엔진을 앱으로, 터미널 대시보드로, 실습으로",
         "desktop_s": "Linux, macOS, Windows용",
@@ -152,6 +179,18 @@ WORDS = {
         "fast_sub": "コンテナの起動: Linux で100回実行した中央値",
         "fast_big": "起動が{x}倍速い",
         "fast_line": "静的バイナリ1つ。問い合わせるデーモンも、起動する shim もありません。",
+        "tools_title": "いつもの Docker ツールがそのまま使えます",
+        "tools_sub": "docker、Compose、buildx、kind が podbag の Docker API で動きます",
+        "migrate_line": "イメージ、ボリューム、停止中のコンテナをコピーします。元はそのまま残ります。",
+        "k8s_title": "Kubernetes の pod も動かします",
+        "k8s_sub": "kubelet が podbag と直接やり取りします。pause コンテナも、pod ごとのプロセスもありません",
+        "k8s_line": "pod 30 個でのランタイム自身のプロセス（k3s）、MiB",
+        "mac_title": "Mac では Linux VM も休みます",
+        "mac_sub": "60 秒使わないと VM が止まります。次のコマンドでまた起動します。",
+        "vm_on": "実行中",
+        "vm_off": "停止",
+        "vm_idle": "待機",
+        "aria_more": "Docker の CLI、Compose、buildx、kind が podbag の Docker API で動きます。ノードのランタイムとして Kubernetes の pod を動かします: pod 30 個でプロセスは {node} MiB（containerd {node_containerd} MiB）。Mac では Linux VM が 60 秒使わないと止まります。",
         "ways_title": "好きな方法で使えます",
         "ways_sub": "同じエンジンを、アプリで、ターミナルのダッシュボードで、実習で",
         "desktop_s": "Linux、macOS、Windows 用",
@@ -201,6 +240,18 @@ WORDS = {
         "fast_sub": "启动一个容器：在 Linux 上运行 100 次的中位数",
         "fast_big": "启动快 {x} 倍",
         "fast_line": "一个静态二进制文件。无需询问守护进程，无需启动 shim。",
+        "tools_title": "原有的 Docker 工具照常使用",
+        "tools_sub": "docker、Compose、buildx 和 kind 通过 podbag 的 Docker API 工作",
+        "migrate_line": "复制镜像、卷和已停止的容器。源保持不变。",
+        "k8s_title": "也能运行 Kubernetes pod",
+        "k8s_sub": "kubelet 直接与 podbag 通信：没有 pause 容器，也没有每个 pod 一个的进程",
+        "k8s_line": "30 个 pod 时运行时自身的进程（k3s），MiB",
+        "mac_title": "在 Mac 上，Linux 虚拟机也会休息",
+        "mac_sub": "空闲 60 秒后虚拟机关闭。下一条命令会再次启动它。",
+        "vm_on": "运行中",
+        "vm_off": "已关闭",
+        "vm_idle": "空闲",
+        "aria_more": "Docker CLI、Compose、buildx 和 kind 通过 podbag 的 Docker API 工作。它作为节点的运行时运行 Kubernetes pod：30 个 pod 时进程占用 {node} MiB（containerd {node_containerd} MiB）。在 Mac 上，Linux 虚拟机空闲 60 秒后关闭。",
         "ways_title": "按你的方式使用",
         "ways_sub": "同一个引擎：应用、终端仪表板和实训",
         "desktop_s": "适用于 Linux、macOS 和 Windows",
@@ -248,6 +299,18 @@ WORDS = {
         "fast_sub": "Pagsisimula ng container: median ng 100 run sa Linux",
         "fast_big": "{x}× mas mabilis magsimula",
         "fast_line": "Isang static binary. Walang daemon na tatanungin. Walang shim na sisimulan.",
+        "tools_title": "Gumagana pa rin ang mga Docker tool mo",
+        "tools_sub": "Nakikipag-usap ang docker, Compose, buildx at kind sa Docker API ng podbag",
+        "migrate_line": "Kinokopya ang mga image, volume at nakahintong container. Nananatili ang pinagmulan.",
+        "k8s_title": "Nagpapatakbo rin ito ng mga Kubernetes pod",
+        "k8s_sub": "Direktang nakikipag-usap ang kubelet sa podbag: walang pause container, walang proseso bawat pod",
+        "k8s_line": "Sariling proseso ng runtime na may 30 pod (k3s), MiB",
+        "mac_title": "Sa Mac, nagpapahinga rin ang Linux VM",
+        "mac_sub": "Nagsasara ito pagkatapos ng 60 segundong walang ginagawa. Binubuksan ulit ito ng susunod na command.",
+        "vm_on": "tumatakbo",
+        "vm_off": "nakasara",
+        "vm_idle": "walang ginagawa",
+        "aria_more": " Gumagana ang Docker CLI, Compose, buildx at kind sa Docker API nito. Nagpapatakbo ito ng mga Kubernetes pod bilang runtime ng node: sa 30 pod, {node} MiB ang hawak ng mga proseso nito (containerd {node_containerd} MiB). Sa Mac, nagsasara ang Linux VM nito pagkatapos ng 60 segundong walang ginagawa.",
         "ways_title": "Gamitin ito sa paraang gusto mo",
         "ways_sub": "Iisang engine sa isang app, sa dashboard sa terminal at sa mga aralin",
         "desktop_s": "Para sa Linux, macOS at Windows",
@@ -299,6 +362,18 @@ WORDS = {
         "fast_sub": "Iniciar un contenedor: mediana de 100 ejecuciones en Linux",
         "fast_big": "Arranca {x}× más rápido",
         "fast_line": "Un solo binario estático. Sin demonio al que preguntar. Sin shim que arrancar.",
+        "tools_title": "Tus herramientas de Docker siguen funcionando",
+        "tools_sub": "docker, Compose, buildx y kind hablan con la API de Docker de podbag",
+        "migrate_line": "Copia imágenes, volúmenes y contenedores detenidos. El origen no cambia.",
+        "k8s_title": "También ejecuta pods de Kubernetes",
+        "k8s_sub": "El kubelet habla directamente con podbag: sin contenedor pause ni un proceso por pod",
+        "k8s_line": "Procesos propios del runtime con 30 pods (k3s), MiB",
+        "mac_title": "En un Mac, la VM Linux también descansa",
+        "mac_sub": "Se apaga tras 60 segundos sin uso. El siguiente comando la arranca de nuevo.",
+        "vm_on": "en marcha",
+        "vm_off": "apagada",
+        "vm_idle": "sin uso",
+        "aria_more": " La CLI de Docker, Compose, buildx y kind funcionan a través de su API de Docker. Ejecuta pods de Kubernetes como runtime de un nodo: con 30 pods sus procesos ocupan {node} MiB (containerd {node_containerd} MiB). En un Mac, su VM Linux se apaga tras 60 segundos sin uso.",
         "ways_title": "Úsalo a tu manera",
         "ways_sub": "El mismo motor en una app, en un panel de terminal y en lecciones",
         "desktop_s": "Para Linux, macOS y Windows",
@@ -348,6 +423,18 @@ WORDS = {
         "fast_sub": "Khởi động một container: trung vị của 100 lần chạy trên Linux",
         "fast_big": "Khởi động nhanh hơn {x} lần",
         "fast_line": "Một tệp nhị phân tĩnh. Không daemon để hỏi. Không shim để khởi động.",
+        "tools_title": "Công cụ Docker của bạn vẫn dùng được",
+        "tools_sub": "docker, Compose, buildx và kind làm việc với Docker API của podbag",
+        "migrate_line": "Sao chép image, volume và container đã dừng. Nguồn vẫn giữ nguyên.",
+        "k8s_title": "Nó cũng chạy pod Kubernetes",
+        "k8s_sub": "kubelet làm việc trực tiếp với podbag: không container pause, không tiến trình cho từng pod",
+        "k8s_line": "Tiến trình của chính runtime với 30 pod (k3s), MiB",
+        "mac_title": "Trên Mac, VM Linux cũng nghỉ",
+        "mac_sub": "VM tắt sau 60 giây không dùng. Lệnh tiếp theo sẽ bật lại.",
+        "vm_on": "đang chạy",
+        "vm_off": "đã tắt",
+        "vm_idle": "không dùng",
+        "aria_more": " Docker CLI, Compose, buildx và kind làm việc qua Docker API của nó. Nó chạy pod Kubernetes như runtime của một node: với 30 pod, các tiến trình của nó giữ {node} MiB (containerd {node_containerd} MiB). Trên Mac, VM Linux tắt sau 60 giây không dùng.",
         "ways_title": "Dùng theo cách của bạn",
         "ways_sub": "Cùng một công cụ trong ứng dụng, bảng điều khiển terminal và bài học",
         "desktop_s": "Cho Linux, macOS và Windows",
@@ -396,6 +483,18 @@ WORDS = {
         "fast_sub": "Запуск контейнера: медиана 100 запусков в Linux",
         "fast_big": "Запуск {x}× быстрее",
         "fast_line": "Один статический файл. Ни демона, ни shim.",
+        "tools_title": "Ваши инструменты Docker работают как прежде",
+        "tools_sub": "docker, Compose, buildx и kind работают через Docker API podbag",
+        "migrate_line": "Копирует образы, тома и остановленные контейнеры. Источник не меняется.",
+        "k8s_title": "Запускает и поды Kubernetes",
+        "k8s_sub": "kubelet обращается к podbag напрямую: без контейнера pause и без процесса на каждый под",
+        "k8s_line": "Собственные процессы среды выполнения при 30 подах (k3s), MiB",
+        "mac_title": "На Mac отдыхает и ВМ Linux",
+        "mac_sub": "Она выключается после 60 секунд простоя. Следующая команда запускает её снова.",
+        "vm_on": "работает",
+        "vm_off": "выключена",
+        "vm_idle": "простой",
+        "aria_more": " CLI Docker, Compose, buildx и kind работают через его Docker API. Он запускает поды Kubernetes как среда выполнения узла: при 30 подах его процессы занимают {node} MiB (containerd {node_containerd} MiB). На Mac его ВМ Linux выключается после 60 секунд простоя.",
         "ways_title": "Используйте как удобно",
         "ways_sub": "Один движок: в приложении, в панели в терминале и в уроках",
         "desktop_s": "Для Linux, macOS и Windows",
@@ -439,7 +538,8 @@ def speedup():
 
 def label(lang):
     """The picture's description, for screen readers (also podbag.dev's alt text)."""
-    return WORDS[lang]["aria"].format(x=times(speedup(), lang), **figures(lang))
+    w = WORDS[lang]
+    return (w["aria"] + w["aria_more"]).format(x=times(speedup(), lang), **figures(lang))
 
 
 def chip_width(name):
@@ -449,7 +549,7 @@ def chip_width(name):
 def build(lang):
     w = WORDS[lang]
     ui = app_labels(lang)
-    m = Motion(T)
+    m = Motion(T, SECONDS / T)
     o = []
     f = figures(lang)
     disk, disk_docker = best(DISK), value_of(DISK, "Docker")
@@ -500,10 +600,12 @@ def build(lang):
     widths = [text_width(word, 15) * 1.06 + 32 for word in w["chips"]]
     x = 400 - (sum(widths) + 12 * (len(widths) - 1)) / 2
     for i, (word, cw) in enumerate(zip(w["chips"], widths)):
-        o.append(f'<g class="{m.rise(1.5 + i * 0.2, t1)}"><rect x="{x:.1f}" y="284" width="{cw:.1f}" '
+        o.append(f'<g class="bob" style="animation-delay:{i * 0.3:.1f}s">'
+                 f'<g class="{m.rise(1.5 + i * 0.2, t1)}"><rect x="{x:.1f}" y="284" width="{cw:.1f}" '
                  f'height="34" rx="17" fill="{C["panel2"]}" stroke="{C["line"]}"/>'
-                 + text(x + cw / 2, 306, word, 15, C["ink"], 600, "middle") + "</g>")
+                 + text(x + cw / 2, 306, word, 15, C["ink"], 600, "middle") + "</g></g>")
         x += cw + 12
+    o.append(ping(m, 400, 88, 58, 0.9, C["accent"]))
     o.append("</g>")
 
     # 2. No daemon.
@@ -614,29 +716,162 @@ def build(lang):
                   width=720))
     o.append("</g>")
 
-    # 6. The ways to use it: the app, the terminal dashboard and Training.
-    t0, t1 = 26.2, 31.4
+    # 6. The Docker tools, through podbag's Docker API; and moving over from Docker.
+    t0, t1 = 26.2, 32.2
     o.append(f'<g class="{m.scene(t0, t1)}" opacity="0">')
-    o.append(text(400, 56, w["ways_title"], 26, C["ink"], 800, "middle", cls=m.rise(26.3, t1),
+    o.append(text(400, 56, w["tools_title"], 26, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, t1),
+                  width=740))
+    o.append(text(400, 82, w["tools_sub"], 15, C["muted"], None, "middle", cls=m.rise(t0 + 0.3, t1),
+                  width=740))
+    o.append(f'<g class="{m.rise(t0 + 0.5, t1)}"><rect x="352" y="150" width="120" height="76" rx="12" '
+             f'fill="{C["panel"]}" stroke="{C["accent"]}"/>'
+             + text(412, 183, "Docker API", 14, C["ink"], 700, "middle")
+             + text(412, 205, "docker.sock", 11, C["muted"], None, "middle", font=MONO) + "</g>")
+    o.append(f'<g class="{m.rise(t0 + 0.7, t1)}"><rect x="560" y="132" width="180" height="112" rx="16" '
+             f'fill="{C["panel"]}" stroke="{C["line"]}"/>' + logo(626, 144, 48)
+             + text(650, 222, "podbag", 20, C["ink"], 800, "middle") + "</g>")
+    for i, tool in enumerate(["docker", "docker compose", "docker buildx", "kind"]):
+        y, at = 108 + i * 42, t0 + 0.6 + i * 0.15
+        o.append(f'<g class="{m.rise(at, t1)}"><rect x="60" y="{y}" width="200" height="32" rx="8" '
+                 f'fill="{C["panel2"]}"/>' + text(76, y + 21, "$ " + tool, 13, C["ink"], None, font=MONO)
+                 + "</g>")
+        o.append(stroke(m, 260, y + 16, 352, 188, at + 0.3, at + 0.8, t1, C["line"], 1.5))
+        o.append(flow(m, 260, y + 16, 352, 188, at + 0.9, C["accent"], times=3, gap=1.0))
+    o.append(stroke(m, 472, 188, 560, 188, t0 + 1.4, t0 + 1.8, t1, C["line"], 1.5))
+    o.append(flow(m, 472, 188, 560, 188, t0 + 2.1, C["accent"], times=4, gap=0.8))
+    command = "podbag migrate --from docker --to podbag image alpine:latest"
+    o.append(f'<g class="{m.rise(t0 + 2.4, t1)}"><rect x="70" y="296" width="660" height="44" rx="10" '
+             f'fill="{C["panel2"]}" stroke="{C["line"]}"/>'
+             + text(90, 323, "$", 11.6, C["muted"], None, font=MONO)
+             + typed(m, 104, 323, command, 11.6, C["ink"], t0 + 2.9, t0 + 4.2, C["panel2"], caret_end=t1)
+             + "</g>")
+    o.append(text(400, 372, w["migrate_line"], 15, C["muted"], None, "middle",
+                  cls=m.rise(t0 + 4.3, t1), width=720))
+    o.append("</g>")
+
+    # 7. Kubernetes: the kubelet runs pods with podbag as the node's runtime.
+    t0, t1 = 32.2, 38.4
+    o.append(f'<g class="{m.scene(t0, t1)}" opacity="0">')
+    o.append(text(400, 56, w["k8s_title"], 26, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, t1),
+                  width=740))
+    o.append(text(400, 82, w["k8s_sub"], 15, C["muted"], None, "middle", cls=m.rise(t0 + 0.3, t1),
+                  width=740))
+    o.append(f'<g class="{m.rise(t0 + 0.5, t1)}"><rect x="50" y="108" width="130" height="50" rx="10" '
+             f'fill="{C["panel"]}" stroke="{C["line"]}"/>'
+             + text(115, 139, "kubelet", 14, C["ink"], None, "middle", font=MONO) + "</g>")
+    o.append(f'<g class="{m.rise(t0 + 0.7, t1)}"><rect x="250" y="108" width="200" height="50" rx="10" '
+             f'fill="{C["panel"]}" stroke="{C["accent"]}"/>'
+             + text(350, 139, "podbag cri serve", 14, C["ink"], None, "middle", font=MONO) + "</g>")
+    o.append(text(215, 126, "CRI", 11, C["muted"], None, "middle", cls=m.rise(t0 + 0.9, t1)))
+    o.append(stroke(m, 180, 133, 250, 133, t0 + 0.9, t0 + 1.2, t1, C["line"], 1.5))
+    o.append(flow(m, 180, 133, 250, 133, t0 + 1.3, C["accent"], times=5, gap=0.9, took=0.5))
+    o.append(stroke(m, 450, 133, 500, 133, t0 + 1.1, t0 + 1.4, t1, C["line"], 1.5))
+    for n in range(30):
+        px, py = 510 + (n % 10) * 24, 100 + (n // 10) * 24
+        o.append(f'<rect class="{m.pop(t0 + 1.4 + n * 0.05, t1)}" x="{px}" y="{py}" width="18" '
+                 f'height="18" rx="4" fill="{C["accent"]}" fill-opacity=".85" style="{FILL_BOX_CENTRE}"/>')
+    o.append(counter(m, 627, 192, [f"× {k}" for k in (5, 10, 15, 20, 25, 30)], t0 + 1.4, t0 + 2.9, t1,
+                     14, C["muted"], 700, "middle", MONO))
+    cx = 50
+    for i, name in enumerate(["kubectl exec", "kubectl attach", "volumes[].image"]):
+        cx += chip(cx, 176, name, cls=m.rise(t0 + 1.8 + i * 0.12, t1)) + 8
+    cx = 50
+    for i, name in enumerate(["seccomp", "AppArmor", "SELinux"]):
+        cx += chip(cx, 208, name, cls=m.rise(t0 + 2.2 + i * 0.12, t1)) + 8
+    o.append(text(400, 268, w["k8s_line"], 14, C["muted"], None, "middle", cls=m.rise(t0 + 2.6, t1),
                   width=720))
-    o.append(text(400, 82, w["ways_sub"], 15, C["muted"], None, "middle", cls=m.rise(26.5, t1),
+    rows = shown(NODE)
+    top = max(row[1] for row in rows)
+    for i, (name, value, mine) in enumerate(rows):
+        y, g0 = 284 + i * 36, t0 + 2.9 + i * 0.18
+        g1 = g0 + 1.0
+        o.append(text(250, y + 16, name, 15, C["ink"] if mine else C["muted"], 700 if mine else None,
+                      "end", cls=m.rise(t0 + 2.7 + i * 0.08, t1)))
+        width = max(4.0, 380 * value / top)
+        o.append(f'<rect class="{m.grow(g0, g1, t1)}" x="264" y="{y}" width="{width:.1f}" height="22" '
+                 f'rx="5" fill="{C["accent"] if mine else C["gray"]}" style="{FILL_BOX_LEFT}"/>')
+        if mine:
+            o.append(shine(m, 264, y, width, 22, 5, g1 + 0.15))
+        o.append(counter(m, 264 + width + 10, y + 16,
+                         [f"{number(value * k / 8, 1, lang)} MiB" for k in range(1, 9)], g0, g1, t1, 15,
+                         C["ink"], 700 if mine else None))
+    o.append("</g>")
+
+    # 8. On a Mac: the Linux VM shuts down when idle, and the next command starts it.
+    t0, t1 = 38.4, 44.4
+    idle, off, again = t0 + 1.9, t0 + 3.2, t0 + 5.0
+    o.append(f'<g class="{m.scene(t0, t1)}" opacity="0">')
+    o.append(text(400, 56, w["mac_title"], 26, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, t1),
+                  width=740))
+    o.append(text(400, 82, w["mac_sub"], 15, C["muted"], None, "middle", cls=m.rise(t0 + 0.3, t1),
+                  width=740))
+    o.append(f'<rect x="110" y="104" width="580" height="222" rx="16" fill="{C["panel"]}" '
+             f'stroke="{C["line"]}"/>' + text(132, 130, "macOS", 13, C["muted"], 600))
+    dim = m.frames([(0, "opacity:1"), (off, "opacity:1"), (off + 0.3, "opacity:.3"),
+                    (again, "opacity:.3"), (again + 0.3, "opacity:1"), (T, "opacity:1")])
+    o.append(f'<g class="{dim}"><rect x="140" y="144" width="330" height="160" rx="12" '
+             f'fill="{C["panel2"]}" stroke="{C["accent"]}"/>'
+             + text(160, 172, "Linux VM", 15, C["ink"], 700) + "</g>")
+    o.append(text(452, 172, w["vm_on"], 13, C["once"], 700, "end",
+                  cls=m.windows((t0 + 0.4, off + 0.1), (again + 0.2, t1)), width=130))
+    o.append(text(452, 172, w["vm_off"], 13, C["muted"], 700, "end", cls=m.show(off + 0.2, again + 0.1, 0.2),
+                  width=130))
+    cx = 160
+    for i, name in enumerate(["web", "api", "db"]):
+        shown_until = t0 + 1.0 + i * 0.3
+        cw = chip_width(name)
+        o.append(f'<g class="{m.show(t0 + 0.6, shown_until, 0.2)}"><rect x="{cx:.1f}" y="212" '
+                 f'width="{cw:.1f}" height="24" rx="6" fill="{C["panel"]}" stroke="{C["line"]}"/>'
+                 + text(cx + cw / 2, 228.5, name, 12, C["ink"], None, "middle", font=MONO) + "</g>")
+        cx += cw + 8
+    cw = chip_width("web")
+    o.append(f'<g class="{m.pop(again + 0.4, t1)}" style="{FILL_BOX_CENTRE}"><rect x="160" y="212" '
+             f'width="{cw:.1f}" height="24" rx="6" fill="{C["accent"]}"/>'
+             + text(160 + cw / 2, 228.5, "web", 12, "#1a1a19", None, "middle", font=MONO) + "</g>")
+    # The idle time runs out on a ring; then the VM is off.
+    around = 2 * 3.14159 * 44
+    ring = m.frames([(0, f"stroke-dashoffset:{around:.1f}"), (idle, f"stroke-dashoffset:{around:.1f}"),
+                     (off, "stroke-dashoffset:0"), (T, "stroke-dashoffset:0")])
+    o.append(f'<g class="{m.show(idle - 0.2, off + 0.3, 0.2)}"><circle cx="580" cy="216" r="44" fill="none" '
+             f'stroke="{C["line"]}" stroke-width="6"/><circle class="{ring}" cx="580" cy="216" r="44" '
+             f'fill="none" stroke="{C["accent"]}" stroke-width="6" stroke-linecap="round" '
+             f'stroke-dasharray="{around:.1f}" transform="rotate(-90 580 216)"/>'
+             + text(580, 286, w["vm_idle"], 12, C["muted"], None, "middle", width=160) + "</g>")
+    o.append(counter(m, 580, 222, [f"{k} s" for k in (10, 20, 30, 40, 50, 60)], idle, off, off + 0.3, 17,
+                     C["ink"], 700, "middle"))
+    o.append(icon_moon(554, 190, 52, C["muted"], cls=m.show(off + 0.3, again + 0.1, 0.25)))
+    command = "podbag run -d --name web nginx:alpine"
+    o.append(f'<g class="{m.rise(t0 + 3.4, t1)}"><rect x="110" y="342" width="580" height="42" rx="10" '
+             f'fill="{C["panel2"]}" stroke="{C["line"]}"/>'
+             + text(130, 368, "$", 11.6, C["muted"], None, font=MONO)
+             + typed(m, 144, 368, command, 11.6, C["ink"], t0 + 3.9, again - 0.1, C["panel2"], caret_end=t1)
+             + "</g>")
+    o.append(ping(m, 305, 224, 90, again + 0.1, C["accent"]))
+    o.append("</g>")
+
+    # 9. The ways to use it: the app, the terminal dashboard and Training.
+    t0, t1 = 44.4, 49.6
+    o.append(f'<g class="{m.scene(t0, t1)}" opacity="0">')
+    o.append(text(400, 56, w["ways_title"], 26, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, t1),
+                  width=720))
+    o.append(text(400, 82, w["ways_sub"], 15, C["muted"], None, "middle", cls=m.rise(t0 + 0.3, t1),
                   width=720))
     cards = [("Podbag Desktop", w["desktop_s"], SANS, desktop_mock),
              (w["tui_t"], "podbag tui", MONO, tui_mock),
              (w["training_t"], w["training_s"], SANS, training_mock)]
     for i, (title, sub, font, mock) in enumerate(cards):
         x, y = 40 + i * 246, 108
-        cls = m.rise(26.7 + i * 0.35, t1, dy=20)
+        cls = m.rise(t0 + 0.5 + i * 0.35, t1, dy=20)
         o.append(f'<g class="{cls}"><rect x="{x}" y="{y}" width="228" height="300" rx="14" '
                  f'fill="{C["panel"]}" stroke="{C["line"]}"/>'
                  + text(x + 114, y + 254, title, 18, C["ink"], 700, "middle", width=210)
                  + text(x + 114, y + 279, sub, 13, C["muted"], None, "middle", font=font,
                         width=210) + "</g>")
-        mock(o, m, x + 14, y + 14, cls, 26.7 + i * 0.35, t1, w, ui)
+        mock(o, m, x + 14, y + 14, cls, t0 + 0.5 + i * 0.35, t1, w, ui)
     o.append("</g>")
 
-    # 7. Get it: the last scene, which stays when motion is off.
-    t0 = 31.4
+    # 10. Get it: the last scene, which stays when motion is off.
+    t0 = 49.6
     o.append(f'<g class="{m.scene(t0, T)}">')
     o.append(logo(368, 34, 64, cls=m.drop(t0 + 0.1, T)))
     o.append(text(400, 148, "podbag", 50, C["ink"], 800, "middle", cls=m.rise(t0 + 0.4, T)))
@@ -650,6 +885,8 @@ def build(lang):
     o.append(text(400, 284, w["desktop_line"], 15, C["muted"], None, "middle",
                   cls=m.rise(t0 + 1.0, T), width=720))
     o.append(text(400, 334, "podbag.dev", 30, C["accent"], 800, "middle", cls=m.rise(t0 + 1.2, T)))
+    o.append(stroke(m, 318, 344, 482, 344, t0 + 1.7, t0 + 2.3, T, C["accent"], 3))
+    o.append(ping(m, 400, 66, 40, t0 + 0.8, C["accent"]))
     o.append(text(400, 366, "Apache-2.0 · github.com/SteelCrab/podbag", 15, C["muted"], None,
                   "middle", cls=m.rise(t0 + 1.4, T)))
     o.append("</g>")
@@ -822,7 +1059,7 @@ def main():
         out.write_text(svg)
         print("wrote", out)
         if "--video" in sys.argv:
-            render_video(svg, REPO / f"docs/media/{named('intro', lang)}.mp4", W, H, T)
+            render_video(svg, REPO / f"docs/media/{named('intro', lang)}.mp4", W, H, SECONDS)
 
 
 if __name__ == "__main__":

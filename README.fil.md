@@ -14,7 +14,7 @@ Puwede mong gamitin ang command line o ang [Podbag Desktop](#podbag-desktop).
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **Filipino** · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-fil.svg" alt="Intro video ng podbag. Laging tumatakbo ang mga daemon ng ibang engine; tumatakbo lang ang podbag habang may container, at walang tumatakbo kapag nakapahinga. Mga layer ang iniimbak ng iba; mga file ang iniimbak ng podbag, bawat isa nang isang beses: 903 MiB na disk sa halip na 2,970 MiB para sa 8 Spring service sa 2 release, at 342 MiB na page cache sa halip na 983 MiB. Nagsisimula ang container sa 5.9 ms, 12 beses na mas mabilis kaysa sa 73.7 ms ng Docker. Gamitin ito sa Podbag Desktop o sa dashboard sa terminal (podbag tui), at matuto sa 27 module ng Pagsasanay. Linux, macOS at Windows; podbag.dev." width="800">
+<img src="docs/images/intro-fil.svg" alt="Intro video ng podbag. Laging tumatakbo ang mga daemon ng ibang engine; tumatakbo lang ang podbag habang may container, at walang tumatakbo kapag nakapahinga. Mga layer ang iniimbak ng iba; mga file ang iniimbak ng podbag, bawat isa nang isang beses: 903 MiB na disk sa halip na 2,970 MiB para sa 8 Spring service sa 2 release, at 342 MiB na page cache sa halip na 983 MiB. Nagsisimula ang container sa 5.9 ms, 12 beses na mas mabilis kaysa sa 73.7 ms ng Docker. Gamitin ito sa Podbag Desktop o sa dashboard sa terminal (podbag tui), at matuto sa 27 module ng Pagsasanay. Linux, macOS at Windows; podbag.dev. Gumagana ang Docker CLI, Compose, buildx at kind sa Docker API nito. Nagpapatakbo ito ng mga Kubernetes pod bilang runtime ng node: sa 30 pod, 6.7 MiB ang hawak ng mga proseso nito (containerd 277 MiB). Sa Mac, nagsasara ang Linux VM nito pagkatapos ng 60 segundong walang ginagawa." width="800">
 
 <sub>Ang parehong intro bilang video: [intro-fil.mp4](docs/media/intro-fil.mp4).</sub>
 
@@ -159,7 +159,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Mga benchmark
 
-<img src="docs/images/perf-fil.svg" alt="Paghahambing ng podbag sa Docker, Podman at Kiri sa isang Linux VM: nagsisimula ang container sa 5.9 ms (Docker 73.7 ms); 109 MiB para sa 100 container (Docker 576 MiB); walang tumatakbo kapag walang container (Docker 202 MiB); 903 MiB na disk para sa 8 Spring service sa 2 release (Docker 2,970 MiB) at 342 MiB na page cache (Docker 983 MiB). Sa isang kind cluster, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 200 MiB)." width="800">
+<img src="docs/images/perf-fil.svg" alt="Paghahambing ng podbag sa Docker, Podman at Kiri sa isang Linux VM: nagsisimula ang container sa 5.9 ms (Docker 73.7 ms); 109 MiB para sa 100 container (Docker 576 MiB); walang tumatakbo kapag walang container (Docker 202 MiB); 903 MiB na disk para sa 8 Spring service sa 2 release (Docker 2,970 MiB) at 342 MiB na page cache (Docker 983 MiB). Sa isang kind cluster, 7.2 MiB ang hawak ng mga proseso ng engine (Docker 200 MiB). Bilang runtime ng Kubernetes node na may 30 pod, 6.7 MiB ang hawak ng mga proseso nito (containerd 277 MiB)." width="800">
 
 <sub>Ang parehong paghahambing bilang video: [perf-fil.mp4](docs/media/perf-fil.mp4).</sub>
 
@@ -181,7 +181,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Mga median sa iisang Linux VM: 4 CPU, 3.8 GiB, arm64.
 - Mga bersyon: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Lahat ng numero at kung paano sinukat: [docs/benchmarks.md](docs/benchmarks.md) at [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (Ingles).
-- Bilang runtime ng isang Kubernetes node sa k3s, na may 30 pod: 2 proseso sa 3.5 MiB ang podbag, laban sa 63 ng containerd (276 MiB) at 32 ng CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (Ingles).
+- Bilang runtime ng isang Kubernetes node sa k3s, na may 30 pod: 2 proseso sa 6.7 MiB ang podbag, laban sa 63 ng containerd (277 MiB) at 32 ng CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (Ingles).
 - Sa isang lokal na kind cluster na may isang node: 7.2 MiB ang hawak ng mga proseso ng podbag, laban sa 8.4 MiB ng Kiri, 18.0 MiB ng Podman at 199.7 MiB ng Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (Ingles).
 
 ## Paghahambing sa ibang tool

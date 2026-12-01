@@ -30,19 +30,19 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 
 - **The runtime's processes with 30 pods:**
   - count: containerd 63, CRI-O 32, podbag 2,
-  - memory (PSS): containerd 275.9 MiB, CRI-O 85.0 MiB, podbag 3.5 MiB.
-- **What 30 pods add to the memory the system holds:** containerd 247.5 MiB, CRI-O 59.4 MiB, podbag 39.4 MiB.
-- **One pod ready (median):** containerd 462 ms, CRI-O 432 ms, podbag 417 ms.
-- **30 pods ready:** containerd 2.2 s, CRI-O 2.1 s, podbag 1.7 s.
+  - memory (PSS): containerd 276.6 MiB, CRI-O 84.9 MiB, podbag 6.7 MiB.
+- **What 30 pods add to the memory the system holds:** containerd 252.1 MiB, CRI-O 65.6 MiB, podbag 43.5 MiB.
+- **One pod ready (median):** containerd 466 ms, CRI-O 421 ms, podbag 396 ms.
+- **30 pods ready:** containerd 2.3 s, CRI-O 2.0 s, podbag 1.8 s.
   - Most of the start time is Kubernetes itself, the same for all three.
-- **Disk for the two Python images:** containerd 394.5 MiB, CRI-O 311.1 MiB, podbag 272.8 MiB.
-- **`kubectl exec` (median):** containerd 54 ms, CRI-O 49 ms, podbag 49 ms.
+- **Disk for the two Python images:** containerd 394.5 MiB, CRI-O 311.0 MiB, podbag 273.9 MiB.
+- **`kubectl exec` (median):** containerd 53 ms, CRI-O 49 ms, podbag 55 ms.
 
 ## Setup
 
 ### Machine
 
-- One VM: Ubuntu 26.04.1 LTS, kernel 7.0.0-43-generic, aarch64, 4 CPUs,
+- One VM: Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic, aarch64, 4 CPUs,
   3.8 GiB of memory (lima on macOS).
 - One runtime at a time. No builds or tests ran in the VM meanwhile.
 
@@ -54,8 +54,8 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
   CoreDNS runs. At start, k3s also runs one short Helm job (`helm-install-gateway-api-crd`);
   it ends before anything is measured.
 - The kubelet uses the cgroupfs driver, and so do the three runtimes.
-- The VM's disk is nearly full. So eviction for disk space and image garbage collection
-  are off (`--kubelet-arg`), the same for all three.
+- Eviction for disk space and image garbage collection are off (`--kubelet-arg`), the
+  same for all three: the session does not depend on how full the VM's disk is.
 - The network: k3s's flannel (VXLAN), through its CNI plugins and its CNI
   configuration, for all three.
 - crictl v1.37.0.
@@ -70,7 +70,7 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
   drops the pause container (`drop_infra_ctr`) when a pod does not share one PID
   namespace, as here: it still pulls the pause image (registry.k8s.io/pause:3.10.2).
   Started with `--cgroup-manager cgroupfs --conmon-cgroup pod` and k3s's CNI folders.
-- **podbag:** `podbag cri serve`, podbag 0.1.0, a static release build of this
+- **podbag:** `podbag cri serve`, podbag 0.4.1, a static release build of this
   repository. No pause container, and no process per pod or container: one keeper
   process watches all containers.
 
@@ -96,24 +96,24 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 
 | | containerd (k3s's own) | CRI-O | podbag |
 |---|---|---|---|
-| Version | containerd v2.3.7-k3s1, runc 1.4.2 | CRI-O 1.37.4, crun 1.31, conmon 2.2.1 | podbag 0.1.0 (no OCI runtime) |
-| One pod: scale 0 → 1 until ready, median / p90 (ms, 10 runs) | 462 / 476 | 432 / 475 | 417 / 427 |
-| 30 pods: scale 0 → 30 until all are ready | 2.2 s | 2.1 s | 1.7 s |
-| `kubectl exec POD -- true`, median (ms) | 54 | 49 | 49 |
+| Version | containerd v2.3.7-k3s1, runc 1.4.2 | CRI-O 1.37.4, crun 1.31, conmon 2.2.1 | podbag 0.4.1 (no OCI runtime) |
+| One pod: scale 0 → 1 until ready, median / p90 (ms, 10 runs) | 466 / 475 | 421 / 446 | 396 / 424 |
+| 30 pods: scale 0 → 30 until all are ready | 2.3 s | 2.0 s | 1.8 s |
+| `kubectl exec POD -- true`, median (ms) | 53 | 49 | 55 |
 | At rest: the runtime's processes (of them pause) | 3 (1 pause) | 2 (0 pause) | 2 (0 pause) |
-| At rest: the runtime's processes, PSS | 115.1 MiB | 70.2 MiB | 3.4 MiB |
-| At rest: memory the system holds, by category (more than before k3s started) | 55.6 MiB | 47.3 MiB | 12.6 MiB |
+| At rest: the runtime's processes, PSS | 114.9 MiB | 70.3 MiB | 6.5 MiB |
+| At rest: memory the system holds, by category (more than before k3s started) | 50.5 MiB | 40.6 MiB | 12.2 MiB |
 | 30 pods: the runtime's processes (of them pause) | 63 (31 pause) | 32 (0 pause) | 2 (0 pause) |
-| 30 pods: the runtime's processes, PSS | 275.9 MiB | 85.0 MiB | 3.5 MiB |
-| … of it, anonymous memory (Pss_Anon: heaps and stacks, no program code) | 216.0 MiB | 45.5 MiB | 0.4 MiB |
-| … per pod (PSS) | 5486 KiB | 505 KiB | 4 KiB |
-| 30 pods: what they add to the memory the system holds, by category | 247.5 MiB | 59.4 MiB | 39.4 MiB |
-| … per pod | 8448 KiB | 2027 KiB | 1346 KiB |
-| 30 pods: change in MemTotal − MemAvailable (noisy) | 244.3 MiB | 68.3 MiB | 41.2 MiB |
-| The k3s server (the same for all): PSS at rest / with 30 pods | 566.8 MiB / 527.5 MiB | 610.3 MiB / 561.2 MiB | 571.8 MiB / 574.1 MiB |
-| Disk: `python:3.12-slim-bookworm` | 201.1 MiB | 158.7 MiB | 152.9 MiB |
-| Disk: then `python:3.12-slim-trixie` adds | 193.4 MiB | 152.3 MiB | 119.9 MiB |
-| Disk: both images | 394.5 MiB | 311.1 MiB | 272.8 MiB |
+| 30 pods: the runtime's processes, PSS | 276.6 MiB | 84.9 MiB | 6.7 MiB |
+| … of it, anonymous memory (Pss_Anon: heaps and stacks, no program code) | 215.9 MiB | 45.3 MiB | 0.6 MiB |
+| … per pod (PSS) | 5518 KiB | 499 KiB | 6 KiB |
+| 30 pods: what they add to the memory the system holds, by category | 252.1 MiB | 65.6 MiB | 43.5 MiB |
+| … per pod | 8605 KiB | 2239 KiB | 1484 KiB |
+| 30 pods: change in MemTotal − MemAvailable (noisy) | 252.6 MiB | 65.1 MiB | 36.4 MiB |
+| The k3s server (the same for all): PSS at rest / with 30 pods | 516.3 MiB / 555.2 MiB | 595.5 MiB / 555.3 MiB | 619.5 MiB / 536.3 MiB |
+| Disk: `python:3.12-slim-bookworm` | 201.1 MiB | 158.7 MiB | 153.0 MiB |
+| Disk: then `python:3.12-slim-trixie` adds | 193.4 MiB | 152.3 MiB | 120.8 MiB |
+| Disk: both images | 394.5 MiB | 311.0 MiB | 273.9 MiB |
 
 - "The runtime's processes":
   - containerd: containerd itself, one `containerd-shim-runc-v2` per pod, and the pause
@@ -132,11 +132,11 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
   - The k3s server's own anonymous memory is left out: it is the same program for all
     three, and its Go heap moves by tens of MiB. Its PSS has its own row.
   - lima's guest agent is left out too (it was stopped for the session).
-  - What 30 pods add, in each round, MiB: 247.5, 243.5, 247.8; 59.8, 59.4, 58.9; 36.9, 44.8, 38.4.
+  - What 30 pods add, in each round, MiB: 252.1, 256.1, 251.5; 68.3, 65.6, 64.8; 43.5, 42.1, 46.0.
 - The rounds, in the order of the columns:
-  - one pod, median ms: 462, 463, 458; 438, 432, 429; 415, 417, 418,
-  - one pod, p90 ms: 473, 476, 780; 441, 475, 743; 731, 426, 427,
-  - 30 pods, s: 2.1, 2.2, 2.3; 2.1, 2.0, 2.2; 1.7, 1.6, 1.7.
+  - one pod, median ms: 468, 457, 466; 391, 421, 424; 382, 413, 396,
+  - one pod, p90 ms: 485, 472, 475; 435, 448, 446; 423, 429, 424,
+  - 30 pods, s: 2.3, 2.2, 2.3; 2.2, 1.7, 2.0; 1.8, 1.8, 1.8.
 - About one start in ten took 0.3 s longer than the others, with every runtime. The
   p90 shows it in some rounds.
 - Disk is what the two images add to `du` of the runtime's image store (hard links
@@ -150,9 +150,9 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 - The time covers the whole path: the API server, the scheduler, the kubelet, the
   runtime, the CNI plugin (flannel) and the kubelet's report back. The runtime is only
   one part of it. The rest is the same for all three.
-- podbag is the fastest in both rows, but not by much: 417 ms for one pod, against
-  432 ms (CRI-O) and 462 ms (containerd).
-- With 30 pods at once, the gap grows: 1.7 s, against 2.1 s and 2.2 s.
+- podbag is the fastest in both rows, but not by much: 396 ms for one pod, against
+  421 ms (CRI-O) and 466 ms (containerd).
+- With 30 pods at once: 1.8 s, against 2.0 s and 2.3 s.
 - What podbag does not do for each pod:
   - start a pause container (containerd),
   - start a monitor process for each container (a shim, or conmon),
@@ -160,7 +160,8 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 
 ### `kubectl exec`
 
-- 49–54 ms for all three. Most of it is the `kubectl` process and the API server.
+- 49–55 ms for all three: CRI-O 49 ms, containerd 53 ms, podbag 55 ms. Most of it is the
+  `kubectl` process and the API server.
 
 ### Processes
 
@@ -180,23 +181,24 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 - **The runtime's own processes:**
   - containerd: 5.4 MiB more per pod. Nearly all of it is the shim's Go heap.
   - CRI-O: about 0.5 MiB per pod, for its conmon.
-  - podbag: 4 KiB per pod. Its two processes take 3.4 MiB at rest and 3.5 MiB with 30
-    pods.
-- **What 30 pods add to the system:** 248 MiB (containerd), 59 MiB (CRI-O), 39 MiB
+  - podbag: 6 KiB per pod. Its two processes take 6.5 MiB at rest and 6.7 MiB with 30
+    pods. They map more of the podbag program than in 0.1.0 (3.4 and 3.5 MiB), which was
+    half the size; their own heaps and stacks are 0.6 MiB.
+- **What 30 pods add to the system:** 252 MiB (containerd), 66 MiB (CRI-O), 44 MiB
   (podbag).
-  - podbag's 39 MiB is mostly the pods themselves: their `sleep` processes and the
+  - podbag's 44 MiB is mostly the pods themselves: their `sleep` processes and the
     kernel's memory for their namespaces, cgroups and network devices. Every runtime
     pays this part.
 - **At rest:** the runtime's processes take 115 MiB (containerd), 70 MiB (CRI-O) and
-  3.4 MiB (podbag).
+  6.5 MiB (podbag).
 - **containerd shares its code with k3s:** k3s's containerd is the k3s program itself,
   started under another name. The two processes share its code pages, and PSS gives
   half of them to each.
   - So the k3s server's PSS is lower in the containerd column.
   - A containerd that is installed on its own maps its own, smaller program instead.
-  - The anonymous memory (heaps and stacks) does not depend on this: at rest, 39 MiB
-    (containerd), 31 MiB (CRI-O) and 0.3 MiB (podbag).
-- **The k3s server** itself takes 530–610 MiB, whatever the runtime. On a node this
+  - The anonymous memory (heaps and stacks) does not depend on this: at rest, 38 MiB
+    (containerd), 31 MiB (CRI-O) and 0.4 MiB (podbag).
+- **The k3s server** itself takes 520–620 MiB, whatever the runtime. On a node this
   small, it is the largest part.
 
 ### Disk
@@ -207,7 +209,7 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 - podbag stores each distinct file once, across images. The two Python images have
   different Debian bases, so their layers share nothing, but many of their files are
   the same.
-- The second image adds 120 MiB to podbag, 152 MiB to CRI-O and 193 MiB to containerd.
+- The second image adds 121 MiB to podbag, 152 MiB to CRI-O and 193 MiB to containerd.
   These are the same figures as in [benchmarks.md](benchmarks.md#disk), for podbag,
   Podman and Docker.
 
@@ -223,8 +225,7 @@ containerd and CRI-O. All three run under the same k3s, in the same VM.
 - CRI-O runs crun, its default; containerd runs runc. Both are what each one ships.
 - containerd is k3s's embedded build. A node with containerd installed on its own runs
   separate programs, and its memory figures can differ.
-- The VM's disk was nearly full. So eviction for disk space and image garbage collection
-  were off, for all three.
+- Eviction for disk space and image garbage collection were off, for all three.
 - A rootless containerd and BuildKit of the VM's user ran, idle, during the session. They
   are the same for all three, and they are not counted.
 - The first session found a bug in podbag's CRI server: it gave the kubelet only 64 KiB

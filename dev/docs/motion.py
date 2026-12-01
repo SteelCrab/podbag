@@ -33,10 +33,12 @@ EASE_OUT = "animation-timing-function:cubic-bezier(.2,.7,.2,1)"
 
 
 class Motion:
-    """Keyframe animations that all run on one loop of `loop` seconds."""
+    """Keyframe animations that all run on one loop of `loop` seconds. With `pace`, the loop
+    plays that many times slower: the times in a script stay as they are."""
 
-    def __init__(self, loop):
+    def __init__(self, loop, pace=1.0):
         self.loop = loop
+        self.pace = pace
         self.css = []
         self.count = 0
 
@@ -52,7 +54,7 @@ class Motion:
             last = pct
             out.append(f"{pct:g}%{{{decl}}}")
         self.css.append(f"@keyframes {name}{{{''.join(out)}}}"
-                        f".{name}{{animation:{name} {self.loop:g}s linear infinite both}}")
+                        f".{name}{{animation:{name} {self.loop * self.pace:g}s linear infinite both}}")
         return f"m {name}"
 
     def window(self, t0, t1, ramp=0.4):
@@ -154,7 +156,9 @@ class Motion:
     def style(self):
         return ("<style>" + "".join(self.css) + ".beat{animation:beat 1.2s ease-in-out "
                 "infinite}@keyframes beat{50%{opacity:.35}}"
-                "@media (prefers-reduced-motion: reduce){.m,.beat{animation:none!important}}"
+                ".bob{animation:bob 2.4s ease-in-out infinite}"
+                "@keyframes bob{50%{transform:translateY(-5px)}}"
+                "@media (prefers-reduced-motion: reduce){.m,.beat,.bob{animation:none!important}}"
                 "</style>")
 
 
@@ -239,6 +243,63 @@ def ambient(m, w, h):
                         (m.loop / 2, f"transform:translate({dx}px,{dy}px);{drift}"),
                         (m.loop, "transform:translate(0px,0px)")])
         out.append(f'<circle class="{cls}" cx="{cx:.0f}" cy="{cy:.0f}" r="{r}" fill="url(#glow)"/>')
+    # Small lights that rise slowly, each on its own part of the loop.
+    seed = 7
+    for i in range(18):
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x = 20 + seed % (w - 40)
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        y = 60 + seed % (h - 80)
+        rise = 70 + seed % 90
+        start = m.loop * (i % 6) / 6
+        span = m.loop / 2
+        stops = [(0, "opacity:0;transform:translateY(0px)"),
+                 (start, "opacity:0;transform:translateY(0px)"),
+                 (start + span * 0.2, f"opacity:.5;transform:translateY({-rise * 0.2:.0f}px)"),
+                 (start + span * 0.8, f"opacity:.5;transform:translateY({-rise * 0.8:.0f}px)"),
+                 (min(start + span, m.loop), f"opacity:0;transform:translateY({-rise}px)"),
+                 (m.loop, f"opacity:0;transform:translateY({-rise}px)")]
+        stops = [st for n, st in enumerate(stops) if n == 0 or st[0] > stops[n - 1][0] or n == len(stops) - 1]
+        out.append(f'<circle class="{m.frames(stops)}" cx="{x}" cy="{y}" r="{1.2 + (seed % 3) * 0.5:.1f}" '
+                   f'fill="{DARK["accent"]}"/>')
+    return "".join(out)
+
+
+def ping(m, cx, cy, r, t0, color, times=2):
+    """Rings that spread out from a point, from t0."""
+    out = []
+    for i in range(times):
+        at = t0 + i * 0.5
+        cls = m.frames([(0, "opacity:0;transform:scale(.4)"), (at - 0.02, "opacity:0;transform:scale(.4)"),
+                        (at, f"opacity:.7;transform:scale(.4);{EASE_OUT}"),
+                        (at + 0.9, "opacity:0;transform:scale(1.5)"), (m.loop, "opacity:0;transform:scale(1.5)")])
+        out.append(f'<circle class="{cls}" cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" fill="none" stroke="{color}" '
+                   f'stroke-width="2" style="{FILL_BOX_CENTRE}"/>')
+    return "".join(out)
+
+
+def stroke(m, x1, y1, x2, y2, t0, t1, end, color, width=2, dash=None):
+    """A line drawn from its first point to its second between t0 and t1; fades at end."""
+    length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+    cls = m.frames([(0, f"opacity:1;stroke-dashoffset:{length:.1f}"),
+                    (t0, f"opacity:1;stroke-dashoffset:{length:.1f};{EASE_OUT}"),
+                    (t1, "opacity:1;stroke-dashoffset:0"), (end - 0.3, "opacity:1;stroke-dashoffset:0"),
+                    (end, "opacity:0;stroke-dashoffset:0"), (m.loop, "opacity:0;stroke-dashoffset:0")])
+    return (f'<line class="{cls}" x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" '
+            f'stroke-width="{width}" stroke-linecap="round" stroke-dasharray="{length:.1f}"/>')
+
+
+def flow(m, x1, y1, x2, y2, t0, color, times=3, gap=0.7, took=0.6, r=4):
+    """Dots that run from the first point to the second, one after another from t0."""
+    out = []
+    for i in range(times):
+        at = t0 + i * gap
+        a, b = f"transform:translate({x1:.1f}px,{y1:.1f}px)", f"transform:translate({x2:.1f}px,{y2:.1f}px)"
+        cls = m.frames([(0, f"opacity:0;{a}"), (at - 0.02, f"opacity:0;{a}"),
+                        (at, f"opacity:1;{a};animation-timing-function:ease-in-out"),
+                        (at + took, f"opacity:1;{b}"), (at + took + 0.1, f"opacity:0;{b}"),
+                        (m.loop, f"opacity:0;{b}")])
+        out.append(f'<circle class="{cls}" r="{r}" fill="{color}"/>')
     return "".join(out)
 
 
@@ -258,6 +319,7 @@ def shine(m, x, y, w, h, rx, t0):
     """A light that sweeps once along a bar from t0."""
     clip = m.uid()
     sweep = m.frames([(0, "opacity:0;transform:translateX(0px)"),
+                      (t0 - 0.02, "opacity:0;transform:translateX(0px)"),
                       (t0, f"opacity:1;transform:translateX(0px);{EASE_OUT}"),
                       (t0 + 0.9, f"opacity:1;transform:translateX({w + 60:.1f}px)"),
                       (t0 + 0.95, f"opacity:0;transform:translateX({w + 60:.1f}px)"),

@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from motion import (DARK as C, FILL_BOX_CENTRE, FILL_BOX_LEFT, MONO, REPO, Motion,  # noqa: E402
-                    counter, icon_chip, icon_disk, icon_ram, logo, named, number,
+                    counter, icon_chip, icon_disk, icon_ram, logo, named, number, ping,
                     render_video, shine, svg_doc, text, typed)
 from perf import KIND as ENGINE, PODBAG, best, langs, less, mib, shown, times, value_of  # noqa: E402
 
@@ -253,7 +253,9 @@ def build(lang):
     icons = [icon_chip, icon_ram, icon_disk]
     for i, icon in enumerate(icons):
         x = 400 - (len(icons) * 64 - 20) / 2 + i * 64
-        o.append(icon(x, 252, 44, PODBAG, cls=m.pop(1.2 + i * 0.12, t1), style=FILL_BOX_CENTRE))
+        o.append(f'<g class="bob" style="animation-delay:{i * 0.2:.1f}s">'
+                 + icon(x, 252, 44, PODBAG, cls=m.pop(1.2 + i * 0.12, t1), style=FILL_BOX_CENTRE) + "</g>")
+    o.append(ping(m, 400, 84, 40, 0.9, PODBAG))
     o.append("</g>")
 
     # kind at work: the commands typed, then its steps.
@@ -294,16 +296,19 @@ def build(lang):
     o.append(f'<g class="{m.scene(t0, T)}">')
     o.append(text(400, 72, w["summary"], 30, C["ink"], 800, "middle", cls=m.rise(t0 + 0.1, T),
                   width=720))
-    cards = [(icon_chip, f"{f['mem']} MiB", w["card_mem"], f"{f['mem_docker']} MiB"),
-             (icon_ram, f"{f['cache']} MiB", w["card_cache"], f"{f['cache_docker']} MiB"),
-             (icon_disk, f"{f['disk']} MiB", w["card_disk"], f"{f['disk_docker']} MiB")]
-    for i, (icon, value, what, docker) in enumerate(cards):
+    cards = [(icon_chip, best(ENGINE), 1, w["card_mem"], f"{f['mem_docker']} MiB"),
+             (icon_ram, best(CACHE), 0, w["card_cache"], f"{f['cache_docker']} MiB"),
+             (icon_disk, best(DISK), 0, w["card_disk"], f"{f['disk_docker']} MiB")]
+    for i, (icon, value, decimals, what, docker) in enumerate(cards):
         x = 70 + i * 230
-        cls = m.rise(t0 + 0.3 + i * 0.15, T)
+        at = t0 + 0.3 + i * 0.15
+        cls = m.rise(at, T)
         o.append(f'<g class="{cls}"><rect x="{x}" y="104" width="200" height="208" rx="14" '
                  f'fill="{C["panel"]}" stroke="{C["line"]}"/>'
                  + icon(x + 78, 122, 44, PODBAG)
-                 + text(x + 100, 214, value, 26, PODBAG, 800, "middle", width=184)
+                 + counter(m, x + 100, 214,
+                           [f"{number(value * k / 8, decimals, lang)} MiB" for k in range(1, 9)],
+                           at + 0.2, at + 1.2, T, 26, PODBAG, 800, "middle")
                  + text(x + 100, 242, what, 13.5, C["ink"], None, "middle", width=184)
                  + text(x + 100, 290, w["docker_was"].format(v=docker), 12.5, C["muted"], None,
                         "middle", width=184) + "</g>")

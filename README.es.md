@@ -14,7 +14,7 @@ Puedes usar la línea de comandos o [Podbag Desktop](#podbag-desktop).
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · **Español** · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-es.svg" alt="Vídeo de introducción a podbag. Otros motores mantienen demonios en marcha; podbag solo funciona mientras hay contenedores y, en reposo, no ejecuta nada. Otros guardan capas; podbag guarda archivos, cada uno una vez: 903 MiB de disco en lugar de 2.970 MiB para 8 servicios Spring en 2 versiones, y 342 MiB de caché de páginas en lugar de 983 MiB. Un contenedor arranca en 5,9 ms, 12 veces más rápido que los 73,7 ms de Docker. Úsalo en Podbag Desktop o en el panel de la terminal (podbag tui), y aprende con 27 módulos de Formación. Linux, macOS y Windows; podbag.dev." width="800">
+<img src="docs/images/intro-es.svg" alt="Vídeo de introducción a podbag. Otros motores mantienen demonios en marcha; podbag solo funciona mientras hay contenedores y, en reposo, no ejecuta nada. Otros guardan capas; podbag guarda archivos, cada uno una vez: 903 MiB de disco en lugar de 2.970 MiB para 8 servicios Spring en 2 versiones, y 342 MiB de caché de páginas en lugar de 983 MiB. Un contenedor arranca en 5,9 ms, 12 veces más rápido que los 73,7 ms de Docker. Úsalo en Podbag Desktop o en el panel de la terminal (podbag tui), y aprende con 27 módulos de Formación. Linux, macOS y Windows; podbag.dev. La CLI de Docker, Compose, buildx y kind funcionan a través de su API de Docker. Ejecuta pods de Kubernetes como runtime de un nodo: con 30 pods sus procesos ocupan 6,7 MiB (containerd 277 MiB). En un Mac, su VM Linux se apaga tras 60 segundos sin uso." width="800">
 
 <sub>La misma introducción en vídeo: [intro-es.mp4](docs/media/intro-es.mp4).</sub>
 
@@ -159,7 +159,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 ## Rendimiento
 
-<img src="docs/images/perf-es.svg" alt="Comparación de podbag con Docker, Podman y Kiri en una VM Linux: un contenedor arranca en 5,9 ms (Docker 73,7 ms); 100 contenedores ocupan 109 MiB (Docker 576 MiB); sin contenedores no queda nada en marcha (Docker 202 MiB); 8 servicios Spring en 2 versiones ocupan 903 MiB de disco (Docker 2.970 MiB) y 342 MiB de caché de páginas (Docker 983 MiB). Con un clúster de kind, los procesos del motor ocupan 7,2 MiB (Docker 200 MiB)." width="800">
+<img src="docs/images/perf-es.svg" alt="Comparación de podbag con Docker, Podman y Kiri en una VM Linux: un contenedor arranca en 5,9 ms (Docker 73,7 ms); 100 contenedores ocupan 109 MiB (Docker 576 MiB); sin contenedores no queda nada en marcha (Docker 202 MiB); 8 servicios Spring en 2 versiones ocupan 903 MiB de disco (Docker 2.970 MiB) y 342 MiB de caché de páginas (Docker 983 MiB). Con un clúster de kind, los procesos del motor ocupan 7,2 MiB (Docker 200 MiB). Como runtime de un nodo de Kubernetes con 30 pods, sus procesos ocupan 6,7 MiB (containerd 277 MiB)." width="800">
 
 <sub>La misma comparación en vídeo: [perf-es.mp4](docs/media/perf-es.mp4).</sub>
 
@@ -181,7 +181,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 - Medianas en una VM Linux: 4 CPU, 3,8 GiB, arm64.
 - Versiones: podbag 0.4.1, Podman 5.7.0, Docker 29.1.3, Kiri 0.2.1.
 - Todos los números y cómo se midieron: [docs/benchmarks.md](docs/benchmarks.md) y [docs/benchmarks-msa.md](docs/benchmarks-msa.md) (en inglés).
-- Como runtime de un nodo de Kubernetes con k3s, con 30 pods: 2 procesos en 3,5 MiB, frente a los 63 de containerd (276 MiB) y los 32 de CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (en inglés).
+- Como runtime de un nodo de Kubernetes con k3s, con 30 pods: 2 procesos en 6,7 MiB, frente a los 63 de containerd (277 MiB) y los 32 de CRI-O (85 MiB): [docs/benchmarks-k8s.md](docs/benchmarks-k8s.md) (en inglés).
 - Con un clúster local de kind de un nodo: los procesos de podbag ocupan 7,2 MiB, frente a 8,4 MiB de Kiri, 18,0 MiB de Podman y 199,7 MiB de Docker: [docs/benchmarks-kind.md](docs/benchmarks-kind.md) (en inglés).
 
 ## Comparación con otras herramientas
