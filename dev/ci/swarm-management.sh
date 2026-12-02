@@ -3,9 +3,8 @@
 set -euo pipefail
 [[ $$ == 1 ]]
 work=$1 podbag=$2 archive=$3 files=$4
-mount --make-rprivate /
-mount -t tmpfs tmpfs /run
-ip link set lo up
+# shellcheck source=dev/ci/swarm-namespace.sh
+source "$(dirname "$0")/swarm-namespace.sh"
 ip link add localnet type dummy
 ip addr add 192.0.2.20/24 dev localnet
 ip link set localnet up
@@ -25,7 +24,7 @@ printf 'sample-settings' | "$podbag" config create settings - >/dev/null
 "$podbag" service create --detach --no-resolve-image --name workload --secret credential \
     --config source=settings,target=/settings --constraint node.labels.env==test nginx:alpine >/dev/null
 wait_for() {
-    for attempt in {1..80}; do
+    for _ in {1..80}; do
         if "$@"; then return 0; fi
         sleep 0.5
     done

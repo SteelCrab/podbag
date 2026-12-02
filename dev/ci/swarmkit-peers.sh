@@ -63,9 +63,8 @@ fi
 work=$2 manager=$3 podbag=$4 files=$5
 lab="$work/$manager"
 mkdir -m 700 "$lab"
-mount --make-rprivate /
-mount -t tmpfs tmpfs /run
-ip link set lo up
+# shellcheck source=dev/ci/swarm-namespace.sh
+source "$(dirname "$0")/swarm-namespace.sh"
 ip netns add dockerlab
 ip link add podpeer type veth peer name dockerpeer
 ip link set dockerpeer netns dockerlab

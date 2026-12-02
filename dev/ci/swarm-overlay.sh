@@ -2,9 +2,8 @@
 # The parent runs this script as PID 1 in disposable mount and network namespaces.
 set -euo pipefail
 [[ $$ == 1 ]]
-mount --make-rprivate /
-mount -t tmpfs tmpfs /run
-ip link set lo up
+# shellcheck source=dev/ci/swarm-namespace.sh
+source "$(dirname "$0")/swarm-namespace.sh"
 
 work=$1
 podbag=$2
