@@ -11,6 +11,10 @@ pub mod lab;
 pub mod local_kubernetes;
 pub mod model_runner;
 pub mod run;
+pub mod shell;
+pub mod system_tray;
+pub mod terminal_cli;
+pub mod training;
 pub mod tutorial;
 
 use crate::client::{Choice, Target};
@@ -76,4 +80,15 @@ pub fn importable_images(
             size,
         })
         .collect())
+}
+
+/// Lowercase, without accents and in compatibility forms (as NFKD folds them).
+pub fn fold_search(text: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    text.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+        .trim()
+        .to_string()
 }

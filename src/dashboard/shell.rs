@@ -1,6 +1,6 @@
 //! A shell in a container, and terminal windows.
 
-use podbag::client::{Choice, Target};
+use crate::client::{Choice, Target};
 use std::path::Path;
 
 /// A container id or name that is safe in a command line.
@@ -83,12 +83,20 @@ pub fn open_shell(shell: &Shell) -> Result<(), String> {
 /// Open a terminal window that runs `argv` (None: a plain shell). False when no
 /// terminal app was found.
 pub fn open_terminal(argv: Option<&[String]>) -> bool {
+    if argv.is_some_and(|args| args.is_empty()) {
+        return false;
+    }
     let Some(argv) = argv else {
         return if cfg!(target_os = "macos") {
-            std::process::Command::new("open")
-                .args(["-a", "Terminal"])
-                .spawn()
-                .is_ok()
+            std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"Terminal\" to do script \"\"",
+                    "-e",
+                    "tell application \"Terminal\" to activate",
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success())
         } else if cfg!(windows) {
             std::process::Command::new("cmd")
                 .args(["/C", "start", "cmd"])
@@ -110,8 +118,8 @@ pub fn open_terminal(argv: Option<&[String]>) -> bool {
         );
         std::process::Command::new("osascript")
             .args(["-e", &script])
-            .spawn()
-            .is_ok()
+            .output()
+            .is_ok_and(|out| out.status.success())
     } else if cfg!(windows) {
         {
             #[cfg(windows)]
@@ -135,6 +143,12 @@ pub fn open_terminal(argv: Option<&[String]>) -> bool {
 
 /// The first terminal found: $TERMINAL, then the common ones.
 fn linux_terminal(argv: &[String]) -> bool {
+    if ["TERMINAL", "WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none_or(|v| v.is_empty()))
+    {
+        return false;
+    }
     let mut candidates: Vec<(String, &str)> = Vec::new();
     if let Ok(t) = std::env::var("TERMINAL") {
         candidates.push((t, "-e"));
@@ -163,7 +177,7 @@ fn linux_terminal(argv: &[String]) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use podbag::client::Endpoint;
+    use crate::client::Endpoint;
 
     fn docker_at(path: impl Into<std::path::PathBuf>) -> Target {
         Target {
@@ -213,6 +227,34 @@ mod tests {
         .unwrap();
         assert_eq!(shell.argv, ["/opt/podbag", "exec", "-it", "web", "sh"]);
         assert_eq!(shell.by_hand, "podbag exec -it web sh");
+    }
+
+    #[test]
+    fn new_terminal_keeps_the_named_engine_and_quotes_its_socket_path() {
+        let target = docker_at("/Users/example/My team's engine/docker.sock");
+        let shell = shell_command(
+            &target,
+            Path::new("podbag"),
+            Path::new("/tools/docker"),
+            "worker",
+        )
+        .unwrap();
+        assert_eq!(
+            shell.argv,
+            [
+                "/tools/docker",
+                "--host=unix:///Users/example/My team's engine/docker.sock",
+                "exec",
+                "-it",
+                "worker",
+                "sh"
+            ]
+        );
+        assert!(
+            shell
+                .by_hand
+                .contains(r"'--host=unix:///Users/example/My team'\''s engine/docker.sock'")
+        );
     }
 
     #[test]

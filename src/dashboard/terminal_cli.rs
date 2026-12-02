@@ -36,7 +36,7 @@ pub fn status(app_cli: &Path, found: Option<&Path>) -> Status {
         None => "missing",
         Some(p) => {
             let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-            if Some(&real) == own.as_ref() || podbag::upgrade::package_of(&real).is_some() {
+            if Some(&real) == own.as_ref() || crate::upgrade::package_of(&real).is_some() {
                 "app"
             } else {
                 "other"
@@ -53,7 +53,7 @@ pub fn status(app_cli: &Path, found: Option<&Path>) -> Status {
 
 /// What a terminal runs now.
 pub fn current(app_cli: &Path) -> Status {
-    status(app_cli, podbag::client::podbag_on_path().as_deref())
+    status(app_cli, crate::client::podbag_on_path().as_deref())
 }
 
 #[cfg(unix)]

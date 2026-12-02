@@ -21,7 +21,7 @@ pub struct Words {
 pub struct Pack {
     format: String,
     pub starter: String,
-    translations: BTreeMap<String, Words>,
+    pub translations: BTreeMap<String, Words>,
 }
 #[derive(Serialize, Deserialize, PartialEq)]
 pub struct Installed {
@@ -34,10 +34,14 @@ pub fn read_pack(path: &Path) -> std::result::Result<Pack, String> {
     File::open(path)
         .and_then(|f| f.take(65537).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
+    parse_pack(&bytes)
+}
+
+pub fn parse_pack(bytes: &[u8]) -> Result<Pack, String> {
     if bytes.len() > 65536 {
         return Err("tutorial.invalid".into());
     }
-    let pack: Pack = serde_json::from_slice(&bytes).map_err(|_| "tutorial.invalid")?;
+    let pack: Pack = serde_json::from_slice(bytes).map_err(|_| "tutorial.invalid")?;
     if valid_pack(&pack) {
         Ok(pack)
     } else {

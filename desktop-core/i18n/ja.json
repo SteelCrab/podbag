@@ -531,6 +531,8 @@
   "tray.vmStopped": "VM：停止中",
   "tray.running": "実行中：{n}",
   "tray.runningUnknown": "実行中：–",
+  "tray.openTui": "ターミナルダッシュボードを開く",
+  "tray.tuiSettings": "ターミナルダッシュボード設定…",
   "tray.open": "podbagを開く",
   "tray.startVm": "VMを開始",
   "tray.stopVm": "VMを停止",

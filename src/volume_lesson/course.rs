@@ -758,7 +758,7 @@ fn unmet() -> io::Error {
     io::Error::other("The practice result did not match this step.")
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Instruction {
     pub key: String,
     pub names: BTreeMap<String, String>,
@@ -1074,7 +1074,7 @@ pub fn view(
         {
             expects(&step, port, action, target)?;
             perform(&client, action, target)?;
-            ui_step(&root, &mut attempt, action, target, None)?
+            ui_step(&root, &mut attempt, action, target, None, None)?
         }
         ("inspect-failed", Check::DesktopInspectExited { name })
         | ("ports", Check::DesktopPorts { name })
@@ -1330,6 +1330,7 @@ fn ui_step(
     action: &str,
     name: &str,
     seen: Option<serde_json::Value>,
+    open_web: Option<fn(u16) -> io::Result<()>>,
 ) -> io::Result<Shown> {
     let step = attempt.step()?;
     let port = attempt.port;
@@ -1370,13 +1371,18 @@ fn ui_step(
             Shown::default()
         }
     };
+    if action == OPEN_WEB
+        && let Some(open) = open_web
+    {
+        open(port)?;
+    }
     attempt.advance(root)?;
     Ok(shown)
 }
 
 /// A UI did ACTION on NAME: under the course lock, check and advance.
 pub fn ui_action(root: &Path, action: &str, name: &str) -> io::Result<Snapshot> {
-    locked_ui_step(root, None, action, name, None)?
+    locked_ui_step(root, None, action, name, None, None)?
         .ok_or_else(|| io::Error::other("Invalid Training step."))
 }
 
@@ -1394,12 +1400,23 @@ pub struct UiReport {
 /// As `ui_action`, while the attempt is still at REPORT's step. Ok(None): another report
 /// for that step has advanced it (two inspects before the first report), and nothing changes.
 pub fn ui_report(root: &Path, report: &UiReport) -> io::Result<Option<Snapshot>> {
+    ui_report_with_browser(root, report, None)
+}
+
+/// After the browser step's HTTP response and container match, hand the verified loopback
+/// port to the browser. A failed handoff leaves the attempt at the same step.
+pub fn ui_report_with_browser(
+    root: &Path,
+    report: &UiReport,
+    open_web: Option<fn(u16) -> io::Result<()>>,
+) -> io::Result<Option<Snapshot>> {
     locked_ui_step(
         root,
         Some(&report.step),
         &report.action,
         &report.name,
         report.seen.clone(),
+        open_web,
     )
 }
 
@@ -1411,6 +1428,7 @@ fn locked_ui_step(
     action: &str,
     name: &str,
     seen: Option<serde_json::Value>,
+    open_web: Option<fn(u16) -> io::Result<()>>,
 ) -> io::Result<Option<Snapshot>> {
     if !Attempt::active(root) || root.join("run/closing").exists() {
         return Err(io::Error::other("The practice session has ended."));
@@ -1422,7 +1440,7 @@ fn locked_ui_step(
     {
         return Ok(None);
     }
-    let shown = ui_step(root, &mut attempt, action, name, seen)?;
+    let shown = ui_step(root, &mut attempt, action, name, seen, open_web)?;
     let session = root
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -2441,6 +2459,51 @@ mod tests {
             id,
             engine,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_browser_handoff_keeps_the_verified_step() {
+        let page = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = page.local_addr().unwrap().port();
+        let mut web = row("lab-web", "running");
+        web["Ports"] =
+            json!([{"IP":"127.0.0.1","PrivatePort":8080,"PublicPort":port,"Type":"tcp"}]);
+        let course = fixture("web-basics");
+        let d = desktop(&course, "browser", lists(json!([web]), &[]));
+        let root = d._session.path();
+        let mut attempt = Attempt::read(root).unwrap();
+        attempt.port = port;
+        attempt.save(root).unwrap();
+        // The single response must be consumed by the course's content check.
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = page.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = [0; 256];
+            let size = connection.read(&mut request).unwrap();
+            assert!(request[..size].starts_with(b"GET / "));
+            connection
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\nPodbag Training")
+                .unwrap();
+        });
+        let report = UiReport {
+            step: "browser".into(),
+            action: OPEN_WEB.into(),
+            name: "lab-web".into(),
+            seen: None,
+        };
+        let error = ui_report_with_browser(
+            root,
+            &report,
+            Some(|_| Err(io::Error::other("browser handoff failed"))),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "browser handoff failed");
+        server.join().unwrap();
+        assert_eq!(stage(&d), "browser");
     }
 
     /// `view` as Desktop calls it, its snapshot as JSON.

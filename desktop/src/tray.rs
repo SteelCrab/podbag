@@ -54,6 +54,8 @@ pub struct Tray {
     status: MenuItem,
     running: MenuItem,
     open: MenuItem,
+    open_tui: MenuItem,
+    tui_settings: MenuItem,
     /// macOS: start or stop the VM.
     vm: Option<MenuItem>,
     docker: Submenu,
@@ -73,6 +75,8 @@ impl Tray {
         let status = item("status", false);
         let running = item("running", false);
         let open = item("open", true);
+        let open_tui = item("open-tui", true);
+        let tui_settings = item("tui-settings", true);
         let vm = cfg!(target_os = "macos").then(|| item("vm", false));
         let settings = item("settings", true);
         let quit = item("quit", true);
@@ -88,8 +92,16 @@ impl Tray {
             PredefinedMenuItem::separator(),
         );
         let menu = Menu::new();
-        let mut entries: Vec<&dyn tray_icon::menu::IsMenuItem> =
-            vec![&engine, &status, &running, &separator, &open, &settings];
+        let mut entries: Vec<&dyn tray_icon::menu::IsMenuItem> = vec![
+            &engine,
+            &status,
+            &running,
+            &separator,
+            &open,
+            &settings,
+            &open_tui,
+            &tui_settings,
+        ];
         if let Some(vm) = &vm {
             entries.push(vm);
         }
@@ -117,6 +129,8 @@ impl Tray {
             status,
             running,
             open,
+            open_tui,
+            tui_settings,
             vm,
             docker,
             docker_podbag,
@@ -152,6 +166,8 @@ impl Tray {
         self.status.set_text(&model.status);
         self.running.set_text(&model.running);
         self.open.set_text(&model.open);
+        self.open_tui.set_text(&model.open_tui);
+        self.tui_settings.set_text(&model.tui_settings);
         self.settings.set_text(&model.settings);
         self.docker.set_text(&model.docker);
         match &model.docker_switch {

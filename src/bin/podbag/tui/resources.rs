@@ -266,7 +266,7 @@ pub fn migrate_engine(ui: &mut Screen, exe: &Path) -> Result<()> {
         Ok((items, errors))
     })?;
     if !errors.is_empty() {
-        ui.message(&ui.t("migration.unavailable"), &errors.join("\n"))?;
+        ui.outcome(&ui.t("migration.unavailable"), &errors.join("\n"), true)?;
     }
     if items.is_empty() {
         return ui.message(&ui.t("migration.resource"), &ui.t("migration.empty"));
@@ -301,7 +301,7 @@ pub fn migrate_engine(ui: &mut Screen, exe: &Path) -> Result<()> {
             log(&format!("migration.{p}"))
         })
     })?;
-    ui.message(&ui.t("migration.done"), &ui.t("migration.verified"))
+    ui.outcome(&ui.t("migration.done"), &ui.t("migration.verified"), false)
 }
 
 fn list(value: &Value) -> std::slice::Iter<'_, Value> {
@@ -435,11 +435,64 @@ pub fn cluster(ui: &mut Screen, migrate: bool) -> Result<()> {
                 .map_or(label.clone(), |n| format!("{label} ({n})"))
         })
         .collect::<Vec<_>>();
-    let (key, kind) = kinds[ui.pick(&ui.t("kube.resources"), &labels)?];
+    let (_, kind) = kinds[ui.pick(&ui.t("kube.resources"), &labels)?];
+    let (context, _) = kubernetes::kube_scope(selected.as_deref(), None)?;
+    browse(ui, context, all, kind, migrate, &contexts)
+}
+
+pub fn object(
+    ui: &mut Screen,
+    context: &str,
+    namespace: &str,
+    kind: Resource,
+    name: &str,
+) -> Result<()> {
+    ui.history.visit(super::session::Route::Object {
+        context: context.into(),
+        namespace: namespace.into(),
+        kind,
+        name: name.into(),
+    });
+    let get = || kubernetes::kube_inspect(kind, name, Some(context), Some(namespace));
+    loop {
+        if kind == Resource::Routes {
+            let index = ui.menu(name, &["action.inspect", "training.openBrowser"])?;
+            if index == 1 {
+                let address = kubernetes::route_url(&ui.work(name, |_| get())?)?;
+                open::that(address).map_err(|e| e.to_string())?;
+                continue;
+            }
+        }
+        let value = ui.work(name, |_| get())?;
+        ui.json(name, &value)?;
+        if kind != Resource::Routes {
+            return Ok(());
+        }
+    }
+}
+
+pub fn browse(
+    ui: &mut Screen,
+    context: String,
+    all: bool,
+    kind: Resource,
+    migrate: bool,
+    contexts: &[String],
+) -> Result<()> {
+    let key = kind.key();
+    let route = super::session::Route::Kube {
+        context: context.clone(),
+        all,
+        kind,
+    };
+
     let mut namespace = None;
     loop {
+        if !migrate {
+            ui.history.visit(route.clone());
+        }
         let mut snap = ui.work(&ui.t("kube.resources"), |_| {
-            kubernetes::kube_list(kind, all, selected.clone())
+            kubernetes::kube_list(kind, all, Some(context.clone()))
         })?;
         if migrate && all {
             if namespace.is_none() {
@@ -477,8 +530,13 @@ pub fn cluster(ui: &mut Screen, migrate: bool) -> Result<()> {
             continue;
         };
         if !migrate {
-            let json = serde_json::to_string_pretty(obj).map_err(|e| e.to_string())?;
-            match ui.message(&labels[i], &json) {
+            let name = obj["metadata"]["name"]
+                .as_str()
+                .ok_or_else(|| Error::Failed("kube.resources".into()))?;
+            let ns = obj["metadata"]["namespace"]
+                .as_str()
+                .unwrap_or(&snap.namespace);
+            match object(ui, &snap.context, ns, kind, name) {
                 Ok(()) | Err(Error::Back) => continue,
                 Err(e) => return Err(e),
             }
@@ -515,7 +573,7 @@ pub fn cluster(ui: &mut Screen, migrate: bool) -> Result<()> {
                 |s| log(&format!("migration.{s}")),
             )
         })?;
-        return ui.message(&ui.t("migration.done"), &ui.t("migration.verified"));
+        return ui.outcome(&ui.t("migration.done"), &ui.t("migration.verified"), false);
     }
 }
 

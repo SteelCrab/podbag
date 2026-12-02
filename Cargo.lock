@@ -2997,6 +2997,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "tokio",
+ "unicode-normalization",
  "ureq",
 ]
 
@@ -3011,7 +3012,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tray-icon",
- "unicode-normalization",
 ]
 
 [[package]]

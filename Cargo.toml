@@ -28,8 +28,8 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:auto-launch", "dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:carapace_spec_clap", "dep:ratatui", "dep:shlex", "dep:sys-locale", "dep:open", "dashboard"]
-dashboard = ["dep:tiny_http"]
+cli = ["dep:auto-launch", "dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:carapace_spec_clap", "dep:ratatui", "dep:shlex", "dep:sys-locale", "dashboard"]
+dashboard = ["dep:tiny_http", "dep:open", "dep:unicode-normalization"]
 # macOS: the binary carries the VM's guest files from target/vm (or PODBAG_GUEST_DIR),
 # built first with `dev/vm.sh run dev/macos/build-guest.sh`.
 embed-guest = []
@@ -38,6 +38,7 @@ embed-guest = []
 embed-linux = []
 
 [dependencies]
+unicode-normalization = {version="0.1", optional=true}
 tiny_http = { version = "0.12", optional = true }
 sys-locale = { version = "0.3", optional = true }
 open = { version = "5", optional = true }

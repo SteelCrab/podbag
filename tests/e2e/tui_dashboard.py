@@ -1,5 +1,6 @@
 """Exercise the terminal dashboard in a private tmux session and Docker API socket."""
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -81,7 +82,25 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, [{"Id": "abcd", "Names": ["/sleeping"], "Image": "demo:stable",
                               "State": "paused", "Status": "Paused"}])
         elif path == "/images/json":
-            self.reply(200, [{"Id": tui_tools.IMAGE, "RepoTags": ["demo:first", "demo:stable"]}])
+            self.reply(200, [{"Id": tui_tools.IMAGE, "RepoTags": ["demo:first", "demo:stable"],
+                              "RepoDigests": ["mirror/demo@sha256:abcdef"], "Size": 1500,
+                              "PodbagCompression": {"Size": 600, "OriginalSize": 1500}}])
+        elif path == "/version":
+            supported = self.server.server_address.endswith("engine.sock")
+            self.reply(200, {"PodbagImageFiles": supported, "PodbagImageLayerChanges": supported})
+        elif path == f"/images/{tui_tools.IMAGE}/files":
+            self.reply(200, {"total_bytes": 80, "shared_bytes": 60,
+                             "layers": tui_tools.LAYERS,
+                             "files": [{"path": "/etc/demo", "size": 60, "owners": 0, "layer": 1},
+                                       {"path": "/app", "size": 20, "owners": 1, "layer": 0}],
+                             "owner_groups": [[0, 1], [0]],
+                             "images": [{"names": ["demo:stable"], "digest": tui_tools.IMAGE},
+                                        {"names": [], "digest": "sha256:shared-owner"}]})
+        elif path == f"/images/{tui_tools.IMAGE}/layer-changes":
+            self.reply(200, [dict(tui_tools.LAYERS[0], files=[]),
+                             dict(tui_tools.LAYERS[1], files=[
+                                 {"path": "/etc/demo", "change": "modified"},
+                                 {"path": "/etc/example", "change": "added"}])])
         elif path == "/containers/test-id/logs":
             self.reply(200, "")
         elif path == "/volumes":
@@ -119,13 +138,42 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {})
 
 
-def exercise(binary, root, engine, docker):
+class TrainingCatalog(BaseHTTPRequestHandler):
+    """Serve the repository's real course package on a private loopback port."""
+    course = (Path(__file__).resolve().parents[2] /
+              "tests/fixtures/training/web-service-recovery.podbag").read_bytes()
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path == "/catalog.json":
+            data = json.dumps({"format": "podbag-training-catalog-v1", "modules": [{
+                "id": "web-service-recovery", "file": "recovery.podbag",
+                "sha256": hashlib.sha256(self.course).hexdigest(),
+            }]}).encode()
+        elif self.path == "/recovery.podbag":
+            data = self.course
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def exercise(binary, root, engine, docker, catalog):
     socket = root / "tmux.sock"
     env = {**os.environ, "PODBAG_UI_DIR": str(root), "DOCKER_CONFIG": str(root),
            "PODBAG_NO_UPDATE_CHECK": "1", "PODBAG_BIN": str(root / "test-podbag"),
+           "PODBAG_DESKTOP_BIN": str(root / "missing-desktop"),
            "PODBAG_MAC_HOME": str(root), "HOME": str(root), "DOCKER_HOST": "unix://" + docker.server_address,
            "XDG_DATA_HOME": str(root / "data"), "XDG_CACHE_HOME": str(root / "cache"),
            "BUILDX_CONFIG": str(root / "buildx"), "DOCKER_CONTEXT": "", "LANG": "C"}
+    env["PODBAG_TRAINING_CATALOG"] = f"http://127.0.0.1:{catalog.server_address[1]}/catalog.json"
+    terminal = root / ("osascript" if sys.platform == "darwin" else "test-terminal")
+    tui_tools.program(terminal, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PODBAG_UI_DIR/new-terminal"\n')
+    env["TERMINAL"] = str(terminal)
     tui_tools.install(root)
     (root / "run").mkdir()
     (root / "run" / "docker.sock").symlink_to(root / "engine.sock")
@@ -163,11 +211,14 @@ esac
 case "$*" in
   'config get-contexts -o name') printf 'development\\nstaging\\n' ;;
   'config view'*) printf '{"name":"development","context":{"namespace":"apps"}}' ;;
-  'api-versions '*) printf 'v1\\napps/v1\\n' ;;
+  'api-versions '*) printf 'v1\\napps/v1\\nroute.openshift.io/v1\\n' ;;
   '--context=development --namespace=apps get pods web '*) printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web","uid":"1"},"spec":{}}' ;;
   '--context=staging --namespace=apps create '*) cat > "$PODBAG_UI_DIR/created.json"; printf '{"metadata":{"uid":"2"}}' ;;
   '--context=staging --namespace=apps get pods web '*) printf '{"metadata":{"uid":"2"}}' ;;
-  *custom-columns*) printf 'Pod\\n' ;;
+  *custom-columns*) printf 'Pod\\nRoute\\n' ;;
+  'get routes.route.openshift.io storefront '*) printf '{"kind":"Route","metadata":{"name":"storefront","namespace":"apps"},"spec":{"host":"fresh.test","tls":{}}}' ;;
+  'get routes.route.openshift.io '*) printf '{"items":[{"kind":"Route","metadata":{"name":"storefront","namespace":"apps"},"spec":{"host":"listed.test"}}]}' ;;
+  'get pods web '*) printf '{"kind":"Pod","metadata":{"uid":"1","name":"web","namespace":"apps"}}' ;;
   'get pods '*) printf '{"items":[{"kind":"Pod","metadata":{"uid":"1","name":"web","namespace":"apps"},"status":{"phase":"Running"}}]}' ;;
   *) exit 1 ;;
 esac
@@ -220,6 +271,10 @@ esac
         keys("y")
         wait("Removed sleeping")
         assert engine.requests == ["/containers/abcd?force=1"]
+        keys("N")
+        wait("Removed sleeping")
+        keys("Escape")
+        wait("a actions")
         keys("2", "/")
         enter("stable")
         wait("demo:first")
@@ -245,6 +300,27 @@ esac
         wait('"uid": "1"')
         keys("Escape")
         wait("apps/web")
+        keys("Escape")
+        wait("a actions")
+        keys("F6")
+        enter("Kubernetes resources")
+        wait("Current context")
+        keys("Enter")
+        wait("All namespaces")
+        keys("Enter")
+        wait("Routes (1)")
+        enter("Routes")
+        wait("listed.test")
+        keys("Enter")
+        wait("Open in browser")
+        keys("Enter")
+        wait("fresh.test")
+        keys("Enter")
+        wait("Open in browser")
+        keys("M-Left")
+        wait("listed.test")
+        keys("M-Right")
+        wait("Open in browser")
         keys("Escape")
         wait("a actions")
         action("Migrate")
@@ -314,6 +390,23 @@ esac
         keys("Enter")
         wait("Pull image")
         assert (root / "logged-in").exists()
+        keys("Escape")
+        wait("a actions")
+
+        setting("Open a new terminal window")
+        wait("a actions")
+        # Linux launches the terminal asynchronously. Wait for the fixture to start.
+        marker = root / "new-terminal"
+        deadline = time.monotonic() + 8
+        while not marker.is_file() and time.monotonic() < deadline:
+            time.sleep(0.04)
+        assert marker.is_file(), "The terminal launcher did not run"
+        setting("Terminal command")
+        wait("Terminal command")
+        keys("Escape")
+        wait("a actions")
+        setting("System tray")
+        wait("Install Podbag Desktop")
         keys("Escape")
         wait("a actions")
 
@@ -393,6 +486,22 @@ esac
         keys("a")
         wait("Tutorials")
         enter("Tutorials")
+        wait("Recover a web server with logs")
+        enter("site_title")
+        wait("Start lab · TUI")
+        wait("Start lab · CLI")
+        enter("Progress")
+        wait("Run the server with a missing setting")
+        wait("SITE_TITLE")
+        keys("Enter")
+        wait("Remove module")
+        enter("Remove module")
+        wait("Cancel")
+        keys("Down", "Enter")
+        wait("podbag.dev/blog/")
+        assert not (root / "tutorials/web-service-recovery.json").exists()
+        enter("Refresh")
+        wait("Recover a web server with logs")
         wait("podbag.dev/blog/")
         keys("Enter")
         wait("Choose file")
@@ -459,14 +568,16 @@ if __name__ == "__main__":
     check_translations()
     with tempfile.TemporaryDirectory(prefix="pb-tui-", dir="/tmp") as tmp:
         root = Path(tmp)
-        with Engine(root / "engine.sock") as engine, Engine(root / "docker.sock") as docker:
-            for server in (engine, docker):
+        with (Engine(root / "engine.sock") as engine, Engine(root / "docker.sock") as docker,
+              socketserver.ThreadingTCPServer(("127.0.0.1", 0), TrainingCatalog) as catalog):
+            for server in (engine, docker, catalog):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                exercise(args.binary.resolve(), root, engine, docker)
+                exercise(args.binary.resolve(), root, engine, docker, catalog)
             finally:
                 engine.shutdown()
                 docker.shutdown()
+                catalog.shutdown()
     print("PASS: run container, scan image, extensions, models, builders and local clusters")
     print("PASS: resources, registry login, engine and Kubernetes migrations, updates and the HTTP lesson")
     if sys.platform == "darwin":

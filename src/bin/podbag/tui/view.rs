@@ -30,6 +30,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(f.area());
     draw_header(f, app, header);
     draw_tabs(f, app, tabs);
+    let body = if let Some(info) = app.vm_info.as_ref() {
+        let summary = vm_summary(info, &app.appearance);
+        if summary.is_empty() {
+            body
+        } else {
+            let [card, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            f.render_widget(Paragraph::new(summary).style(Style::new().fg(ACCENT)), card);
+            rest
+        }
+    } else {
+        body
+    };
     let body = match training_parts(app) {
         Some(parts) => {
             // As tall as the wrapped hint needs, but the lists keep 3 rows.
@@ -206,7 +219,9 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         Span::styled(" (E)", dim),
     ];
-    if let Some(vm) = app.vm {
+    if let Some(vm) = app.vm
+        && app.vm_info.is_none()
+    {
         let color = if vm == "running" {
             Color::Green
         } else {
@@ -315,7 +330,7 @@ fn headers(kind: Kind) -> (Vec<&'static str>, Vec<Constraint>) {
             vec![
                 Constraint::Fill(4),
                 Constraint::Length(12),
-                Constraint::Length(9),
+                Constraint::Length(16),
                 Constraint::Fill(2),
             ],
         ),
@@ -494,7 +509,7 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
             };
             vec![
                 field("col.id", i.id.clone()),
-                field("detail.tags", i.repo_tags.join(", ")),
+                field("detail.tags", super::images::reference_summary(i, "")),
                 field(
                     "detail.used",
                     app.lists
@@ -505,7 +520,11 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
-                field("col.size", super::app::size(i.size)),
+                field(
+                    "col.size",
+                    super::images::compression(&app.appearance, i)
+                        .unwrap_or_else(|| super::app::size(i.size)),
+                ),
                 field("col.created", super::app::ago(app.now, i.created)),
             ]
         }
@@ -550,6 +569,36 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn vm_summary(info: &serde_json::Value, look: &super::preferences::Appearance) -> String {
+    let mut fields = Vec::new();
+    if let Some(state) = info["state"].as_str() {
+        fields.push(format!(
+            "VM · {}",
+            look.text(&format!(
+                "vm.state.{}",
+                if state == "not set up" {
+                    "notSetUp"
+                } else {
+                    state
+                }
+            ))
+        ));
+    }
+    if let Some(n) = info["containers"].as_u64() {
+        fields.push(format!("{} {n}", look.text("vm.containers")));
+    }
+    if let Some(p) = info["cpuPercent"].as_f64() {
+        fields.push(format!("CPU {p:.1}%"));
+    }
+    if let (Some(used), Some(total)) = (
+        info["memoryUsedMiB"].as_u64(),
+        info["memoryTotalMiB"].as_u64(),
+    ) {
+        fields.push(format!("{} {used}/{total} MiB", look.text("vm.memory")));
+    }
+    fields.join("  ·  ")
+}
+
 fn draw_text(f: &mut Frame, app: &mut App, area: Rect) {
     let Mode::Text {
         title,
@@ -569,6 +618,41 @@ fn draw_text(f: &mut Frame, app: &mut App, area: Rect) {
         ));
     let inner = block.inner(area);
     let page = usize::from(inner.height).max(1);
+    if *logs && app.log_wrap && !lines.is_empty() {
+        let width = inner.width.max(1);
+        let height = |s: &str| {
+            Paragraph::new(s)
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+                .max(1)
+        };
+        app.visual_lines = lines.iter().map(|s| height(s)).sum();
+        let last = app.visual_lines.saturating_sub(page);
+        let mut offset = if *follow { last } else { (*scroll).min(last) };
+        let mut visible = Vec::new();
+        let mut used = 0;
+        for line in lines {
+            let n = height(line);
+            if visible.is_empty() && offset >= n {
+                offset -= n;
+                continue;
+            }
+            used += if visible.is_empty() { n - offset } else { n };
+            visible.push(Line::from(line.as_str()));
+            if used >= page {
+                break;
+            }
+        }
+        f.render_widget(
+            Paragraph::new(visible)
+                .wrap(Wrap { trim: false })
+                .scroll((offset.min(u16::MAX as usize) as u16, 0))
+                .block(block),
+            area,
+        );
+        app.page = page;
+        return;
+    }
     let last = lines.len().saturating_sub(page);
     let start = if *follow { last } else { (*scroll).min(last) };
     let shown: Vec<Line> = if lines.is_empty() && *logs {
@@ -846,7 +930,11 @@ fn draw_help(f: &mut Frame, app: &App) {
                 .map(name)
                 .join(" / "),
         ),
-        key("l", &name("action.logs")),
+        key(
+            "l / w",
+            &format!("{} / {}", name("action.logs"), name("action.wrap")),
+        ),
+        key("N", &name("notifications.history")),
         key(
             "p  d  c",
             &["action.pull", "action.remove", "action.prune"]
@@ -856,7 +944,10 @@ fn draw_help(f: &mut Frame, app: &App) {
         key("v", &name("volume.create")),
     ];
     if app.shell {
-        lines.push(key("e", &name("action.shell")));
+        lines.push(key(
+            "e / t",
+            &format!("{} / {}", name("action.shell"), name("terminal.newWindow")),
+        ));
     }
     if app.features.pause {
         lines.push(key(
@@ -1062,7 +1153,8 @@ mod tests {
         assert!(s.contains("Logs: web") && s.contains("request 99"), "{s}");
         assert!(!s.contains("request 50"), "{s}");
         assert_eq!(app.on_key(code(KeyCode::Esc)), Effect::CloseLogs);
-        app.on_msg(Msg::Text(
+        app.on_msg(Msg::Inspector(
+            app.detail_serial,
             "Inspect: web".into(),
             vec!["{".into(), "  \"Id\": \"a1b2\"".into(), "}".into()],
         ));
@@ -1071,6 +1163,40 @@ mod tests {
             s.contains("Inspect: web") && s.contains("\"Id\": \"a1b2\""),
             "{s}"
         );
+    }
+
+    #[test]
+    fn wrapped_logs_follow_the_last_visual_row_and_fit_after_a_resize() {
+        let mut app = sample();
+        let token = app.open_logs("web");
+        app.on_msg(Msg::LogLine(token, format!("{}END", "한글 ".repeat(140))));
+        app.on_key(code(KeyCode::Char('w')));
+        let text = screen(&mut app, 44, 12);
+        assert!(text.contains("END"), "{text}");
+        app.on_key(code(KeyCode::Home));
+        let text = screen(&mut app, 60, 12);
+        assert!(text.contains("한") && text.contains("글"), "{text}");
+        assert!(!text.contains("END"));
+        app.on_key(code(KeyCode::End));
+        assert!(screen(&mut app, 60, 12).contains("END"));
+        app.on_key(code(KeyCode::Char('f')));
+        assert!(matches!(app.mode, Mode::Text { follow: false, .. }));
+    }
+
+    #[test]
+    fn vm_card_omits_missing_telemetry_and_localizes_memory() {
+        let look = super::super::preferences::Appearance {
+            language: "ko".into(),
+            ..Default::default()
+        };
+        let info = serde_json::json!({"state":"running","containers":2,"cpuPercent":12.5,"memoryUsedMiB":42,"memoryTotalMiB":128});
+        let card = vm_summary(&info, &look);
+        assert!(
+            card.contains("12.5%")
+                && card.contains("42/128 MiB")
+                && card.contains(&look.text("vm.containers"))
+        );
+        assert!(!vm_summary(&serde_json::json!({"state":"stopped"}), &look).contains('%'));
     }
 
     #[test]

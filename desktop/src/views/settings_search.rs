@@ -7,8 +7,6 @@ use podbag_ui::ui::Ui;
 use podbag_ui::widgets::button::{self, IconKind};
 use podbag_ui::winit::keyboard::NamedKey;
 use podbag_ui::{CursorIcon, Id, Rect, TextInput};
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
 
 use crate::app::Desktop;
 use crate::icons::Icon;
@@ -60,15 +58,7 @@ pub struct Hit {
     pub context: String,
 }
 
-/// Lowercase, without accents and in compatibility forms (as NFKD folds them).
-pub fn fold(text: &str) -> String {
-    text.nfkd()
-        .filter(|c| !is_combining_mark(*c))
-        .collect::<String>()
-        .to_lowercase()
-        .trim()
-        .to_string()
-}
+pub use podbag_desktop_core::fold_search as fold;
 
 fn entry(
     key: &'static str,

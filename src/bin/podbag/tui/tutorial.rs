@@ -1,36 +1,17 @@
 //! Install a lesson as data and run its exercises in the shared disposable lab.
 use super::dialog::{Result, Screen};
-use crate::preferences::file;
 use podbag::dashboard::{
     lab::{Action, Lab},
-    tutorial::{Installed, read_pack},
+    tutorial::Installed,
 };
 use std::path::Path;
 
-pub fn run(ui: &mut Screen, lab: &mut Lab) -> Result<()> {
-    let path = file("volume-api-tutorial.json")?;
-    let mut lesson = match Installed::load(&path)? {
-        Some(record) => record,
-        None => {
-            let lang = ui.look.lang();
-            let guide = if lang == "en" {
-                "https://podbag.dev/blog/".into()
-            } else {
-                format!("https://podbag.dev/{lang}/blog/")
-            };
-            while ui.pick(
-                &ui.t("tutorial.chooseHelp"),
-                &[ui.t("tutorial.choose"), guide.clone()],
-            )? == 1
-            {
-                ui.message(&ui.t("nav.tutorials"), &guide)?;
-            }
-            let name = ui.input(&ui.t("tutorial.choose"), "", false, false)?;
-            let pack = read_pack(Path::new(&name)).map_err(|e| ui.t(&e))?;
-            ui.confirm(&pack.words(ui.look.lang()).title, "tutorial.install")?;
-            Installed::install(&path, pack)?
-        }
-    };
+mod library;
+mod practice;
+pub use library::{Launch, run};
+
+fn http(ui: &mut Screen, lab: &mut Lab, path: &Path, mut lesson: Installed) -> Result<()> {
+    ui.visit_training(library::HTTP_ID);
     let lang = ui.look.lang().to_owned();
     let w = lesson.pack.words(&lang);
     let mut state = lab.run(Action::Status, None).map_err(|e| e.to_string())?;
@@ -57,7 +38,7 @@ pub fn run(ui: &mut Screen, lab: &mut Lab) -> Result<()> {
                 }
                 2 => {
                     ui.confirm(&ui.t("tutorial.removeNote"), "tutorial.uninstall")?;
-                    Installed::remove(&path)?;
+                    Installed::remove(path)?;
                     return Ok(());
                 }
                 _ => {
@@ -131,7 +112,7 @@ pub fn run(ui: &mut Screen, lab: &mut Lab) -> Result<()> {
         state = lab.run(act, value.as_deref()).map_err(|e| e.to_string())?;
         if requested && let Some(reply) = &state.response {
             lesson.complete = true;
-            Installed::record_completion(&path, &lesson.pack)?;
+            Installed::record_completion(path, &lesson.pack)?;
             ui.message(
                 state.url.as_deref().unwrap_or("HTTP"),
                 &format!("HTTP {}\n{}", reply.status, reply.body),

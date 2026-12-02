@@ -13,6 +13,7 @@ pub struct Appearance {
     pub theme: String,
     pub sidebar: bool,
     pub sidebar_width: u16,
+    pub routine_notices: bool,
 }
 impl Default for Appearance {
     fn default() -> Self {
@@ -21,6 +22,7 @@ impl Default for Appearance {
             theme: "system".into(),
             sidebar: false,
             sidebar_width: 20,
+            routine_notices: true,
         }
     }
 }
@@ -60,6 +62,10 @@ impl Appearance {
             return Err(format!("Choose system or {}", LANGS.join(", ")));
         }
         Self::update(|v| v["language"] = value.into())
+    }
+
+    pub fn set_notices(enabled: bool) -> Result<Self, String> {
+        Self::update(|v| v["routine_notices"] = enabled.into())
     }
 
     pub fn set_theme(value: &str) -> Result<Self, String> {
@@ -121,8 +127,11 @@ pub fn save_registry_host(place: &Location) -> Result<(), String> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn desktop_binary(exe: &Path) -> Option<PathBuf> {
+pub fn desktop_binary(exe: &Path) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PODBAG_DESKTOP_BIN") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
     let name = if cfg!(windows) {
         "podbag-desktop.exe"
     } else {
@@ -138,7 +147,6 @@ fn desktop_binary(exe: &Path) -> Option<PathBuf> {
         .flatten()
         {
             paths.push(dir.join("podbag.app/Contents/MacOS/podbag-desktop"));
-            paths.push(dir.join("podbag.app/Contents/MacOS/podbag"));
         }
     }
     #[cfg(windows)]

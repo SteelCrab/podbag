@@ -23,6 +23,27 @@ impl Appearance {
             .unwrap_or(key)
             .into()
     }
+    pub fn failure(&self, action: &str, name: &str, error: &str) -> String {
+        if self.lang() == "en" {
+            let item = if name.is_empty() {
+                String::new()
+            } else {
+                format!(" {name}")
+            };
+            format!("Cannot {action}{item}: {error}")
+        } else {
+            let action = if action == "unpause" {
+                "resume"
+            } else {
+                action
+            };
+            format!(
+                "{} · {} {name} · {error}",
+                self.text("error.title"),
+                self.text(&format!("action.{action}"))
+            )
+        }
+    }
     pub fn hint(&self, name: &str) -> String {
         let key = match name {
             "actions" => "col.actions",
@@ -39,6 +60,10 @@ impl Appearance {
             "inspect" => "action.inspect",
             "quit" => "tray.quit",
             "back" => "action.back",
+            "scroll" => "terminal.scroll",
+            "page" => "terminal.page",
+            "clear" => "terminal.clear",
+            "wrap" => "action.wrap",
             "follow" => "action.follow",
             "help" => "terminal.keys",
             "login" => "pull.login",

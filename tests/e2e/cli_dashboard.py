@@ -155,7 +155,8 @@ esac
         for task in tasks:
             task.result()
     look = read("settings", "show")
-    assert look == {"language": "ko", "theme": "dark", "sidebar": True, "sidebar_width": 24}
+    assert look == {"language": "ko", "theme": "dark", "sidebar": True, "sidebar_width": 24,
+                    "routine_notices": True}, look
     run("settings", "sidebar", "--width", "99", ok=False)
     assert read("settings", "registry", "host", "custom", "registry.example.test")["host"] == "registry.example.test"
     assert read("settings", "registry", "show", "custom")["host"] == "registry.example.test"
