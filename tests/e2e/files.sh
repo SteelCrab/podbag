@@ -7,8 +7,10 @@
 
 # --- Python ---------------------------------------------------------------------------
 
-build_and_load localhost/podbag-e2e-pyc:1 <<'EOF'
-FROM mirror.gcr.io/library/python:3.12-alpine
+base=$(pull_test_image python:3.12-alpine ref)
+build_and_load localhost/podbag-e2e-pyc:1 "$base" <<'EOF'
+ARG BASE
+FROM ${BASE}
 RUN python3 -m compileall -q /usr/local/lib/python3.12 >/dev/null; true
 EOF
 
@@ -34,8 +36,10 @@ pass "file times match the reference engine's"
 # --- cron -----------------------------------------------------------------------------
 
 # pam_loginuid fails in containers run as root, by any engine: it is turned off.
-build_and_load localhost/podbag-e2e-cron:1 <<'EOF'
-FROM mirror.gcr.io/library/debian:bookworm-slim
+base=$(pull_test_image debian:bookworm-slim ref)
+build_and_load localhost/podbag-e2e-cron:1 "$base" <<'EOF'
+ARG BASE
+FROM ${BASE}
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends cron >/dev/null \
  && rm -rf /var/lib/apt/lists/* \

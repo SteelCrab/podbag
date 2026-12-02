@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Test the Podbag Engine API as a SwarmKit executor with a real Docker peer.
 set -euo pipefail
+# shellcheck source=dev/ci/pull-image.sh
+source "$(dirname "$0")/pull-image.sh"
 
 if [[ ${1:-} != --inside ]]; then
     podbag=$(realpath "${1:?usage: swarmkit-peers.sh PODBAG}")
@@ -36,9 +38,8 @@ secret create inspect ls rm
 config create inspect ls rm
 COMMANDS
     echo "Docker service, node, stack, secret and config command options are present."
-    image=${PODBAG_TEST_NGINX_IMAGE:-nginx:alpine}
-    "$podbag" pull "$image"
-    if [[ $image != nginx:alpine ]]; then "$podbag" tag "$image" nginx:alpine; fi
+    image=$(pull_test_image "${PODBAG_TEST_NGINX_IMAGE:-nginx:alpine}" "$podbag")
+    if [[ $image != docker.io/library/nginx:alpine ]]; then "$podbag" tag "$image" nginx:alpine; fi
     "$podbag" save -o "$files/nginx.tar" nginx:alpine
     rm -rf -- "$PODBAG_DATA_DIR" "$PODBAG_CONFIG_DIR" "$PODBAG_RUNTIME_DIR"
     for manager in docker podbag; do

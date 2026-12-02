@@ -6,7 +6,7 @@
 # shellcheck source=tests/e2e/lib.sh
 . "$(dirname "$0")/lib.sh"
 
-IMAGE=mirror.gcr.io/library/nginx:1.27-alpine
+IMAGE=$(pull_test_image nginx:1.27-alpine ref)
 PORT_REF=18081
 PORT_PB=18082
 PORT_API=18083

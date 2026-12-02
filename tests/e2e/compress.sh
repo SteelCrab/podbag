@@ -9,12 +9,6 @@
 # shellcheck source=tests/e2e/lib.sh
 . "$(dirname "$0")/lib.sh"
 
-# Alpine 3.21.10 and 3.22 (as in repair.sh), and python:3.13-slim (Python 3.13.18,
-# Debian trixie; a larger image with many files), by digest: their tags move to new
-# releases.
-A=mirror.gcr.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
-B=mirror.gcr.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
-P=mirror.gcr.io/library/python@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
 SAVED=localhost/podbag-e2e-saved:1
 BUILT=localhost/podbag-e2e-compress:1
 # A large file of the python image: its object is the one the checks look at.
@@ -44,9 +38,12 @@ plain() { as_owner test -f "$1" && ! as_owner test -e "$1.zst"; }
 
 # --- compress ---------------------------------------------------------------------------
 
-pb pull "$A" >/dev/null
-pb pull "$B" >/dev/null
-pb pull "$P" >/dev/null
+# Alpine 3.21.10 and 3.22 (as in repair.sh), and python:3.13-slim (Python 3.13.18,
+# Debian trixie; a larger image with many files), by digest: their tags move to new
+# releases.
+A=$(pull_test_image alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab pb)
+B=$(pull_test_image alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f pb)
+P=$(pull_test_image python@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 pb)
 objects_before="$(bytes "$(df_cell Objects 3)")"
 count="$(zst_count)"
 [ "$count" = 0 ] || fail "objects are compressed with compression off"

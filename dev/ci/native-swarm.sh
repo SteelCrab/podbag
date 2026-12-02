@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the native CLI against a private rootless Podbag store.
 set -euo pipefail
+# shellcheck source=dev/ci/pull-image.sh
+source "$(dirname "$0")/pull-image.sh"
 podbag=${1:-podbag}
 work=$(mktemp -d)
 files=$(mktemp -d "${RUNNER_TEMP:-$PWD}/pb-native-data.XXXXXXXX")
@@ -35,8 +37,10 @@ if "$podbag" swarm init; then
 fi
 # CI can prefetch the same official image from a mirror before using its short name.
 if [[ -n ${PODBAG_TEST_NGINX_IMAGE:-} ]]; then
-    "$podbag" pull "$PODBAG_TEST_NGINX_IMAGE"
-    "$podbag" tag "$PODBAG_TEST_NGINX_IMAGE" nginx:alpine
+    PODBAG_TEST_NGINX_IMAGE=$(pull_test_image "$PODBAG_TEST_NGINX_IMAGE" "$podbag")
+    if [[ $PODBAG_TEST_NGINX_IMAGE != docker.io/library/nginx:alpine ]]; then
+        "$podbag" tag "$PODBAG_TEST_NGINX_IMAGE" nginx:alpine
+    fi
 fi
 "$podbag" service create --name web --replicas 1 nginx:alpine
 
@@ -70,7 +74,7 @@ echo "Verified zero running Nginx replicas."
 printf 'rootless-credential' | "$podbag" secret create worker-key - >/dev/null
 "$podbag" service create --detach --no-resolve-image --name mapped \
     --secret source=worker-key,target=key,uid=101,gid=101,mode=0440 nginx:alpine >/dev/null
-for attempt in {1..60}; do
+for _ in {1..60}; do
     if [[ $("$podbag" service ls --filter name=mapped --format '{{.Replicas}}') == 1/1 ]]; then break; fi
     sleep 0.5
 done

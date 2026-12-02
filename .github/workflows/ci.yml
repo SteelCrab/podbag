@@ -74,16 +74,18 @@ jobs:
           sudo install -m 0755 "target/$TARGET/release/podbag" /usr/local/bin/podbag
           podbag --version
           podbag check || true
-          img=mirror.gcr.io/library/alpine:3.22
+          source dev/ci/pull-image.sh
+          img=$(pull_test_image alpine:3.22 sudo podbag)
           sudo podbag run --rm "$img" echo root
           sudo podbag run --rm -v "$PWD:/src:ro" "$img" cat /src/Cargo.toml > /dev/null
           XDG_RUNTIME_DIR="$(mktemp -d)"
           export XDG_RUNTIME_DIR
+          img=$(pull_test_image alpine:3.22 podbag)
           podbag run --rm --network none "$img" echo rootless
       - name: Scale a native Nginx service through 1, 3, 10, 2 and 0 replicas
         timeout-minutes: 8
         env:
-          PODBAG_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:alpine
+          PODBAG_TEST_NGINX_IMAGE: nginx:alpine
         run: bash dev/ci/native-swarm.sh /usr/local/bin/podbag
       - uses: actions/upload-artifact@v7
         with:
@@ -130,7 +132,7 @@ jobs:
           path: bin
       - name: Run both manager and worker pairings in private namespaces
         env:
-          PODBAG_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:alpine
+          PODBAG_TEST_NGINX_IMAGE: nginx:alpine
         run: |
           chmod +x bin/podbag
           dev/ci/setup.sh
@@ -533,15 +535,17 @@ jobs:
           codesign --verify --strict target/release/podbag
       - name: Run a container in the VM
         run: |
-          cpu=$(target/release/podbag run --rm mirror.gcr.io/library/alpine:3.22 uname -m)
+          source dev/ci/pull-image.sh
+          image=$(pull_test_image alpine:3.22 target/release/podbag)
+          cpu=$(target/release/podbag run --rm "$image" uname -m)
           echo "The container runs on $cpu"
           test "$cpu" = x86_64
-          target/release/podbag tag mirror.gcr.io/library/alpine:3.22 alpine:3.22
+          if [[ $image != docker.io/library/alpine:3.22 ]]; then target/release/podbag tag "$image" alpine:3.22; fi
           target/release/podbag vm stop
       - name: Verify native Swarm scaling and overlay networking in the macOS guest
         timeout-minutes: 10
         env:
-          PODBAG_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:alpine
+          PODBAG_TEST_NGINX_IMAGE: nginx:alpine
         run: bash dev/ci/macos-swarm.sh target/release/podbag
       - name: Build the VM tests
         run: cargo test --jobs 2 --test macos_vm --no-run

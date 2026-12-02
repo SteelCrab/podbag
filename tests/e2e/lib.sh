@@ -7,6 +7,8 @@
 #
 # Each test gets data, runtime and config directories of its own and removes them.
 set -euo pipefail
+# shellcheck source=dev/ci/pull-image.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../dev/ci/pull-image.sh"
 
 PODBAG="${PODBAG:-$(command -v podbag)}"
 E2E_ROOT="${PODBAG_E2E_ROOT:-}"
@@ -54,10 +56,10 @@ fail() {
 # Build an image from the Dockerfile on stdin with the reference engine, and load it
 # into podbag.
 build_and_load() {
-  local name="$1" ctx
+  local name="$1" base="$2" ctx
   ctx="$(mktemp -d "$E2E_TMP/build.XXXX")"
   cat > "$ctx/Dockerfile"
-  ref build -q -t "$name" "$ctx" >/dev/null
+  ref build -q --build-arg "BASE=$base" -t "$name" "$ctx" >/dev/null
   ref save "$name" | pb load >/dev/null
   E2E_BUILT+=("$name")
 }

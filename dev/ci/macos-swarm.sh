@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the macOS frontend and its bundled Linux guest in a private VM.
 set -euo pipefail
+# shellcheck source=dev/ci/pull-image.sh
+source "$(dirname "$0")/pull-image.sh"
 podbag=${1:?podbag executable required}
 work=$(mktemp -d "${TMPDIR:-/tmp}/podbag-mac-swarm.XXXXXXXX")
 export PODBAG_MAC_HOME="$work/home"
@@ -12,9 +14,8 @@ trap cleanup EXIT
 if [[ -n ${2:-} ]]; then
     "$podbag" load <"$2" >/dev/null
 else
-    image=${PODBAG_TEST_NGINX_IMAGE:-nginx:alpine}
-    "$podbag" pull "$image"
-    if [[ $image != nginx:alpine ]]; then "$podbag" tag "$image" nginx:alpine; fi
+    image=$(pull_test_image "${PODBAG_TEST_NGINX_IMAGE:-nginx:alpine}" "$podbag")
+    if [[ $image != docker.io/library/nginx:alpine ]]; then "$podbag" tag "$image" nginx:alpine; fi
 fi
 "$podbag" swarm init >/dev/null
 "$podbag" service create --name web --replicas 1 nginx:alpine

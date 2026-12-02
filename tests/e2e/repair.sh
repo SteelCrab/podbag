@@ -8,10 +8,8 @@
 . "$(dirname "$0")/lib.sh"
 
 # Alpine 3.21.10 and 3.22, by digest: their tags move to new releases.
-A=mirror.gcr.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
-B=mirror.gcr.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
-pb pull "$A" >/dev/null
-pb pull "$B" >/dev/null
+A=$(pull_test_image alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab pb)
+B=$(pull_test_image alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f pb)
 
 object="$(object_of "$B" etc/profile)"
 [ "$object" = "$(object_of "$A" etc/profile)" ] || fail "the two images do not share /etc/profile"
