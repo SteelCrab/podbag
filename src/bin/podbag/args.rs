@@ -280,11 +280,28 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: CriCmd,
     },
-    /// Enroll a Podbag Swarm worker
+    /// Manage the Swarm on this node
     Swarm {
         #[command(subcommand)]
         cmd: SwarmCmd,
     },
+    #[command(skip)]
+    ExtendedNetwork(SwarmOptions),
+    /// Manage Swarm services and their tasks
+    #[command(disable_help_flag = true)]
+    Service(SwarmOptions),
+    /// Manage Swarm nodes
+    #[command(disable_help_flag = true)]
+    Node(SwarmOptions),
+    /// Deploy and manage Swarm stacks
+    #[command(disable_help_flag = true)]
+    Stack(SwarmOptions),
+    /// Manage Swarm secrets
+    #[command(disable_help_flag = true)]
+    Secret(SwarmOptions),
+    /// Manage Swarm configs
+    #[command(disable_help_flag = true)]
+    Config(SwarmOptions),
     /// Manage the image store
     System {
         #[command(subcommand)]
@@ -535,6 +552,30 @@ pub enum CgroupDriverArg {
 
 #[derive(Subcommand)]
 pub enum SwarmCmd {
+    /// Display or rotate the root CA
+    #[command(disable_help_flag = true)]
+    Ca(SwarmOptions),
+    /// Initialize a Swarm manager
+    #[command(disable_help_flag = true)]
+    Init(SwarmOptions),
+    /// Join a Swarm as a worker or manager
+    #[command(disable_help_flag = true)]
+    Join(SwarmOptions),
+    /// Display or rotate a worker or manager join token
+    #[command(disable_help_flag = true)]
+    JoinToken(SwarmOptions),
+    /// Leave the Swarm
+    #[command(disable_help_flag = true)]
+    Leave(SwarmOptions),
+    /// Unlock a manager after a restart
+    #[command(disable_help_flag = true)]
+    Unlock(SwarmOptions),
+    /// Display or rotate the manager unlock key
+    #[command(disable_help_flag = true)]
+    UnlockKey(SwarmOptions),
+    /// Update the Swarm configuration
+    #[command(disable_help_flag = true)]
+    Update(SwarmOptions),
     /// Enroll a worker using a trusted OpenSSH key and host key
     WorkerAdd {
         /// Name to display in docker node ls
@@ -545,6 +586,62 @@ pub enum SwarmCmd {
         #[arg(long)]
         ssh_config: Option<std::path::PathBuf>,
     },
+}
+
+/// Options are parsed by the version of the Swarm CLI bundled with this engine.
+#[derive(clap::Args)]
+pub struct SwarmOptions {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+impl SwarmOptions {
+    /// Keep the existing native create and scale implementations for simple requests.
+    pub fn basic_service(&self) -> Option<ServiceCmd> {
+        #[derive(clap::Parser)]
+        struct Basic {
+            #[command(subcommand)]
+            cmd: ServiceCmd,
+        }
+        use clap::Parser;
+        Basic::try_parse_from(
+            std::iter::once("service").chain(self.args.iter().map(String::as_str)),
+        )
+        .ok()
+        .map(|cli| cli.cmd)
+    }
+}
+
+#[derive(Subcommand)]
+pub enum ServiceCmd {
+    /// Create a replicated service and print its ID
+    Create {
+        /// Service name
+        #[arg(long)]
+        name: String,
+        /// Number of tasks to run
+        #[arg(long, default_value_t = 1)]
+        replicas: u64,
+        /// Container image to run
+        image: String,
+    },
+    /// Set the replica count of a service
+    Scale {
+        /// Service name or ID and its new replica count
+        #[arg(value_name = "SERVICE=REPLICAS", value_parser = scale_target)]
+        target: (String, u64),
+    },
+}
+
+fn scale_target(value: &str) -> Result<(String, u64), String> {
+    let (service, replicas) = value
+        .split_once('=')
+        .filter(|(name, _)| !name.is_empty())
+        .ok_or("expected SERVICE=REPLICAS")?;
+    let replicas = replicas
+        .parse()
+        .map_err(|_| "replicas must be a nonnegative integer")?;
+    Ok((service.to_owned(), replicas))
 }
 
 #[derive(Subcommand)]

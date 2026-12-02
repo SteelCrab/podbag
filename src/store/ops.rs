@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StoreOp {
+    /// Assign an already open Swarm file to the requested container IDs.
+    SwarmFileOwner {
+        uid: u32,
+        gid: u32,
+    },
     Pull {
         name: String,
         progress: bool,
@@ -472,6 +477,16 @@ mod linux_ops {
                     )
                 })?;
                 Ok(Value::Null)
+            }
+            StoreOp::SwarmFileOwner { uid, gid } => {
+                std::os::unix::fs::fchown(std::io::stdin(), Some(uid), Some(gid)).map_err(|e| {
+                    crate::Error::io(
+                        "cannot set Swarm file ownership",
+                        &e,
+                        "check the subordinate ID mapping",
+                    )
+                })?;
+                Ok(serde_json::Value::Null)
             }
             StoreOp::RemoveContainer { id } => {
                 id::check(&id)?;

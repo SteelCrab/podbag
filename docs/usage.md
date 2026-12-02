@@ -1023,7 +1023,7 @@ podbag system docker restore    # back to the context you had (Docker Desktop, â
   addresses.
 - Unsupported build options and plugins return 501. To use BuildKit, start the
   service with `--buildkit` or use a `docker-container` builder.
-- Swarm mode supports one manager and enrolled SSH workers. See [Swarm mode](#swarm-mode).
+- Swarm mode supports Docker Engine and Podbag managers and workers. See [Swarm mode](#swarm-mode).
 
 ### cp, save and load
 
@@ -2018,7 +2018,123 @@ open target/release/podbag.app
 
 ## Swarm mode
 
-### What it is
+### Run Nginx on one node
+
+Run these commands under the same account. Podbag starts each replica as a container.
+`podbag ps` shows its running state and task name.
+
+```sh
+podbag swarm init
+podbag service create --name web --replicas 1 nginx:alpine
+podbag ps
+podbag service scale web=3
+podbag ps
+podbag service scale web=10
+podbag ps
+```
+
+`--replicas` defaults to one. Use `podbag service scale web=0` to stop every replica
+and retain the service. On a disposable manager, `podbag swarm leave --force`
+removes the Swarm and its services.
+
+### Manage a mixed Swarm
+
+Linux release binaries include the SwarmKit node. A Podbag node runs its assigned
+containers through its own Engine API. A manager stores the cluster state in
+`<data>/swarmkit`. An enrolled node stays online after the CLI exits.
+Starting the Podbag API service restores an enrolled node after reboot.
+
+| Podbag command | Operation |
+| --- | --- |
+| `podbag swarm init` | Create a manager. Use `--advertise-addr` to select a reachable address. |
+| `podbag swarm join` | Join a Docker Engine or Podbag manager with a role-specific token. |
+| `podbag swarm join-token` | Show or rotate the worker or manager token. |
+| `podbag swarm ca` | Show the root certificate or rotate the CA. |
+| `podbag swarm update` | Update cluster settings, including manager autolock. |
+| `podbag swarm unlock-key` | Show or rotate the manager unlock key. |
+| `podbag swarm unlock` | Unlock a restarted manager. The command reads the key from stdin. |
+| `podbag swarm leave` | Leave the cluster. A manager requires `--force`. |
+
+For example, run the first two commands on the manager. Run the last command on
+the worker using the manager address and the token displayed on the manager.
+Use the `manager` token to enroll another manager.
+
+```sh
+podbag swarm init --advertise-addr 192.0.2.10 --autolock
+podbag swarm join-token worker
+podbag swarm join --token "$WORKER_TOKEN" 192.0.2.10:2377
+```
+
+Save the unlock key before restarting an autolocked manager. Use
+`podbag swarm unlock-key --rotate` to replace it. Read
+`podbag swarm <command> --help` for the options of each command.
+
+A rootless node can run services on one host. Cross-host service networks and
+the ingress routing mesh require rootful Linux nodes. For example, publishing
+`18080:80` on a service makes port 18080 available on a worker even when
+the task runs on the other node. Podbag nodes support separate control and data
+addresses for plain and encrypted VXLAN. In mixed clusters tested with Docker
+Engine 29.1.3, keep the Docker nodeâ€™s data address equal to its control address
+for IPsec. The Podbag node can advertise a separate data address. For Swarm
+services, Podbag mounts secrets and configs read-only from tmpfs. A rootless
+worker maps file owners through its configured subordinate UID and GID ranges.
+
+Use the native `service`, `node`, `stack`, `config` and `secret` command groups
+to manage the cluster. Add `--help` to a group or subcommand to list its options.
+
+```sh
+podbag node ls
+podbag service ls
+podbag service ps web
+podbag service update --replicas 4 web
+podbag service rollback web
+podbag service update --limit-memory 64M --memory-swap 96M --oom-score-adj 100 web
+podbag stack deploy --detach=false -c compose.yml example
+podbag stack services example
+podbag stack rm example
+```
+
+The manager stores the service's `--memory-swappiness` setting. Linux cgroup v2
+has no per-container swappiness control. The memory-plus-swap limit and OOM
+score adjustment apply to the container.
+
+On a rootful node, create an attachable overlay for standalone containers.
+Use `podbag network connect` and `podbag network disconnect` to change a
+standalone container's attachments. A stopped container receives its configured
+endpoints when it starts. Service-only overlays reject manual attachments.
+
+```sh
+podbag network create --driver overlay --attachable app
+podbag run -d --name frontend --network app nginx:alpine
+podbag run --rm --network app nginx:alpine wget -qO- http://frontend/
+podbag rm -f frontend
+podbag network rm app
+```
+
+On Linux, `cargo install --path . --locked --features embed-swarmkit` builds
+a single executable using `patch` and the Go toolchain in `swarmkit/go.mod`.
+A source build can place the Go companion next to the Rust executable. Release
+CI embeds the same companion into the Linux binary, including the Linux guest
+used by the macOS and Windows front ends.
+
+```sh
+cargo build --locked --bin podbag
+sh dev/ci/build-swarmkit.sh "$PWD/target/debug/podbag-swarmkit"
+bash dev/ci/native-swarm.sh target/debug/podbag
+bash dev/ci/swarmkit-peers.sh target/debug/podbag
+```
+
+The macOS guest build uses Go to embed SwarmKit and includes the Linux VXLAN,
+IPsec, IPVS and iptables components. An enrolled guest stays active when its
+services have zero replicas.
+
+The mixed-node test uses a disposable Docker Engine and private network
+namespaces on Linux. It checks both manager and worker pairings. It also pauses
+the leader in a three-manager cluster, checks that the other managers can
+commit a change, and verifies that the returning manager receives that change.
+The host needs sudo, dockerd, the Docker CLI, curl and jq.
+
+### Existing file-backed manager and Docker API
 
 - `docker swarm init`, `docker service`, `docker stack deploy`, `docker secret`,
   `docker config` and `docker node ls` work through `podbag system service`.
@@ -2034,6 +2150,11 @@ docker service rollback web
 docker stack deploy -c compose.yml app
 docker swarm leave --force                       # removes services, secrets, configs
 ```
+
+Existing file-backed Swarms keep their services, node IDs and SSH worker
+assignments. An initial `POST /swarm/init` on a fresh Docker API store creates
+this kind of manager. For a new mixed cluster use `podbag swarm init`. The
+public Docker API then reads and updates that SwarmKit cluster.
 
 ### Enroll a worker
 
@@ -2145,7 +2266,7 @@ docker service scale jobs=6
 - Rootless, the files belong to root inside the container whatever user is given.
 - Only the labels of a secret or config can change, as with Docker.
 
-### What does not work
+### Limits of the file-backed manager
 
 - Jobs (`replicated-job`, `global-job`), worker failover, multiple
   managers, `--autolock`, secret drivers and templating.
@@ -2159,8 +2280,6 @@ docker service scale jobs=6
 - Restart delays and windows: podbag's own restart timing applies.
 - Registry logins sent with `--with-registry-auth`: tasks pull with podbag's own
   credentials.
-- The docker CLI asks the registry for the image digest, which podbag does not answer;
-  it prints a warning and the tag is used.
 
 ## Kubernetes
 

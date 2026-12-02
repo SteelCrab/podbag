@@ -66,6 +66,8 @@ pub fn read_config(dirs: &Dirs, id: &str) -> Result<ContainerSpec> {
 /// Remove a container directory. Removing a directory that does not exist succeeds.
 pub fn remove_container_dir(dirs: &Dirs, id: &str) -> Result<()> {
     id::check(id)?;
+    #[cfg(target_os = "linux")]
+    crate::swarm::peer::detach(dirs, id, None)?;
     let dir = dirs.container_dir(id);
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),

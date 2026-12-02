@@ -325,6 +325,20 @@ fn create(req: &Request) -> Reply {
     }
 }
 
+/// Return the registry descriptor by tag or digest without altering the local image store.
+pub fn distribution(req: &Request, name: &str) -> Reply {
+    let login = match registry_login(req) {
+        Ok(login) => login,
+        Err(reply) => return reply,
+    };
+    match Reference::parse(name)
+        .and_then(|r| crate::image::registry::Registry::with_auth(login).distribution(&r))
+    {
+        Ok(result) => Reply::Json(200, result),
+        Err(e) => reply_error(&e),
+    }
+}
+
 /// The login of a request's `X-Registry-Auth` header (base64url JSON), if any.
 pub fn registry_login(req: &Request) -> Result<Option<AuthConfig>, Reply> {
     match req.header("x-registry-auth") {

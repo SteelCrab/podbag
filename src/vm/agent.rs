@@ -456,7 +456,9 @@ fn sync_clock(time: (u64, u32)) {
 /// its restart policy. When it cannot tell, it has.
 fn busy() -> bool {
     let running = crate::containers::ContainerHandle::list(false).map_or(true, |l| !l.is_empty());
-    running || restart_pending()
+    running
+        || restart_pending()
+        || crate::paths::dirs().is_ok_and(|dirs| crate::swarm::peer::enrolled(&dirs))
 }
 
 /// A restarter (`podbag __restart`) lives while a container waits to start again.

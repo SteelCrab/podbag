@@ -39,7 +39,7 @@ fn no_swarm() -> Error {
         ErrorKind::Conflict,
         "This node is not a swarm manager",
         "the swarm is not active",
-        "use `docker swarm init` first",
+        "use `podbag swarm init` first",
     )
 }
 
@@ -173,12 +173,15 @@ impl Engine {
     /// `POST /swarm/init`: the node ID.
     pub fn init(&self, body: &Value) -> Result<String> {
         let _lock = self.store.lock()?;
-        if self.store.cluster()?.is_some() || self.store.membership()?.is_some() {
+        if super::peer::enrolled(&self.dirs)
+            || self.store.cluster()?.is_some()
+            || self.store.membership()?.is_some()
+        {
             return Err(Error::new(
                 ErrorKind::Conflict,
                 "This node is already part of a swarm",
                 "the swarm is active",
-                "use `docker swarm leave` to leave it first",
+                "leave or remove this node from its current swarm before initializing another",
             ));
         }
         if body["AutoLockManagers"].as_bool().unwrap_or(false) {

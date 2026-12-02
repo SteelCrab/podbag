@@ -93,6 +93,14 @@ fn engine(ctx: &Ctx) -> Result<(Engine, super::store::Cluster), Reply> {
 
 /// The Swarm part of `/info`.
 pub fn info(dirs: &crate::paths::Dirs) -> Value {
+    if super::peer::enrolled(dirs) && std::env::var_os("PODBAG_SWARM_EXECUTOR_ONLY").is_none() {
+        return match super::peer::client(dirs)
+            .and_then(|c| c.call("GET", "/info", None).map_err(super::peer::error))
+        {
+            Ok(info) => info["Swarm"].clone(),
+            Err(err) => json!({"LocalNodeState":"error", "Error":err.to_string()}),
+        };
+    }
     let engine = Engine::new(dirs);
     let cluster = engine.cluster().ok().flatten();
     let mut output = shapes::info_swarm(cluster.as_ref());
@@ -109,6 +117,57 @@ pub fn info(dirs: &crate::paths::Dirs) -> Value {
 /// Routes under the swarm's paths; `segments` is the whole path, split at `/`.
 pub fn route(req: &Request, ctx: &Ctx, segments: &[&str]) -> Option<Reply> {
     let method = req.method.as_str();
+    if matches!(
+        segments.first(),
+        Some(&("swarm" | "nodes" | "tasks" | "services" | "configs" | "secrets"))
+    ) && !segments.starts_with(&["swarm", "podbag"])
+        && (super::peer::enrolled(&ctx.dirs)
+            || (segments == ["swarm", "join"]
+                && !ctx.dirs.data.join("swarm/cluster.json").exists()
+                && !ctx.dirs.data.join("swarm/membership.json").exists()))
+    {
+        let client = match super::peer::client(&ctx.dirs) {
+            Ok(c) => c,
+            Err(e) => return Some(reply(&e)),
+        };
+        let path = format!(
+            "/{}?{}",
+            segments
+                .iter()
+                .map(|s| crate::client::encode(s))
+                .collect::<Vec<_>>()
+                .join("/"),
+            req.query.encoded()
+        );
+        if matches!(segments, ["services" | "tasks", _, "logs"]) {
+            return Some(match client.request(method, &path, None, None) {
+                Ok((mut response, _socket)) => Reply::Stream {
+                    content_type: "application/vnd.docker.raw-stream",
+                    body: Box::new(move |out| std::io::copy(&mut response, out).map(|_| ())),
+                },
+                Err(err) => message(if err.status == 0 { 503 } else { err.status }, err.message),
+            });
+        }
+        let body = match body(req) {
+            Ok(v) => v,
+            Err(r) => return Some(r),
+        };
+        let auth = req
+            .header("X-Registry-Auth")
+            .map(|v| ("X-Registry-Auth", v));
+        return Some(
+            match client.call_with_headers(
+                method,
+                &path,
+                (!body.is_null()).then_some(&body),
+                auth.as_slice(),
+            ) {
+                Ok((status, value)) if value.is_null() => Reply::Empty(status),
+                Ok((status, value)) => Reply::Json(status, value),
+                Err(err) => message(if err.status == 0 { 503 } else { err.status }, err.message),
+            },
+        );
+    }
     Some(match (method, segments) {
         ("POST", ["swarm", "init"]) => init(req, ctx),
         ("POST", ["swarm", "join"]) => not_supported(

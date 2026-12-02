@@ -340,7 +340,7 @@ impl Client {
     }
 
     /// A request; an error status becomes an [`ApiError`] with the server's message.
-    fn request(
+    pub(crate) fn request(
         &self,
         method: &str,
         path: &str,
@@ -388,15 +388,41 @@ impl Client {
 
     /// A request whose answer is JSON (or nothing: `null`).
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let (resp, _) = self.request(method, path, body, Some(REQUEST_TIMEOUT))?;
+        self.call_with_status(method, path, body)
+            .map(|(_, value)| value)
+    }
+
+    pub(crate) fn call_with_status(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value)> {
+        self.call_with_headers(method, path, body, &[])
+    }
+
+    pub(crate) fn call_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Value)> {
+        let bytes = body.map(Value::to_string);
+        let body = bytes
+            .as_deref()
+            .map_or(wire::Body::None, |s| wire::Body::Json(s.as_bytes()));
+        let (resp, _) = self.send(method, path, headers, body, Some(REQUEST_TIMEOUT))?;
+        let status = resp.status;
         let bytes = resp.bytes(MAX_JSON).map_err(ApiError::io)?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Value::Null);
+            return Ok((status, Value::Null));
         }
-        serde_json::from_slice(&bytes).map_err(|e| ApiError {
+        let value = serde_json::from_slice(&bytes).map_err(|e| ApiError {
             status: 0,
             message: format!("the engine sent invalid JSON: {e}"),
-        })
+        })?;
+        Ok((status, value))
     }
 
     fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {

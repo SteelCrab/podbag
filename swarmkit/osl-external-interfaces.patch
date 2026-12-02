@@ -1,0 +1,42 @@
+--- namespace_linux.go
++++ namespace_linux.go
+@@ -241 +241 @@
+-	n := &Namespace{path: key, nextIfIndex: make(map[string]int)}
++	n := &Namespace{path: key, external: true, nextIfIndex: make(map[string]int)}
+@@ -323,0 +324 @@
++	external bool // An external owner may have configured links and default routes.
+--- interface_linux.go
++++ interface_linux.go
+@@ -175,2 +175,15 @@
+-		i.dstName = fmt.Sprintf("%s%d", dstPrefix, n.nextIfIndex[dstPrefix])
+-		n.nextIfIndex[dstPrefix]++
++		for {
++			i.dstName = fmt.Sprintf("%s%d", dstPrefix, n.nextIfIndex[dstPrefix])
++			n.nextIfIndex[dstPrefix]++
++			if !n.external {
++				break
++			}
++			_, err := n.nlHandle.LinkByName(i.dstName)
++			if _, missing := err.(netlink.LinkNotFoundError); missing {
++				break
++			}
++			if err != nil {
++				n.mu.Unlock()
++				return fmt.Errorf("look up interface %q: %w", i.dstName, err)
++			}
++		}
+--- route_linux.go
++++ route_linux.go
+@@ -3,0 +4,2 @@
++	"errors"
++	"syscall"
+@@ -50,0 +53,4 @@
++		if n.external && errors.Is(err, syscall.EEXIST) {
++			// The primary network owns this default route. Leave it in place.
++			return nil
++		}
+@@ -146,0 +153,4 @@
++		if n.external && errors.Is(err, syscall.EEXIST) {
++			// The primary network owns this default route. Leave it in place.
++			return nil
++		}

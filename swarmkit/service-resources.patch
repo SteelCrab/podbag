@@ -1,0 +1,114 @@
+--- github.com/docker/docker/api/types/swarm/task.go
++++ github.com/docker/docker/api/types/swarm/task.go
+@@ -141,2 +141,4 @@
+-	Limits       *Limit     `json:",omitempty"`
+-	Reservations *Resources `json:",omitempty"`
++	SwapBytes        *int64     `json:",omitempty"`
++	MemorySwappiness *int64     `json:",omitempty"`
++	Limits           *Limit     `json:",omitempty"`
++	Reservations     *Resources `json:",omitempty"`
+--- github.com/docker/docker/api/types/swarm/container.go
++++ github.com/docker/docker/api/types/swarm/container.go
+@@ -88,0 +89 @@
++	OomScoreAdj     int64                   `json:",omitempty"`
+--- github.com/docker/docker/daemon/cluster/convert/container.go
++++ github.com/docker/docker/daemon/cluster/convert/container.go
+@@ -32,0 +33 @@
++		OomScoreAdj:    c.OomScoreAdj,
+@@ -292,0 +294 @@
++		OomScoreAdj:    c.OomScoreAdj,
+--- github.com/docker/docker/daemon/cluster/convert/service.go
++++ github.com/docker/docker/daemon/cluster/convert/service.go
+@@ -419,0 +420,6 @@
++		if res.SwapBytes != nil {
++			resources.SwapBytes = &res.SwapBytes.Value
++		}
++		if res.MemorySwappiness != nil {
++			resources.MemorySwappiness = &res.MemorySwappiness.Value
++		}
+@@ -460,0 +467,6 @@
++		if res.SwapBytes != nil {
++			reqs.SwapBytes = &gogotypes.Int64Value{Value: *res.SwapBytes}
++		}
++		if res.MemorySwappiness != nil {
++			reqs.MemorySwappiness = &gogotypes.Int64Value{Value: *res.MemorySwappiness}
++		}
+--- github.com/docker/cli/cli/command/service/opts.go
++++ github.com/docker/cli/cli/command/service/opts.go
+@@ -231,0 +232,2 @@
++	swapBytes           opts.MemBytes
++	swappiness          int64
+@@ -503,2 +505,3 @@
+-	detach bool
+-	quiet  bool
++	oomScore int64
++	detach   bool
++	quiet    bool
+@@ -709,0 +713,9 @@
++	if err == nil {
++		if flags.Changed("memory-swap") {
++			v := options.resources.swapBytes.Value()
++			resources.SwapBytes = &v
++		}
++		if flags.Changed("memory-swappiness") {
++			resources.MemorySwappiness = &options.resources.swappiness
++		}
++	}
+@@ -723,14 +735,15 @@
+-				Image:      options.image,
+-				Args:       options.args,
+-				Command:    options.entrypoint.Value(),
+-				Env:        currentEnv,
+-				Hostname:   options.hostname,
+-				Labels:     opts.ConvertKVStringsToMap(options.containerLabels.GetAll()),
+-				Dir:        options.workdir,
+-				User:       options.user,
+-				Groups:     options.groups.GetAll(),
+-				StopSignal: options.stopSignal,
+-				TTY:        options.tty,
+-				ReadOnly:   options.readOnly,
+-				Mounts:     options.mounts.Value(),
+-				Init:       &options.init,
++				Image:       options.image,
++				Args:        options.args,
++				Command:     options.entrypoint.Value(),
++				Env:         currentEnv,
++				Hostname:    options.hostname,
++				Labels:      opts.ConvertKVStringsToMap(options.containerLabels.GetAll()),
++				Dir:         options.workdir,
++				User:        options.user,
++				Groups:      options.groups.GetAll(),
++				StopSignal:  options.stopSignal,
++				OomScoreAdj: options.oomScore,
++				TTY:         options.tty,
++				ReadOnly:    options.readOnly,
++				Mounts:      options.mounts.Value(),
++				Init:        &options.init,
+@@ -857,0 +871,3 @@
++	flags.Var(&options.resources.swapBytes, "memory-swap", "Total memory and swap in bytes (-1 for unlimited)")
++	flags.Int64Var(&options.resources.swappiness, "memory-swappiness", -1, "Memory swappiness (0-100, -1 for the default)")
++	flags.Int64Var(&options.oomScore, "oom-score-adj", 0, "OOM selection adjustment (-1000 to 1000)")
+--- github.com/docker/cli/cli/command/service/update.go
++++ github.com/docker/cli/cli/command/service/update.go
+@@ -356,0 +357,10 @@
++	if flags.Changed("memory-swap") {
++		var v int64
++		updateInt64Value("memory-swap", &v)
++		taskResources().SwapBytes = &v
++	}
++	if flags.Changed("memory-swappiness") {
++		v, _ := flags.GetInt64("memory-swappiness")
++		taskResources().MemorySwappiness = &v
++	}
++	updateInt64("oom-score-adj", &cspec.OomScoreAdj)
+--- github.com/moby/swarmkit/swarmd/dockerexec/container.go
++++ github.com/moby/swarmkit/swarmd/dockerexec/container.go
+@@ -474,0 +475,8 @@
++	if r != nil {
++		if r.SwapBytes != nil {
++			resources.MemorySwap = r.SwapBytes.Value
++		}
++		if r.MemorySwappiness != nil {
++			resources.MemorySwappiness = &r.MemorySwappiness.Value
++		}
++	}

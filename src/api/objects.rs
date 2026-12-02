@@ -25,8 +25,8 @@ fn check_volume_filters(filters: &Filters) -> Result<(), Reply> {
 fn check_network_filters(filters: &Filters) -> Result<(), Reply> {
     check_filters(
         filters,
-        &["name", "id", "driver", "type", "label"],
-        &["dangling", "scope"],
+        &["name", "id", "driver", "type", "label", "scope"],
+        &["dangling"],
     )
 }
 
@@ -306,6 +306,55 @@ fn prune_volumes(req: &Request) -> Reply {
 
 /// Routes under `/networks`.
 pub fn networks(req: &Request, ctx: &Ctx, rest: &[&str]) -> Option<Reply> {
+    if crate::swarm::peer::enrolled(&ctx.dirs)
+        && std::env::var_os("PODBAG_SWARM_EXECUTOR_ONLY").is_none()
+    {
+        let method = req.method.as_str();
+        let create = method == "POST"
+            && rest == ["create"]
+            && req.json().is_ok_and(|v| v["Driver"] == "overlay");
+        if create || (matches!(method, "GET" | "DELETE") && rest.len() <= 1) {
+            let c = match crate::swarm::peer::client(&ctx.dirs) {
+                Ok(v) => v,
+                Err(e) => return Some(reply_error(&e)),
+            };
+            let path = format!(
+                "/networks{}?{}",
+                rest.first().map_or(String::new(), |id| format!(
+                    "/{}",
+                    crate::client::encode(id)
+                )),
+                req.query.encoded()
+            );
+            match c.call(
+                method,
+                &path,
+                req.json().ok().filter(|v| !v.is_null()).as_ref(),
+            ) {
+                Ok(Value::Array(mut overlays)) if rest.is_empty() => {
+                    if let Reply::Json(200, Value::Array(mut local)) = list_networks(req, ctx) {
+                        overlays.retain(|n| !local.iter().any(|l| l["Name"] == n["Name"]));
+                        local.append(&mut overlays);
+                        return Some(Reply::Json(200, Value::Array(local)));
+                    }
+                }
+                Ok(v) => {
+                    return Some(if method == "DELETE" {
+                        Reply::Empty(204)
+                    } else {
+                        Reply::Json(if create { 201 } else { 200 }, v)
+                    });
+                }
+                Err(e) if (e.status == 404 || e.status == 503) && !create => {}
+                Err(e) => {
+                    return Some(message(
+                        if e.status == 0 { 503 } else { e.status },
+                        e.message,
+                    ));
+                }
+            }
+        }
+    }
     Some(match (req.method.as_str(), rest) {
         ("GET", []) => list_networks(req, ctx),
         ("POST", ["create"]) => req
@@ -398,6 +447,9 @@ fn list_networks(req: &Request, ctx: &Ctx) -> Reply {
     };
     let out: Vec<Value> = all
         .into_iter()
+        .filter(|(_, _, _, network, _)| {
+            any("scope", &|scope| network["Scope"].as_str() == Some(scope))
+        })
         .filter(|(.., labels)| labels_match(labels, &filters))
         .filter(|(name, ..)| any("name", &|want| super::containers::name_matches(want, name)))
         .filter(|(_, id, ..)| any("id", &|want| id.starts_with(want)))
@@ -431,15 +483,21 @@ fn connect_network(req: &Request, id: &str, join: bool) -> Reply {
         Ok(b) => b,
         Err(e) => return message(400, format!("{e:?}")),
     };
-    let (name, network) = match find_network(id) {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let Some(network) = network else {
-        return message(
-            400,
-            format!("cannot connect a container to network {name}: it is a network mode"),
-        );
+    let (name, event_id) = match find_network(id) {
+        Ok((name, Some(network))) => (name, network.docker_id()),
+        Ok((name, None)) => return message(400, format!("cannot connect to network mode {name}")),
+        Err(reply) => {
+            #[cfg(target_os = "linux")]
+            if crate::paths::dirs().is_ok_and(|dirs| {
+                crate::swarm::peer::standalone_network(&dirs, id).unwrap_or(false)
+            }) {
+                (id.to_owned(), id.to_owned())
+            } else {
+                return reply;
+            }
+            #[cfg(not(target_os = "linux"))]
+            return reply;
+        }
     };
     let Some(container) = body["Container"].as_str().filter(|c| !c.is_empty()) else {
         return message(400, "the request needs a Container");
@@ -475,7 +533,7 @@ fn connect_network(req: &Request, id: &str, join: bool) -> Reply {
             publish(
                 "network",
                 if join { "connect" } else { "disconnect" },
-                &network.docker_id(),
+                &event_id,
                 &[
                     ("container", handle.id().to_string()),
                     ("name", name),

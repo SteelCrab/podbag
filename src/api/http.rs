@@ -90,6 +90,14 @@ impl Request {
 pub struct Query(Vec<(String, String)>);
 
 impl Query {
+    pub(crate) fn encoded(&self) -> String {
+        self.0
+            .iter()
+            .map(|(k, v)| format!("{}={}", crate::client::encode(k), crate::client::encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
     /// Parse `a=1&b=x%20y`. Pairs that do not decode are dropped.
     pub fn parse(raw: &str) -> Query {
         let pairs = raw

@@ -31,7 +31,9 @@ fn subscribe() -> mpsc::Receiver<Value> {
     if !*running {
         *running = true;
         POLLERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::spawn(poll_containers);
+        let mut cache = HashMap::new();
+        let known = snapshot(&mut cache);
+        std::thread::spawn(move || poll_containers(cache, known));
     }
     rx
 }
@@ -44,9 +46,10 @@ fn broadcast(ev: &Value) {
 
 /// The poller: container events from the changes of their state files, for all streams.
 /// It ends when no stream is left; the next stream starts it again.
-fn poll_containers() {
-    let mut cache = HashMap::new();
-    let mut known = snapshot(&mut cache);
+fn poll_containers(
+    mut cache: HashMap<String, (BTreeMap<String, String>, bool)>,
+    mut known: HashMap<String, Seen>,
+) {
     loop {
         std::thread::sleep(POLL);
         {

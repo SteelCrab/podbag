@@ -51,11 +51,24 @@ jobs:
         run: sh tests/release.sh
       - name: Unit tests
         run: cargo test --lib --bins --test wsl
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: swarmkit/go.mod
+          cache-dependency-path: swarmkit/go.sum
+      - name: Build the embedded SwarmKit node
+        run: |
+          sh dev/ci/build-swarmkit.sh "$RUNNER_TEMP/podbag-swarmkit"
+          echo "PODBAG_SWARMKIT_EMBED=$RUNNER_TEMP/podbag-swarmkit" >> "$GITHUB_ENV"
       - name: Static build
         run: |
           export "CC_${TARGET//-/_}=musl-gcc"
           cargo build --release --target "$TARGET"
           file "target/$TARGET/release/podbag"
+      - name: Verify worker enrollment with an external certificate authority
+        run: |
+          export PODBAG_SWARM_TEST_BIN="$PWD/target/$TARGET/release/podbag"
+          # The pre-module networkdb dependency also uses the wrong language version in vet.
+          go -C swarmkit test -vet=off -mod=readonly -gcflags='github.com/docker/docker/libnetwork/networkdb=-lang=go1.18' -run '^TestExternalCA$' .
       - name: Run containers
         run: |
           sudo install -m 0755 "target/$TARGET/release/podbag" /usr/local/bin/podbag
@@ -64,8 +77,14 @@ jobs:
           img=mirror.gcr.io/library/alpine:3.22
           sudo podbag run --rm "$img" echo root
           sudo podbag run --rm -v "$PWD:/src:ro" "$img" cat /src/Cargo.toml > /dev/null
-          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
           podbag run --rm --network none "$img" echo rootless
+      - name: Scale a native Nginx service through 1, 3, 10, 2 and 0 replicas
+        timeout-minutes: 8
+        env:
+          PODBAG_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:alpine
+        run: bash dev/ci/native-swarm.sh /usr/local/bin/podbag
       - uses: actions/upload-artifact@v7
         with:
           name: podbag-${{ matrix.arch }}-linux
@@ -97,6 +116,25 @@ jobs:
         run: |
           chmod +x target/static/podbag
           dev/ci/linux-local-kubernetes.sh target/static/podbag
+
+  swarmkit-peers:
+    name: SwarmKit interoperability with Docker Engine
+    runs-on: ubuntu-26.04
+    needs: linux
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: podbag-x86_64-linux
+          path: bin
+      - name: Run both manager and worker pairings in private namespaces
+        env:
+          PODBAG_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:alpine
+        run: |
+          chmod +x bin/podbag
+          dev/ci/setup.sh
+          bash dev/ci/swarmkit-peers.sh bin/podbag
 
   android:
     name: Android aarch64
@@ -153,6 +191,9 @@ jobs:
       - name: Store tests
         timeout-minutes: 30
         run: cargo test --test store --test image_mount
+      - name: Scale a Docker API service with the native CLI
+        timeout-minutes: 5
+        run: cargo test --locked --test swarm native_scale_preserves_an_api_service_spec -- --exact
       - name: Coding task sandbox tests
         timeout-minutes: 5
         run: cargo test --locked --test agent_sandboxes
@@ -445,6 +486,14 @@ jobs:
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - run: sudo apt-get update
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: swarmkit/go.mod
+          cache-dependency-path: swarmkit/go.sum
+      - name: Build the embedded SwarmKit node
+        run: |
+          sh dev/ci/build-swarmkit.sh "$RUNNER_TEMP/podbag-swarmkit"
+          echo "PODBAG_SWARMKIT_EMBED=$RUNNER_TEMP/podbag-swarmkit" >> "$GITHUB_ENV"
       - name: Build the guest
         run: dev/macos/build-guest.sh
       - uses: actions/upload-artifact@v7
@@ -489,6 +538,11 @@ jobs:
           test "$cpu" = x86_64
           target/release/podbag tag mirror.gcr.io/library/alpine:3.22 alpine:3.22
           target/release/podbag vm stop
+      - name: Verify native Swarm scaling and overlay networking in the macOS guest
+        timeout-minutes: 10
+        env:
+          PODBAG_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:alpine
+        run: bash dev/ci/macos-swarm.sh target/release/podbag
       - name: Build the VM tests
         run: cargo test --jobs 2 --test macos_vm --no-run
       # The core of the macOS VM tests, one VM at a time. (The whole suite boots about 60

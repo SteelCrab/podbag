@@ -5,6 +5,23 @@ use crate::image::report;
 use podbag::network::Network;
 
 pub fn run(cmd: NetworkCmd) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(dirs) = podbag::paths::dirs()
+        && podbag::swarm::peer::enrolled(&dirs)
+    {
+        let args = match &cmd {
+            NetworkCmd::Ls => vec!["ls".to_owned()],
+            NetworkCmd::Rm { names } => std::iter::once("rm".to_owned())
+                .chain(names.iter().cloned())
+                .collect(),
+            NetworkCmd::Inspect { name } => vec!["inspect".to_owned(), name.clone()],
+            _ => Vec::new(),
+        };
+        if !args.is_empty() {
+            return podbag::swarm::peer::command(&dirs, "network", &args, true)
+                .map_or_else(|e| report(&e), |()| 0);
+        }
+    }
     match cmd {
         NetworkCmd::Create {
             subnet,

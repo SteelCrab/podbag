@@ -110,52 +110,56 @@ fn destination_ok(value: &str) -> bool {
     }
 }
 
-impl Worker {
-    fn endpoint(&self) -> Result<Endpoint> {
-        if !destination_ok(&self.destination) {
+pub(super) fn ssh_endpoint(destination: &str, config: Option<&str>) -> Result<Endpoint> {
+    if !destination_ok(destination) {
+        return Err(invalid(
+            "invalid SSH destination",
+            "give an SSH name or user@host",
+        ));
+    }
+    let mut args: Vec<OsString> = vec!["ssh".into()];
+    if let Some(path) = config {
+        if !Path::new(path).is_absolute() {
             return Err(invalid(
-                "invalid SSH destination",
-                "give an SSH name or user@host",
+                "invalid SSH configuration",
+                "give an absolute file path",
             ));
         }
-        let mut args: Vec<OsString> = vec!["ssh".into()];
-        if let Some(path) = &self.ssh_config {
-            if !Path::new(path).is_absolute() {
-                return Err(invalid(
-                    "invalid SSH configuration",
-                    "give an absolute file path",
-                ));
-            }
-            args.extend(["-F".into(), path.into()]);
-        }
-        args.extend(
-            [
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "ConnectTimeout=5",
-                "-o",
-                "ServerAliveInterval=5",
-                "-o",
-                "ServerAliveCountMax=1",
-                "-o",
-                "ClearAllForwardings=yes",
-                "-o",
-                "ForwardAgent=no",
-                "-o",
-                "ControlPath=none",
-                "--",
-                &self.destination,
-                "podbag",
-                "system",
-                "dial-stdio",
-            ]
-            .map(OsString::from),
-        );
-        Ok(Endpoint::Command(args))
+        args.extend(["-F".into(), path.into()]);
+    }
+    args.extend(
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=1",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ControlPath=none",
+            "--",
+            destination,
+            "podbag",
+            "system",
+            "dial-stdio",
+        ]
+        .map(OsString::from),
+    );
+    Ok(Endpoint::Command(args))
+}
+
+impl Worker {
+    fn endpoint(&self) -> Result<Endpoint> {
+        ssh_endpoint(&self.destination, self.ssh_config.as_deref())
     }
 
     fn call<T: DeserializeOwned>(&self, cluster: &Cluster, action: Action) -> Result<T> {
@@ -772,12 +776,12 @@ pub fn handle(engine: &Engine, request: Wire) -> Result<Value> {
     }
     // In particular, a manager might be registering an SSH alias to itself. Refuse
     // before taking the manager's own lock, already held by the registering call.
-    if engine.cluster()?.is_some() {
-        return Err(held("this Podbag engine already manages a Swarm"));
+    if engine.cluster()?.is_some() || super::peer::enrolled(&engine.dirs) {
+        return Err(held("this Podbag engine already belongs to a Swarm"));
     }
     let _lock = engine.store.lock()?;
-    if engine.cluster()?.is_some() {
-        return Err(held("this Podbag engine already manages a Swarm"));
+    if engine.cluster()?.is_some() || super::peer::enrolled(&engine.dirs) {
+        return Err(held("this Podbag engine already belongs to a Swarm"));
     }
     let enrolled = engine.store.membership()?;
     if enrolled

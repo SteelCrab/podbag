@@ -10,6 +10,22 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PODBAG_GUEST_DIR");
     println!("cargo:rerun-if-env-changed=PODBAG_LINUX_BIN");
+    println!("cargo:rustc-check-cfg=cfg(embedded_swarmkit)");
+    println!("cargo:rerun-if-env-changed=PODBAG_SWARMKIT_EMBED");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && let Some(path) = swarmkit_binary()
+    {
+        let bin = std::fs::canonicalize(path).expect("cannot read PODBAG_SWARMKIT_EMBED");
+        println!("cargo:rerun-if-changed={}", bin.display());
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        std::fs::read(&bin)
+            .expect("cannot read SwarmKit binary")
+            .hash(&mut hash);
+        println!("cargo:rustc-env=PODBAG_SWARMKIT_ID={:016x}", hash.finish());
+        println!("cargo:rustc-env=PODBAG_SWARMKIT_EMBED={}", bin.display());
+        println!("cargo:rustc-cfg=embedded_swarmkit");
+    }
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     if windows && std::env::var_os("CARGO_FEATURE_EMBED_LINUX").is_some() {
         let bin = std::env::var("PODBAG_LINUX_BIN").unwrap_or_else(|_| {
@@ -63,4 +79,37 @@ fn main() {
     }
     println!("cargo:rustc-env=PODBAG_GUEST_DIR={}", dir.display());
     println!("cargo:rustc-env=PODBAG_GUEST_ID={id:016x}");
+}
+
+fn swarmkit_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PODBAG_SWARMKIT_EMBED") {
+        return Some(path.into());
+    }
+    std::env::var_os("CARGO_FEATURE_EMBED_SWARMKIT")?;
+    println!("cargo:rerun-if-changed=swarmkit");
+    println!("cargo:rerun-if-changed=dev/ci/build-swarmkit.sh");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let goarch = match arch.as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        "x86" => "386",
+        "powerpc64" if std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little") => {
+            "ppc64le"
+        }
+        "powerpc64" => "ppc64",
+        other => other,
+    };
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("podbag-swarmkit");
+    let status = std::process::Command::new("sh")
+        .arg("dev/ci/build-swarmkit.sh")
+        .arg(&out)
+        .env("GOOS", "linux")
+        .env("GOARCH", goarch)
+        .status()
+        .expect("cannot start the SwarmKit build script");
+    assert!(
+        status.success(),
+        "could not build the embedded SwarmKit node"
+    );
+    Some(out)
 }

@@ -233,6 +233,27 @@ fn map_create_with(
     if let Some(memory) = host["Memory"].as_u64().filter(|m| *m > 0) {
         c = c.memory(memory);
     }
+    let swap = host["MemorySwap"].as_i64().filter(|value| *value != 0);
+    let oom = host["OomScoreAdj"].as_i64();
+    let swappiness = host["MemorySwappiness"].as_i64();
+    let invalid_swap = swap.is_some_and(|v| {
+        v < -1 || (v > 0 && !host["Memory"].as_i64().is_some_and(|m| m > 0 && m <= v))
+    });
+    if invalid_swap
+        || oom.is_some_and(|v| !(-1000..=1000).contains(&v))
+        || swappiness.is_some_and(|v| !(-1..=100).contains(&v))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid container memory settings",
+            "swap, swappiness or OOM score is outside its supported range",
+            "check the memory limit and resource options",
+        ));
+    }
+    if swappiness.is_some_and(|v| v >= 0) {
+        warnings.push("cgroup v2 has no per-container memory swappiness setting".to_string());
+    }
+    c = c.service_resources(swap, oom.filter(|v| *v != 0).map(|v| v as i32));
     let nano = host["NanoCpus"].as_u64().unwrap_or(0);
     let quota = host["CpuQuota"].as_i64().unwrap_or(0);
     let period = host["CpuPeriod"].as_i64().unwrap_or(0);

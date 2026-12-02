@@ -9,6 +9,7 @@ pub mod body;
 pub mod http;
 pub mod net;
 pub mod ops;
+pub mod peer;
 pub mod plan;
 pub mod remote;
 pub mod shapes;

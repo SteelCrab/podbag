@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Container {
     source: Source,
+    #[serde(skip)]
+    pub(crate) swarm_netns: Option<String>,
     command: Option<Vec<String>>,
     entrypoint: Option<Vec<String>>,
     env: Vec<(String, String)>,
@@ -35,6 +37,7 @@ pub struct Container {
     tty: bool,
     #[serde(default)]
     memory: Option<u64>,
+    memory_swap: Option<i64>,
     #[serde(default)]
     cpus: Option<f64>,
     #[serde(default)]
@@ -151,12 +154,14 @@ impl Container {
             auto_remove: false,
             tty: false,
             memory: None,
+            memory_swap: None,
             cpus: None,
             pids_limit: None,
             security: crate::spec::Security::default(),
             mounts: Vec::new(),
             devices: Vec::new(),
             gpu_requests: Vec::new(),
+            swarm_netns: None,
             network: None,
             publish: Vec::new(),
             labels: std::collections::BTreeMap::new(),
@@ -395,6 +400,12 @@ impl Container {
         self
     }
 
+    pub(crate) fn service_resources(mut self, swap: Option<i64>, oom: Option<i32>) -> Container {
+        self.memory_swap = swap;
+        self.security.oom_score_adj = oom;
+        self
+    }
+
     /// Limit the container to this many CPUs' worth of time (`--cpus`; at least 0.01).
     pub fn cpus(mut self, cpus: f64) -> Container {
         self.cpus = Some(cpus);
@@ -420,6 +431,7 @@ impl Container {
         }
         Ok(crate::cgroup::Limits {
             memory: self.memory,
+            memory_swap: self.memory_swap,
             cpu_quota: self.cpus.map(crate::cgroup::cpus_to_quota).transpose()?,
             pids: self.pids_limit.and_then(crate::cgroup::pids_max),
             ..Default::default()
@@ -1075,7 +1087,7 @@ mod linux_launch {
             eprintln!("podbag: warning: {w}");
         }
         let dirs = paths::dirs()?;
-        let network = c.network.clone().unwrap_or_default();
+        let mut network = c.network.clone().unwrap_or_default();
         let mut c = c;
         if !c.publish.is_empty() {
             match network {
@@ -1118,7 +1130,15 @@ mod linux_launch {
                 "drop one of them",
             ));
         }
-        if let crate::network::NetworkMode::Bridge { network } = &network {
+        let mut primary_overlay = None;
+        if let crate::network::NetworkMode::Bridge { network: name } = &network
+            && crate::swarm::peer::standalone_network(&dirs, name)?
+        {
+            primary_overlay = Some(name.clone());
+        }
+        if let crate::network::NetworkMode::Bridge { network } = &network
+            && primary_overlay.is_none()
+        {
             crate::network::get_in(&dirs, network)?
                 .check_addresses(c.fixed_addresses.get(network).copied().unwrap_or_default())?;
         }
@@ -1150,12 +1170,37 @@ mod linux_launch {
         // Declared before the lock below, so on an early return the lock goes first: the
         // cleanup takes the volume lock exclusively, and a shared lock held by this same
         // process would block it.
+        let mut namespaces = crate::spec::Namespaces::default();
+        if let Some(path) = &c.swarm_netns {
+            namespaces.net = crate::spec::Namespace::Join { path: path.clone() };
+        }
         let mut cleanup = Cleanup {
             dirs: dirs.clone(),
             id: id.clone(),
             armed: true,
             anonymous: Vec::new(),
         };
+        if let Some(overlay) = primary_overlay {
+            let path = crate::swarm::peer::attach(
+                &dirs,
+                &id,
+                &name,
+                &overlay,
+                &c.aliases,
+                c.fixed_addresses.remove(&overlay).unwrap_or_default(),
+                false,
+            )?;
+            namespaces.net = crate::spec::Namespace::Join {
+                path: path.display().to_string(),
+            };
+            network = crate::network::NetworkMode::None;
+            c.aliases.clear();
+            if c.dns.servers.is_empty() {
+                c.dns
+                    .servers
+                    .push(std::net::Ipv4Addr::new(127, 0, 0, 11).into());
+            }
+        }
         // Held until the config names the volumes: `volume rm` checks the configs under
         // the exclusive lock.
         let volume_lock = volume::lock_for_mounts(&dirs, &requests)?;
@@ -1206,7 +1251,7 @@ mod linux_launch {
                     console_size: c.console_size,
                     extra_networks: c.extra_networks.clone(),
                     fixed_addresses: c.fixed_addresses.clone(),
-                    namespaces: Default::default(),
+                    namespaces: namespaces.clone(),
                     devices: c.devices,
                     gpu_requests: c.gpu_requests,
                     log_config: c.log_config.clone(),
@@ -1255,7 +1300,7 @@ mod linux_launch {
                         console_size: c.console_size,
                         extra_networks: c.extra_networks.clone(),
                         fixed_addresses: c.fixed_addresses.clone(),
-                        namespaces: Default::default(),
+                        namespaces: namespaces.clone(),
                         devices: c.devices,
                         gpu_requests: c.gpu_requests,
                         log_config: c.log_config.clone(),
@@ -1385,6 +1430,14 @@ mod linux_launch {
             std::fs::DirBuilder::new()
                 .mode(mode)
                 .create(&path)
+                .and_then(|()| {
+                    // The overlay upper directory supplies the image root's permissions.
+                    // Preserve the image root mode when the engine has a private umask.
+                    if name == "upper" {
+                        crate::store::perm::set_mode(&path, mode)?;
+                    }
+                    Ok(())
+                })
                 .map_err(|e| {
                     Error::io(
                         format!("cannot create {}", path.display()),

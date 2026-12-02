@@ -142,6 +142,58 @@ impl Registry {
         }
     }
 
+    /// Read the top-level descriptor for scheduling an image on different architectures.
+    /// This operation does not download any image layers.
+    pub fn distribution(&mut self, r: &Reference) -> Result<serde_json::Value> {
+        use serde_json::{Value, json};
+        let (header, body) =
+            self.document(r, "manifests", r.reference(), Some(manifest::ACCEPT))?;
+        if let Some(expected) = &r.digest {
+            verify(r, expected, &body)?;
+        }
+        let parse = |bytes: &[u8]| {
+            serde_json::from_slice::<Value>(bytes).map_err(|err| {
+                Error::new(
+                    ErrorKind::Runtime,
+                    "cannot inspect image metadata",
+                    err.to_string(),
+                    "check the registry manifest",
+                )
+            })
+        };
+        let document = parse(&body)?;
+        let (default_media, platforms) = match manifest::parse_manifest(header.as_deref(), &body)? {
+            Fetched::Index(_) => {
+                let platforms = document["manifests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.get("platform").cloned())
+                    .collect::<Vec<_>>();
+                (manifest::OCI_INDEX, platforms)
+            }
+            Fetched::Manifest { config, .. } => {
+                let (_, bytes) = self.document(r, "blobs", &config.digest, None)?;
+                verify(r, &config.digest, &bytes)?;
+                let config = parse(&bytes)?;
+                let mut platform = serde_json::Map::new();
+                for key in ["os", "architecture", "variant", "os.version", "os.features"] {
+                    if let Some(value) = config.get(key) {
+                        platform.insert(key.to_string(), value.clone());
+                    }
+                }
+                (manifest::DOCKER_MANIFEST, vec![Value::Object(platform)])
+            }
+        };
+        let media = document["mediaType"]
+            .as_str()
+            .or_else(|| header.as_deref()?.split(';').next())
+            .unwrap_or(default_media);
+        Ok(
+            json!({"Descriptor":{"mediaType":media,"digest":format!("sha256:{}",sha256_hex(&body)),"size":body.len()},"Platforms":platforms}),
+        )
+    }
+
     /// Fetch the manifest for this platform (through an index if needed) and its config.
     pub fn resolve(&mut self, r: &Reference) -> Result<Resolved> {
         let (content_type, body) =

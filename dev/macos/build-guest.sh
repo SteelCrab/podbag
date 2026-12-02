@@ -25,8 +25,9 @@ for tool in flex bison bc cpio zstd mkfs.ext4 gcc make; do command -v $tool >/de
 [ -e /usr/include/libelf.h ] || need+=(libelf)
 [ -e /usr/include/openssl/ssl.h ] || need+=(libssl)
 command -v musl-gcc >/dev/null || need+=(musl-gcc)
+[ -x /usr/sbin/xtables-legacy-multi ] || need+=(iptables)
 if [ ${#need[@]} -gt 0 ]; then
-  sudo -n apt-get install -y -q build-essential flex bison bc cpio zstd e2fsprogs libelf-dev libssl-dev musl-tools >/dev/null
+  sudo -n apt-get install -y -q build-essential flex bison bc cpio zstd e2fsprogs libelf-dev libssl-dev musl-tools iptables >/dev/null
 fi
 
 # The kernel, checked against kernel.org's list of sha256 sums.
@@ -63,7 +64,7 @@ zstd -q -19 -T0 -f "$out/Image" -o "$out/Image.zst"
 # The static podbag for the guest.
 target=$arch-unknown-linux-musl
 rustup target list --installed | grep -qx "$target" || rustup target add "$target"
-(cd "$repo" && env "CC_${target//-/_}=musl-gcc" cargo build -q --release --target "$target")
+(cd "$repo" && env "CC_${target//-/_}=musl-gcc" cargo build -q --release --features embed-swarmkit --target "$target")
 bin=${CARGO_TARGET_DIR:-$repo/target}/$target/release/podbag
 
 # The initramfs: /init is podbag (it runs as `__vm-init` when it is PID 1).
@@ -90,6 +91,7 @@ LIST
 printf 'root:x:0:0:root:/root:/init\n' > "$work/passwd"
 printf 'root:x:0:\n' > "$work/group"
 printf '127.0.0.1 localhost podbag\n::1 localhost\n' > "$work/hosts"
+python3 "$repo/dev/macos/guest-iptables.py" >> "$list"
 usr/gen_init_cpio "$list" | gzip -9 > "$out/initramfs.gz"
 
 # The data disk: an empty ext4 file system, as non-zero blocks only (see src/vm/template.rs).

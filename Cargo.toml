@@ -9,7 +9,7 @@ homepage = "https://podbag.dev"
 readme = "README.md"
 keywords = ["container", "docker", "oci", "rootless", "wsl"]
 categories = ["command-line-utilities", "virtualization"]
-include = ["/src/**", "/build.rs", "/README.md", "/LICENSE"]
+include = ["/src/**", "/build.rs", "/swarmkit/*.go", "/swarmkit/go.mod", "/swarmkit/go.sum", "/swarmkit/*.patch", "/dev/ci/build-swarmkit.sh", "/README.md", "/LICENSE"]
 
 # The desktop app (desktop/, on its own UI layer in ui/ and the backend in desktop-core/)
 # is a member, but plain `cargo build`, `cargo test` and the static Linux build leave it
@@ -36,6 +36,8 @@ embed-guest = []
 # Windows: podbag.exe carries the static Linux podbag (PODBAG_LINUX_BIN, same CPU) that it
 # installs in its WSL2 distribution.
 embed-linux = []
+# Linux: compile and include the SwarmKit node when building from source.
+embed-swarmkit = []
 
 [dependencies]
 tiny_http = { version = "0.12", optional = true }

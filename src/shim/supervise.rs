@@ -603,6 +603,9 @@ pub(super) fn run(
     let mut resolver = None;
     let mut attach = |pid: u32| {
         super::net::attach(spec, &addresses, session, pid)?;
+        if spec.own_netns() {
+            crate::swarm::peer::restore_endpoints(dirs, &spec.id, pid)?;
+        }
         if let Some(upstream) = dns_upstream.take() {
             resolver = Some(super::dns::Resolver::start(
                 dirs,

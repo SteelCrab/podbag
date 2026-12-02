@@ -140,6 +140,83 @@ impl Drop for Swarm {
 }
 
 #[test]
+fn native_scale_preserves_an_api_service_spec() {
+    let _turn = network_turn();
+    let reg = FakeRegistry::start(false);
+    reg.push(
+        "img",
+        "v1",
+        &TestImage {
+            layers: vec![alpine_layer()],
+            config: serde_json::json!({"Env": [PATH], "Cmd": ["sleep", "600"]}),
+        },
+    );
+    let sb = Sandbox::new();
+    let cli = |args: &[&str]| sb.podbag().args(args).output().unwrap();
+    let api = Service::start(&sb, &["--timeout", "0"]);
+    let (body, head) = curl(
+        &api.socket,
+        &["-X", "POST", "-d", "{}", "/v1.47/swarm/init"],
+    );
+    assert!(head.contains(" 200 "), "{head} {body}");
+    let get = |path: &str| -> serde_json::Value {
+        let (body, head) = curl(&api.socket, &[path]);
+        assert!(head.contains(" 200 "), "{head} {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let info = get("/v1.47/info");
+    assert_eq!(info["Swarm"]["LocalNodeState"], "active");
+    assert_eq!(info["Swarm"]["Nodes"], 1);
+
+    let spec = serde_json::json!({
+        "Name": "web", "Labels": {"team": "ops"},
+        "TaskTemplate": {"ContainerSpec": {"Image": format!("{}/img:v1", reg.host), "Env": ["STAGE=qa"]}},
+        "Mode": {"Replicated": {"Replicas": 1}}
+    });
+    let (body, head) = curl(
+        &api.socket,
+        &[
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &spec.to_string(),
+            "/v1.47/services/create",
+        ],
+    );
+    assert!(head.contains(" 201 "), "{head} {body}");
+    let mut expected = get("/v1.47/services/web")["Spec"].clone();
+    let first = stdout(&cli(&["ps", "-q"]));
+    assert_eq!(first.lines().count(), 1);
+    for invalid in ["web=-1", "web=", "=3", "web=3=4"] {
+        assert!(
+            !cli(&["service", "scale", invalid]).status.success(),
+            "{invalid}"
+        );
+    }
+    let out = cli(&["service", "scale", "web=3"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    expected["Mode"]["Replicated"]["Replicas"] = 3.into();
+    assert_eq!(get("/v1.47/services/web")["Spec"], expected);
+    let running = stdout(&cli(&["ps", "-q"]));
+    assert_eq!(running.lines().count(), 3);
+    assert!(running.lines().any(|id| id == first));
+    let (_, head) = curl(
+        &api.socket,
+        &[
+            "--max-time",
+            "60",
+            "-X",
+            "POST",
+            "/v1.47/swarm/leave?force=1",
+        ],
+    );
+    assert!(head.contains(" 200 "), "{head}");
+    assert_eq!(get("/v1.47/info")["Swarm"]["LocalNodeState"], "inactive");
+}
+
+#[test]
 fn services_scale_update_and_roll_back() {
     if !have_docker() {
         return;

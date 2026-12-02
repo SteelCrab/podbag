@@ -923,6 +923,22 @@ impl ContainerHandle {
         aliases: &[String],
         addresses: crate::network::FixedAddresses,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let dirs = paths::dirs()?;
+            if crate::swarm::peer::standalone_network(&dirs, network)? {
+                crate::swarm::peer::attach(
+                    &dirs,
+                    &self.id,
+                    &self.info()?.name,
+                    network,
+                    aliases,
+                    addresses,
+                    true,
+                )?;
+                return Ok(());
+            }
+        }
         crate::network::AttachmentChange::Connect {
             aliases: aliases.to_vec(),
             addresses,
@@ -932,6 +948,13 @@ impl ContainerHandle {
 
     /// Leave a secondary bridge network. The primary interface stays connected.
     pub fn disconnect(&self, network: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let dirs = paths::dirs()?;
+            if crate::swarm::peer::standalone_network(&dirs, network)? {
+                return crate::swarm::peer::detach(&dirs, &self.id, Some(network));
+            }
+        }
         crate::network::AttachmentChange::Disconnect.run(&self.id, network)
     }
 

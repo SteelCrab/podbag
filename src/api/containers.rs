@@ -168,7 +168,24 @@ fn create(req: &Request, ctx: &Ctx) -> Reply {
     {
         return error;
     }
-    let (c, warnings) = ok_or_reply!(container_from_create(&body, name));
+    let (mut c, warnings) = ok_or_reply!(container_from_create(&body, name));
+    // Only the node's private executor can select a sandbox. Libnetwork creates
+    // the namespace below this store's private runtime directory.
+    if std::env::var_os("PODBAG_SWARM_EXECUTOR_ONLY").is_some()
+        && let Some(key) = body["Labels"]["io.podbag.swarm.netns"].as_str()
+    {
+        if key.len() != 12 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return message(400, "invalid Swarm network sandbox");
+        }
+        c.swarm_netns = Some(
+            ctx.dirs
+                .runtime
+                .join("swarmkit/libnetwork/netns")
+                .join(key)
+                .display()
+                .to_string(),
+        );
+    }
     let handle = ok_or_reply!(c.create());
     Reply::Json(201, json!({"Id": handle.id(), "Warnings": warnings}))
 }
@@ -211,7 +228,7 @@ pub(super) fn shape(
     let dir = ctx.dirs.container_dir(&info.id);
     let volumes = ctx.dirs.data.join("volumes");
     let image = docker_image_name(&info.image);
-    f(&Facts {
+    let mut value = f(&Facts {
         spec,
         state: &info.state,
         image: &image,
@@ -222,7 +239,51 @@ pub(super) fn shape(
         now: state::now(),
         restart_count: crate::restart::record(&ctx.dirs, &info.id).count,
         health: info.health.as_ref(),
-    })
+    });
+    #[cfg(target_os = "linux")]
+    add_overlay_networks(&ctx.dirs, &info.id, &mut value);
+    value
+}
+
+#[cfg(target_os = "linux")]
+fn add_overlay_networks(dirs: &crate::paths::Dirs, id: &str, value: &mut Value) {
+    let Ok(records) = std::fs::read_dir(dirs.data.join("swarmkit/attachments").join(id)) else {
+        return;
+    };
+    let Some(networks) = value["NetworkSettings"]["Networks"].as_object_mut() else {
+        return;
+    };
+    for entry in records.flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(r) = std::fs::File::open(entry.path())
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, Value>(f).ok())
+        else {
+            continue;
+        };
+        let Some(name) = r["Name"].as_str() else {
+            continue;
+        };
+        let mut endpoint =
+            json!({"NetworkID":r["Network"],"EndpointID":r["Endpoint"],"Aliases":r["Aliases"]});
+        if let Some(addrs) = r["Addresses"].as_array() {
+            for addr in addrs.iter().filter_map(Value::as_str) {
+                if let Some((ip, prefix)) = addr.split_once('/') {
+                    let (addr_key, prefix_key) = if ip.contains(':') {
+                        ("GlobalIPv6Address", "GlobalIPv6PrefixLen")
+                    } else {
+                        ("IPAddress", "IPPrefixLen")
+                    };
+                    endpoint[addr_key] = ip.into();
+                    endpoint[prefix_key] = prefix.parse::<u8>().ok().into();
+                }
+            }
+        }
+        networks.remove("none");
+        networks.insert(name.to_owned(), endpoint);
+    }
 }
 
 /// The name filter forms used by clients such as Compose and kind.

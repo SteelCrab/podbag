@@ -188,6 +188,13 @@ pub fn route(req: &Request, ctx: &Ctx) -> Reply {
             return reply;
         }
     }
+    if req.method == "GET"
+        && let Some(name) = path
+            .strip_prefix("/distribution/")
+            .and_then(|p| p.strip_suffix("/json"))
+    {
+        return super::images::distribution(req, name);
+    }
     if let Some(reply) = path
         .strip_prefix("/images/")
         .and_then(|rest| super::images::route(req, ctx, rest))

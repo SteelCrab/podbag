@@ -385,6 +385,7 @@ fn host_config(f: &Facts) -> Value {
         "CpusetCpus": limits.cpuset_cpus.clone().unwrap_or_default(),
         "CpusetMems": limits.cpuset_mems.clone().unwrap_or_default(),
         "MemorySwap": memory_swap,
+        "OomScoreAdj": f.spec.security.oom_score_adj.unwrap_or_default(),
         "MemoryReservation": limits.memory_reservation.unwrap_or(0),
         "BlkioWeight": limits.blkio_weight.unwrap_or(0),
         "PidsLimit": limits.pids,
