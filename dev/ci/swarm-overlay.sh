@@ -50,18 +50,20 @@ if [[ $mode == podbag-encrypted ]]; then
         PODBAG_RUNTIME_DIR="$work/manager-run" PODBAG_CONFIG_DIR="$work/manager-config" \
         "$podbag" system service --socket "$work/docker.sock" --timeout 0 >"$work/docker.log" 2>&1 &
 else
-nsenter --net=/run/netns/dockerlab dockerd -H "$DOCKER_HOST" --pidfile "$work/docker.pid" \
+    nsenter --net=/run/netns/dockerlab dockerd -H "$DOCKER_HOST" --pidfile "$work/docker.pid" \
     --data-root "$data/docker" --exec-root "$work/exec" --bridge=none \
     --iptables=false --ip6tables=false --ip-forward=false --ip-masq=false --storage-driver=vfs >"$work/docker.log" 2>&1 &
 fi
 
 wait_for() {
-    for attempt in {1..90}; do
+    for _ in {1..90}; do
         if "$@"; then return 0; fi
         sleep 0.5
     done
+    echo "Timed out waiting for $1 on the $mode overlay" >&2
     return 1
 }
+echo "Checking the $mode overlay on $(uname -r)."
 docker_ready() { docker info >/dev/null 2>&1; }
 wait_for docker_ready || { tail -20 "$work/docker.log" >&2; exit 1; }
 if [[ $mode == podbag-encrypted ]]; then
@@ -95,12 +97,29 @@ docker_ip=$(task_ip dockerweb)
 podbag_ip=$(task_ip podweb)
 docker_container=$(docker ps -q)
 podbag_container=$("$podbag" ps -q)
-[[ -n $docker_ip && -n $podbag_ip && -n $docker_container && -n $podbag_container ]]
+if [[ -z $docker_ip || -z $podbag_ip || -z $docker_container || -z $podbag_container ]]; then
+    echo "Missing overlay task address or container. Docker: $docker_ip $docker_container; Podbag: $podbag_ip $podbag_container" >&2
+    exit 1
+fi
 cross_node_http() {
     "$podbag" exec "$podbag_container" wget -T 2 -qO- "http://$docker_ip/" | grep -q 'Welcome to nginx' &&
         docker exec "$docker_container" wget -T 2 -qO- "http://$podbag_ip/" | grep -q 'Welcome to nginx'
 }
-wait_for cross_node_http
+if ! wait_for cross_node_http; then
+    # Show both directions and the VXLAN devices while the isolated namespaces still exist.
+    docker version --format 'Engine {{.Server.Version}}'
+    docker network inspect app --format 'Peers {{json .Peers}}'
+    "$podbag" exec "$podbag_container" ip route
+    docker exec "$docker_container" ip route
+    "$podbag" exec "$podbag_container" wget -S -O /dev/null -T 3 "http://$docker_ip/" || true
+    docker exec "$docker_container" wget -S -O /dev/null -T 3 "http://$podbag_ip/" || true
+    for ns in /run/docker/netns/* "$work"/exec/netns/* "$PODBAG_RUNTIME_DIR"/swarmkit/libnetwork/netns/*; do
+        [[ -e $ns ]] || continue
+        nsenter --net="$ns" ip -d -s link show type vxlan
+        nsenter --net="$ns" bridge fdb show
+    done
+    exit 1
+fi
 echo "Verified bidirectional Nginx HTTP over the $mode overlay on UDP port 14789."
 ingress_http() { curl --noproxy '*' -fsS --max-time 2 "http://$podbag_addr:18080/" 2>/dev/null | grep -q 'Welcome to nginx'; }
 wait_for ingress_http
