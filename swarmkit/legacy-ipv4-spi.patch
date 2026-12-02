@@ -1,0 +1,22 @@
+--- encryption.go
++++ encryption.go
+@@ -13,0 +14 @@
++	"os"
+@@ -430,0 +432,9 @@
++// Some Docker Engine releases hashed IPv4 addresses in four-byte form.
++func spiAddress(addr netip.Addr) []byte {
++	if os.Getenv("PODBAG_SWARM_LEGACY_IPV4_SPI") == "1" {
++		return addr.AsSlice()
++	}
++	v := addr.As16()
++	return v[:]
++}
++
+@@ -433,2 +443 @@
+-	v := src.As16()
+-	h.Write(v[:])
++	h.Write(spiAddress(src))
+@@ -436,2 +445 @@
+-	v = dst.As16()
+-	h.Write(v[:])
++	h.Write(spiAddress(dst))

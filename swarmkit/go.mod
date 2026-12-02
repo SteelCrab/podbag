@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/docker/cli v25.0.5+incompatible
-	github.com/docker/docker v25.0.14+incompatible
+	github.com/docker/docker v25.0.18+incompatible
 	github.com/gogo/protobuf v1.3.2
 	github.com/moby/swarmkit/swarmd v0.0.0-20260421182738-12ce3490ef26
 	github.com/moby/swarmkit/v2 v2.1.2

@@ -2073,11 +2073,17 @@ A rootless node can run services on one host. Cross-host service networks and
 the ingress routing mesh require rootful Linux nodes. For example, publishing
 `18080:80` on a service makes port 18080 available on a worker even when
 the task runs on the other node. Podbag nodes support separate control and data
-addresses for plain and encrypted VXLAN. In mixed clusters tested with Docker
-Engine 29.1.3, keep the Docker node’s data address equal to its control address
-for IPsec. The Podbag node can advertise a separate data address. For Swarm
-services, Podbag mounts secrets and configs read-only from tmpfs. A rootless
-worker maps file owners through its configured subordinate UID and GID ranges.
+addresses. For encrypted mixed overlays, use a Docker Engine with the IPv4
+IPsec fix, such as 29.4.2. Set the Docker node's data address to its control
+address. The Podbag node can advertise a separate data address.
+
+Docker Engine 29.1.3 uses the older four-byte IPv4 calculation. When using
+encrypted overlays with this release, set `PODBAG_SWARM_LEGACY_IPV4_SPI=1`
+in the environment of each Podbag node before starting it. All peers on the
+encrypted network must use the same calculation.
+
+Podbag mounts Swarm secrets and configs read-only from tmpfs. A rootless worker
+maps file owners through its configured subordinate UID and GID ranges.
 
 Use the native `service`, `node`, `stack`, `config` and `secret` command groups
 to manage the cluster. Add `--help` to a group or subcommand to list its options.
