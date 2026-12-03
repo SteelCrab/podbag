@@ -542,6 +542,7 @@ impl Runtime {
                     }
                     Effect::Browse(_)
                     | Effect::Dashboard
+                    | Effect::Workflow(_)
                     | Effect::Page(_)
                     | Effect::ContainerWindow(_)
                     | Effect::Notices
@@ -623,9 +624,17 @@ impl Runtime {
             cluster: &mut self.cluster,
         };
         let result = match effect {
-            Effect::Browse(session::Route::Page(page)) => {
-                dashboard::page(&mut ui, &self.target, &self.exe, &mut self.lab, page)
+            Effect::Workflow(action) => {
+                action.open(&mut ui, &self.target, &self.exe, selected_image.as_ref())
             }
+            Effect::Page(page) | Effect::Browse(session::Route::Page(page)) => dashboard::page(
+                &mut ui,
+                &self.target,
+                &self.exe,
+                &mut self.lab,
+                &self.models,
+                page,
+            ),
             Effect::Browse(session::Route::Kube { context, all, kind }) => {
                 resources::browse(&mut ui, context, all, kind, false, &[]).map(|()| Change::None)
             }
@@ -657,9 +666,6 @@ impl Runtime {
                 }
                 Change::None
             }),
-            Effect::Page(page) => {
-                dashboard::page(&mut ui, &self.target, &self.exe, &mut self.lab, page)
-            }
             _ => dashboard::open(
                 &mut ui,
                 &self.target,
@@ -703,7 +709,9 @@ impl Runtime {
                     self.app.set_lists(Lists::default());
                     self.app.live = false;
                 }
-                self.app.vm = (self.engines.vm)(&self.target);
+                self.app.vm_info = None;
+                self.next_vm = Instant::now();
+                self.app.vm = Some(if on { "running" } else { "stopped" });
             }
             #[cfg(unix)]
             Ok(Change::UpgradeTerminal { exe, version }) => {
@@ -1111,6 +1119,7 @@ impl Runtime {
             | Effect::Shell { .. }
             | Effect::TrainingShell
             | Effect::Dashboard
+            | Effect::Workflow(_)
             | Effect::Page(_)
             | Effect::CreateVolume
             | Effect::RegistryLogin(_)

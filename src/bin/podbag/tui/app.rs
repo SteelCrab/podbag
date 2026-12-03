@@ -83,6 +83,7 @@ impl Verb {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Dashboard,
+    Workflow(super::dashboard::Workflow),
     ContainerWindow(String),
     Notices,
     Browse(super::session::Route),
@@ -338,14 +339,57 @@ impl App {
         }
     }
 
+    fn vm_state(&self) -> Option<&str> {
+        self.vm_info
+            .as_ref()
+            .and_then(|v| v["state"].as_str())
+            .or(self.vm)
+    }
+
     pub(super) fn vm_asleep(&self) -> bool {
-        matches!(
-            self.vm_info
-                .as_ref()
-                .and_then(|v| v["state"].as_str())
-                .or(self.vm),
-            Some("stopped" | "standby" | "not set up")
-        )
+        matches!(self.vm_state(), Some("stopped" | "standby" | "not set up"))
+    }
+
+    /// Operations shown on the dashboard and dispatched by the same keys as their buttons.
+    pub(super) fn workflows(&self) -> Vec<(char, &'static str, super::dashboard::Workflow)> {
+        use super::dashboard::Workflow::*;
+        if super::dashboard::in_practice() {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        if !self.vm_asleep() {
+            match self.tab {
+                Kind::Containers => actions.push(('R', "run.button", Run)),
+                Kind::Images => {
+                    let has_image = if self.search.trim().is_empty() {
+                        !self.lists.images.is_empty()
+                    } else {
+                        self.current().is_some()
+                    };
+                    if has_image {
+                        actions.extend([
+                            ('R', "run.button", Run),
+                            ('I', "terminal.imageDetails", BrowseImage),
+                            ('S', "analysis.scan", Scan),
+                        ]);
+                    }
+                    if self.engine == "podbag" {
+                        actions.push(('M', "import.button", Import));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.engine == "podbag" {
+            match self.vm_state() {
+                Some("stopped") => actions.push(('V', "action.startVm", StartVm)),
+                Some("running" | "starting" | "standby") => {
+                    actions.push(('V', "action.stopVm", StopVm))
+                }
+                _ => {}
+            }
+        }
+        actions
     }
 
     /// The rows of a tab, searched.
@@ -900,8 +944,19 @@ impl App {
                     .clamp(14, 36);
                 return Effect::SaveLayout;
             }
-            KeyCode::F(n @ 6..=9) => {
-                return Effect::Page(super::dashboard::Page::ALL[usize::from(n - 6)]);
+            KeyCode::F(n @ 6..=12) => {
+                if let Some((_, page)) =
+                    super::dashboard::Page::available().find(|(key, _)| *key == n)
+                {
+                    return Effect::Page(page);
+                }
+            }
+            KeyCode::Char(c @ ('V' | 'R' | 'I' | 'S' | 'M')) => {
+                if let Some((_, _, action)) =
+                    self.workflows().into_iter().find(|(key, _, _)| *key == c)
+                {
+                    return Effect::Workflow(action);
+                }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('/') => self.mode = Mode::Search,

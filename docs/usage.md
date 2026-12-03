@@ -1499,8 +1499,13 @@ podbag lab remove container-network
 | `1`–`4`, `Tab`, `←` `→` | Switch the list |
 | `Alt+←`, `Alt+→` | Revisit lists, details, Kubernetes resources and tutorial modules |
 | `v` | Create a named volume from Volumes |
+| `R` | Run a container from Containers or from the selected image in Images |
+| `I` / `S` | Browse the selected image’s tags, files and layers / scan the image |
+| `M` | Import images from Docker on the podbag Images tab |
+| `V` | Start or stop the local podbag VM. Stopping asks for confirmation |
 | `F5` | Refresh the current resources |
 | `F6` / `F7` / `F8` / `F9` | Open Kubernetes / migration / tutorials / settings |
+| `F10` / `F11` / `F12` | Open models / extensions / builders |
 | `b`, `[`, `]` | Show or hide the sidebar, make it narrower or wider |
 | `↑` `↓`, `PgUp` `PgDn` | Move |
 | `Enter` or `i` | All details (inspect) |
@@ -1516,6 +1521,11 @@ podbag lab remove container-network
 | `m` | Mouse on or off |
 | `?` | All keys |
 | `q` | Quit |
+
+With mouse capture on, click a dashboard button to open it. In searchable menus,
+double-click a row to open it, or select it with one click and click **Enter**.
+In multiple-selection menus, click the rows you want, then click **Enter**.
+Click **Esc** to go back.
 
 Use `Alt+Left` and `Alt+Right` to revisit lists, details, logs, Kubernetes
 resources and tutorial modules. Opening a history entry reads its current

@@ -1,17 +1,19 @@
 //! Terminal lists, editable fields and progress screens for dashboard actions.
 use super::preferences::Appearance;
 use podbag::client::ApiError;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::{
     DefaultTerminal,
-    layout::{Constraint, Flex, Layout, Margin, Rect},
+    layout::{Constraint, Flex, Layout, Margin, Position, Rect},
     widgets::{List, ListState, Paragraph, Wrap},
 };
 use std::{
     collections::BTreeSet,
     io::{self, Write},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub enum Error {
@@ -163,15 +165,19 @@ impl Screen<'_> {
         let mut query = String::new();
         let mut chosen = BTreeSet::new();
         let mut state = ListState::default();
+        let mut last_click = None;
+        let mut list_area = Rect::default();
+        let mut accept = Rect::default();
+        let mut back = Rect::default();
         let theme = self.look.palette();
         loop {
             let visible = rows(&query.to_lowercase())?;
             cursor = cursor.min(visible.len().saturating_sub(1));
             state.select((!visible.is_empty()).then_some(cursor));
             let hints = if multi {
-                "↑↓  Space ✓   Enter ↵   Esc ←"
+                "↑↓  Space ✓   "
             } else {
-                "↑↓   Enter ↵   Esc ←"
+                "↑↓   "
             };
             let items: Vec<_> = visible
                 .iter()
@@ -204,6 +210,7 @@ impl Screen<'_> {
                 } else {
                     (theme.dialog(title), body)
                 };
+                list_area = block.inner(body);
                 if items.is_empty() {
                     f.render_widget(
                         Paragraph::new(self.look.text("empty.search").replace("{q}", &query))
@@ -220,49 +227,106 @@ impl Screen<'_> {
                         &mut state,
                     )
                 }
+                let controls = ["Enter ↵", "Esc ←"];
+                let hints = format!(" {hints}");
+                let width = |text: &str| ratatui::text::Span::raw(text).width() as u16;
+                accept = Rect::new(foot.x + width(&hints), foot.y, width(controls[0]), 1)
+                    .intersection(foot);
+                back =
+                    Rect::new(accept.right() + 3, foot.y, width(controls[1]), 1).intersection(foot);
                 f.render_widget(
-                    Paragraph::new(format!(" {hints}   / {query}")).style(theme.bar),
+                    Paragraph::new(format!(
+                        "{hints}{}   {}   / {query}",
+                        controls[0], controls[1]
+                    ))
+                    .style(theme.bar),
                     foot,
                 );
             })?;
             if live && !event::poll(Duration::from_millis(800))? {
                 continue;
             }
-            match self.next_event()? {
-                Event::Key(KeyEvent { code, .. }) => match code {
-                    KeyCode::Up => cursor = cursor.saturating_sub(1),
-                    KeyCode::Down => cursor = cursor.saturating_add(1),
-                    KeyCode::PageUp => cursor = cursor.saturating_sub(10),
-                    KeyCode::PageDown => cursor = cursor.saturating_add(10),
-                    KeyCode::Home => cursor = 0,
-                    KeyCode::End => cursor = usize::MAX,
-                    KeyCode::Backspace => {
-                        query.pop();
-                        cursor = 0
-                    }
-                    KeyCode::Char(' ') if multi => {
-                        if let Some((i, _)) = visible.get(cursor)
-                            && !chosen.remove(i)
-                        {
-                            chosen.insert(*i);
-                        }
-                    }
-                    KeyCode::Enter if multi && !chosen.is_empty() => {
-                        return Ok(chosen.into_iter().collect());
-                    }
-                    KeyCode::Enter => {
-                        if let Some((i, _)) = visible.get(cursor) {
-                            return Ok(vec![*i]);
-                        }
-                    }
-                    KeyCode::Char(c) => {
-                        query.push(c);
-                        cursor = 0
-                    }
-                    _ => {}
-                },
+            let code = match self.next_event()? {
+                Event::Key(key) => {
+                    last_click = None;
+                    key.code
+                }
                 Event::Paste(s) => {
                     query.push_str(&s);
+                    cursor = 0;
+                    last_click = None;
+                    continue;
+                }
+                Event::Mouse(mouse) => {
+                    let pos = Position::new(mouse.column, mouse.row);
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) if accept.contains(pos) => {
+                            KeyCode::Enter
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if back.contains(pos) => {
+                            return Err(Error::Back);
+                        }
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                            if list_area.contains(pos) =>
+                        {
+                            last_click = None;
+                            if mouse.kind == MouseEventKind::ScrollDown {
+                                KeyCode::Down
+                            } else {
+                                KeyCode::Up
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if list_area.contains(pos) => {
+                            let row = state.offset() + usize::from(pos.y - list_area.y);
+                            let Some((id, _)) = visible.get(row) else {
+                                continue;
+                            };
+                            cursor = row;
+                            if multi {
+                                KeyCode::Char(' ')
+                            } else {
+                                let now = Instant::now();
+                                let twice = last_click.is_some_and(|(prev, time)| {
+                                    prev == *id
+                                        && now.duration_since(time) <= super::mouse::DOUBLE_CLICK
+                                });
+                                last_click = Some((*id, now));
+                                if twice { KeyCode::Enter } else { continue }
+                            }
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            match code {
+                KeyCode::Up => cursor = cursor.saturating_sub(1),
+                KeyCode::Down => cursor = cursor.saturating_add(1),
+                KeyCode::PageUp => cursor = cursor.saturating_sub(10),
+                KeyCode::PageDown => cursor = cursor.saturating_add(10),
+                KeyCode::Home => cursor = 0,
+                KeyCode::End => cursor = usize::MAX,
+                KeyCode::Backspace => {
+                    query.pop();
+                    cursor = 0
+                }
+                KeyCode::Char(' ') if multi => {
+                    if let Some((i, _)) = visible.get(cursor)
+                        && !chosen.remove(i)
+                    {
+                        chosen.insert(*i);
+                    }
+                }
+                KeyCode::Enter if multi && !chosen.is_empty() => {
+                    return Ok(chosen.into_iter().collect());
+                }
+                KeyCode::Enter => {
+                    if let Some((i, _)) = visible.get(cursor) {
+                        return Ok(vec![*i]);
+                    }
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
                     cursor = 0
                 }
                 _ => {}

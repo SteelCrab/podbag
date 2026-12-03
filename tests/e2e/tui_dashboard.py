@@ -239,6 +239,15 @@ esac
     def keys(*args):
         tmux("send-keys", "-t", "audit", *args)
 
+    def click(label):
+        view = tmux("capture-pane", "-p", "-t", "audit").splitlines()
+        for y, line in enumerate(view, 1):
+            if label in line:
+                x = line.index(label) + 1
+                tmux("send-keys", "-t", "audit", "-l", f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+                return
+        raise AssertionError(f"No clickable {label!r} in {view!r}")
+
     def enter(text):
         tmux("send-keys", "-t", "audit", "-l", text)
         keys("Enter")
@@ -263,9 +272,16 @@ esac
         enter(name)
 
     tmux("new-session", "-d", "-x", "115", "-y", "32", "-s", "audit", str(binary),
-         "tui", "--no-mouse", "--engine", "unix://" + str(root / "engine.sock"))
+         "tui", "--engine", "unix://" + str(root / "engine.sock"))
     try:
         wait("sleeping")
+        keys("a")
+        wait("Enter ↵")
+        click("Settings")
+        click("Enter ↵")
+        wait("Language")
+        click("Esc ←")
+        wait("a actions")
         keys("d")
         wait("Stop and remove")
         keys("y")
@@ -434,9 +450,11 @@ esac
             wait("sleeping")
             assert json.loads((root / "ui.json").read_text())["engine"] == "podbag"
             tui_tools.local_settings(root, setting, wait, enter, keys)
-            action("Import from Docker")
+            keys("2", "M")
             wait("demo:stable")
-            keys("Space", "Down", "Space", "Enter")
+            click("demo:first")
+            click("demo:stable")
+            click("Enter ↵")
             wait("Copy to podbag")
             keys("Down", "Enter")
             wait("a actions")
@@ -463,11 +481,21 @@ esac
             keys("Enter")
             wait("a actions")
             for verb in ("Restart VM", "Stop VM", "Start VM"):
-                setting("Virtual machine")
-                wait(verb)
-                enter(verb)
+                if verb == "Restart VM":
+                    setting("Virtual machine")
+                    wait(verb)
+                    enter(verb)
+                else:
+                    wait("V " + verb)
+                    keys("V")
                 if verb != "Start VM":
                     wait("Containers that will stop: 2")
+                    if verb == "Stop VM":
+                        keys("Escape")
+                        wait("V Stop VM")
+                        assert (root / "vm-state").read_text() == "running"
+                        keys("V")
+                        wait("Containers that will stop: 2")
                     keys("Down", "Enter")
                 wait("a actions")
                 expected = "stopped" if verb == "Stop VM" else "running"

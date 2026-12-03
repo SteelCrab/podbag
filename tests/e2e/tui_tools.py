@@ -82,8 +82,8 @@ server.serve_forever()
     }))
 
 
-def image_details(action, wait, enter, keys):
-    action("Image details")
+def image_details(wait, enter, keys):
+    keys("I")
     wait("Tags and digests")
     wait("Compressed: 600B (1.5kB before)")
     wait("60% smaller")
@@ -131,7 +131,7 @@ def image_details(action, wait, enter, keys):
     keys("Escape")
     wait("a actions")
 
-    action("Scan image")
+    keys("S")
     wait("Trivy")
     keys("Down", "Enter")
     wait("Installed packages (1)")
@@ -147,7 +147,7 @@ def image_details(action, wait, enter, keys):
 def exercise(root, engine, action, setting, wait, enter, keys):
     keys("2")
     wait("demo:first")
-    action("Run container")
+    keys("R")
     wait("demo:first")
     keys("Enter")
     wait("Restart policy")
@@ -190,9 +190,9 @@ def exercise(root, engine, action, setting, wait, enter, keys):
     keys("Escape")
     wait("a actions")
 
-    image_details(action, wait, enter, keys)
+    image_details(wait, enter, keys)
 
-    action("Extensions")
+    keys("F11")
     enter("Install manifest")
     wait("Manifest file path")
     enter(str(root / "extension.json"))
@@ -224,7 +224,7 @@ def exercise(root, engine, action, setting, wait, enter, keys):
     keys("Escape")
     wait("a actions")
 
-    action("Models")
+    keys("F10")
     wait("Start runner")
     keys("Enter")
     # The runner itself allows 12 seconds for startup before requesting model status.
@@ -245,7 +245,7 @@ def exercise(root, engine, action, setting, wait, enter, keys):
     keys("Escape")
     wait("a actions")
 
-    setting("Builders")
+    keys("F12")
     wait("testbuilder")
     enter("testbuilder")
     wait("Use builder")

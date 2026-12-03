@@ -5,7 +5,7 @@ use super::{
 };
 use podbag::{
     client::{Choice, Client, Target},
-    dashboard::{cli, lab::Lab},
+    dashboard::{cli, lab::Lab, model_runner::ModelRunner},
 };
 use std::path::Path;
 
@@ -37,21 +37,78 @@ pub enum Page {
     Migration,
     Tutorials,
     Settings,
+    Models,
+    Extensions,
+    Builders,
 }
 impl Page {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::Kubernetes,
         Self::Migration,
         Self::Tutorials,
         Self::Settings,
+        Self::Models,
+        Self::Extensions,
+        Self::Builders,
     ];
+
+    pub fn available() -> impl Iterator<Item = (u8, Self)> {
+        let practice = in_practice();
+        (6..).zip(Self::ALL).filter(move |(_, page)| {
+            !practice || !matches!(page, Self::Models | Self::Extensions | Self::Builders)
+        })
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Kubernetes => "nav.kubernetes",
             Self::Migration => "migration.title",
             Self::Tutorials => "nav.tutorials",
             Self::Settings => "nav.settings",
+            Self::Models => "nav.models",
+            Self::Extensions => "nav.extensions",
+            Self::Builders => "settings.builders",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workflow {
+    Run,
+    BrowseImage,
+    Scan,
+    Import,
+    StartVm,
+    StopVm,
+}
+
+impl Workflow {
+    pub fn open(
+        self,
+        ui: &mut Screen,
+        target: &Target,
+        exe: &Path,
+        image: Option<&super::app::Row>,
+    ) -> Result<Change> {
+        match self {
+            Self::Run => return super::containers::create(ui, target, image),
+            Self::BrowseImage => super::images::browse(ui, target, image)?,
+            Self::Scan => super::containers::scan(ui, target, image)?,
+            Self::Import => return resources::import(ui, exe, target).map(Change::Notice),
+            Self::StartVm | Self::StopVm if target.choice == Choice::Podbag => {
+                let state = ui.work(&ui.t("settings.vm"), |_| cli::vm_status(exe))?;
+                return match (self, state["state"].as_str()) {
+                    (Self::StartVm, Some("stopped")) => {
+                        change_vm(ui, exe, &state, "start", "action.startVm")
+                    }
+                    (Self::StopVm, Some("running" | "standby" | "starting")) => {
+                        change_vm(ui, exe, &state, "stop", "action.stopVm")
+                    }
+                    _ => Ok(Change::None),
+                };
+            }
+            Self::StartVm | Self::StopVm => return Err(Error::Back),
+        }
+        Ok(Change::None)
     }
 }
 
@@ -60,6 +117,7 @@ pub fn page(
     target: &Target,
     exe: &Path,
     lab: &mut Lab,
+    runner: &ModelRunner,
     page: Page,
 ) -> Result<Change> {
     ui.history.visit(super::session::Route::Page(page));
@@ -76,6 +134,9 @@ pub fn page(
             return tutorial::run(ui, lab, None).map(|l| l.map_or(Change::None, Change::Training));
         }
         Page::Settings => return settings(ui, target, exe),
+        Page::Models => super::tools::models(ui, runner)?,
+        Page::Extensions => super::tools::addons(ui, target)?,
+        Page::Builders => super::tools::buildx(ui, target)?,
     }
     Ok(Change::None)
 }
@@ -85,30 +146,22 @@ pub fn open(
     target: &Target,
     exe: &Path,
     lab: &mut Lab,
-    runner: &podbag::dashboard::model_runner::ModelRunner,
+    runner: &ModelRunner,
     image: Option<&super::app::Row>,
 ) -> Result<Change> {
     let mut keys = vec!["volume.create", "action.pull", "pull.login"];
-    keys.extend(Page::ALL.map(Page::label));
+    keys.extend(Page::available().map(|(_, page)| page.label()));
     if target.choice == Choice::Podbag {
         keys.insert(2, "import.button")
     }
     if !in_practice() {
-        keys.extend([
-            "run.button",
-            "analysis.scan",
-            "image.browse",
-            "nav.models",
-            "nav.extensions",
-        ]);
+        keys.extend(["run.button", "analysis.scan", "image.browse"]);
     }
     let i = ui.menu("col.actions", &keys)?;
     match keys[i] {
-        "run.button" => return super::containers::create(ui, target, image),
-        "image.browse" => super::images::browse(ui, target, image)?,
-        "analysis.scan" => super::containers::scan(ui, target, image)?,
-        "nav.models" => super::tools::models(ui, runner)?,
-        "nav.extensions" => super::tools::addons(ui, target)?,
+        "run.button" => return Workflow::Run.open(ui, target, exe, image),
+        "image.browse" => return Workflow::BrowseImage.open(ui, target, exe, image),
+        "analysis.scan" => return Workflow::Scan.open(ui, target, exe, image),
         "volume.create" => {
             return resources::volume(ui, &Client::new(target.endpoint.clone()))
                 .map(Change::Volume);
@@ -122,19 +175,19 @@ pub fn open(
                 ));
             }
         }
-        "import.button" => return resources::import(ui, exe, target).map(Change::Notice),
+        "import.button" => return Workflow::Import.open(ui, target, exe, image),
         key => {
             let selected = Page::ALL
                 .into_iter()
                 .find(|p| p.label() == key)
                 .ok_or(Error::Back)?;
-            return page(ui, target, exe, lab, selected);
+            return page(ui, target, exe, lab, runner, selected);
         }
     }
     Ok(Change::None)
 }
 
-fn in_practice() -> bool {
+pub(super) fn in_practice() -> bool {
     std::env::var_os(podbag::volume_lesson::SCOPE).is_some()
 }
 
@@ -439,6 +492,16 @@ fn vm(ui: &mut Screen, exe: &Path, field: Option<&str>) -> Result<Change> {
         "action.stopVm" => "stop",
         _ => "restart",
     };
+    change_vm(ui, exe, &state, action, keys[i])
+}
+
+fn change_vm(
+    ui: &mut Screen,
+    exe: &Path,
+    state: &serde_json::Value,
+    action: &str,
+    label: &str,
+) -> Result<Change> {
     if action != "start" {
         let n = state["containers"].as_u64().unwrap_or(0);
         ui.confirm(
@@ -448,10 +511,10 @@ fn vm(ui: &mut Screen, exe: &Path, field: Option<&str>) -> Result<Change> {
                 "confirm.restartVm"
             })
             .replace("{n}", &n.to_string()),
-            keys[i],
+            label,
         )?;
     }
-    ui.work(&ui.t(keys[i]), |_| cli::vm_action(exe, action))?;
+    ui.work(&ui.t(label), |_| cli::vm_action(exe, action))?;
     Ok(Change::Vm(action != "stop"))
 }
 

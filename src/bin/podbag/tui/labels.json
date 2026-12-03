@@ -441,6 +441,7 @@
   "sidebar.show": ["Show sidebar", "사이드바 보기", "サイドバーを表示", "显示侧边栏", "Ipakita ang sidebar", "Mostrar la barra lateral", "Hiện thanh bên", "Показать боковую панель"],
   "star.open": ["Open GitHub", "GitHub 열기", "GitHubを開く", "打开 GitHub", "Buksan ang GitHub", "Abrir GitHub", "Mở GitHub", "Открыть GitHub"],
   "status.terminal": ["Terminal", "터미널", "ターミナル", "终端", "Terminal", "Terminal", "Terminal", "Терминал"],
+  "terminal.imageDetails": ["Image details", "이미지 상세", "イメージの詳細", "镜像详情", "Mga detalye ng image", "Detalles de la imagen", "Chi tiết hình ảnh", "Сведения об образе"],
   "terminal.live": ["live", "실시간", "ライブ", "实时", "live", "en vivo", "trực tiếp", "онлайн"],
   "terminal.polling": ["polling", "주기적 조회", "定期更新", "轮询", "panaka-nakang pagkuha", "consulta periódica", "kiểm tra định kỳ", "опрос"],
   "terminal.offline": ["offline", "오프라인", "オフライン", "离线", "offline", "sin conexión", "ngoại tuyến", "офлайн"],

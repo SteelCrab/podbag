@@ -31,10 +31,21 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(area);
     draw_header(f, app, header);
     let workspace = workspace.inner(Margin::new(gutter, 0));
-    let [tabs, body, pages, message] = Layout::vertical([
+    let show_pages = !app.appearance.sidebar && area.width >= 56 && area.height >= 20;
+    let pages = if show_pages {
+        shortcut_bar(
+            workspace.width,
+            theme,
+            super::dashboard::Page::available()
+                .map(|(n, p)| (format!("F{n}"), app.appearance.text(p.label()), p)),
+        )
+    } else {
+        Vec::new()
+    };
+    let [tabs, body, navigation, message] = Layout::vertical([
         Constraint::Length(if wide { icons::RESOURCE_HEIGHT + 2 } else { 1 }),
         Constraint::Fill(1),
-        Constraint::Length(u16::from(wide && !app.appearance.sidebar)),
+        Constraint::Length(bar_height(&pages)),
         Constraint::Length(1),
     ])
     .areas(workspace);
@@ -43,9 +54,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         draw_tabs(f, app, tabs);
     }
-    if pages.height > 0 {
-        draw_pages(f, app, pages);
-    }
+    paint_shortcuts(f, navigation, pages, &mut app.areas.pages);
     let body = if let Some(info) = app.vm_info.as_ref() {
         let summary = vm_summary(info, &app.appearance);
         if summary.is_empty() {
@@ -86,6 +95,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         body
     };
+    let body = draw_workflows(f, app, body);
     match &app.mode {
         Mode::Text { .. } => draw_text(f, app, body),
         _ => draw_list(f, app, body),
@@ -392,17 +402,99 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn draw_pages(f: &mut Frame, app: &mut App, area: Rect) {
-    let theme = app.appearance.palette();
-    let cells = Layout::horizontal([Constraint::Fill(1); 4]).split(area);
-    for (i, page) in super::dashboard::Page::ALL.into_iter().enumerate() {
-        let row = cells[i];
-        let label = Line::from(vec![
-            Span::styled(format!("F{} ", i + 6), theme.title()),
-            Span::raw(app.appearance.text(page.label())),
-        ]);
-        f.render_widget(Paragraph::new(label).alignment(Alignment::Center), row);
-        app.areas.pages.push((row, page));
+fn draw_workflows(f: &mut Frame, app: &mut App, area: Rect) -> Rect {
+    use ratatui::crossterm::event::KeyCode;
+    if !matches!(app.mode, Mode::List)
+        || app.training.is_some()
+        || area.height < 9
+        || area.width < 36
+    {
+        return area;
+    }
+    let mut actions = Vec::new();
+    let mut add = |key: KeyCode, label: &str| {
+        actions.push((key.to_string(), app.appearance.text(label), key.into()));
+    };
+    if !app.vm_asleep() {
+        match app.tab {
+            Kind::Images => add(KeyCode::Char('p'), "action.pull"),
+            Kind::Volumes => add(KeyCode::Char('v'), "volume.create"),
+            _ => {}
+        }
+    }
+    for (c, label, _) in app.workflows() {
+        add(KeyCode::Char(c), label);
+    }
+    if !app.vm_asleep() {
+        if matches!(app.tab, Kind::Networks | Kind::Volumes) && app.current().is_some() {
+            add(KeyCode::Char('i'), "action.inspect");
+        }
+        add(KeyCode::F(5), "action.refresh");
+    }
+    let buttons = shortcut_bar(area.width, app.appearance.palette(), actions);
+    let [bar, rest] = Layout::vertical([
+        Constraint::Length(bar_height(&buttons)),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    paint_shortcuts(f, bar, buttons, &mut app.areas.tools);
+    rest
+}
+
+/// Measure complete labels in terminal cells, wrapping buttons and their hit areas together.
+struct Shortcut<T> {
+    rect: Rect,
+    label: Line<'static>,
+    target: T,
+}
+
+fn shortcut_bar<T>(
+    width: u16,
+    theme: Theme,
+    items: impl IntoIterator<Item = (String, String, T)>,
+) -> Vec<Shortcut<T>> {
+    let (mut x, mut y) = (0u16, 0u16);
+    items
+        .into_iter()
+        .map(|(key, name, target)| {
+            let label = Line::from(vec![
+                Span::styled(format!(" {key} "), theme.title()),
+                Span::raw(format!("{name} ")),
+            ])
+            .style(theme.surface);
+            let length = label.width().min(width as usize) as u16;
+            if x != 0 && x.saturating_add(length) > width {
+                x = 0;
+                y += 1;
+            }
+            let rect = Rect::new(x, y, length, 1);
+            x = x.saturating_add(length).saturating_add(1);
+            Shortcut {
+                rect,
+                label,
+                target,
+            }
+        })
+        .collect()
+}
+
+fn bar_height<T>(items: &[Shortcut<T>]) -> u16 {
+    items.last().map_or(0, |item| item.rect.bottom())
+}
+
+fn paint_shortcuts<T>(
+    f: &mut Frame,
+    area: Rect,
+    items: Vec<Shortcut<T>>,
+    hits: &mut Vec<(Rect, T)>,
+) {
+    for item in items {
+        let r = item.rect;
+        let rect = Rect::new(area.x + r.x, area.y + r.y, r.width, 1).intersection(area);
+        if !rect.is_empty() {
+            f.render_widget(Paragraph::new(item.label), rect);
+            hits.push((rect, item.target));
+        }
     }
 }
 
@@ -424,15 +516,11 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         );
         app.areas.tabs.push((row, kind));
     }
-    for (index, page) in super::dashboard::Page::ALL.into_iter().enumerate() {
+    for (index, (key, page)) in super::dashboard::Page::available().enumerate() {
         let row =
             Rect::new(inner.x, inner.y + 5 + index as u16, inner.width, 1).intersection(inner);
         f.render_widget(
-            Paragraph::new(format!(
-                "F{} {}",
-                index + 6,
-                app.appearance.text(page.label())
-            )),
+            Paragraph::new(format!("F{} {}", key, app.appearance.text(page.label()))),
             row,
         );
         app.areas.pages.push((row, page));
@@ -1147,8 +1235,10 @@ fn draw_help(f: &mut Frame, app: &App) {
         key("F5", &name("action.refresh")),
         key(
             "F6–F9",
-            &super::dashboard::Page::ALL
-                .map(|p| name(p.label()))
+            &super::dashboard::Page::available()
+                .take(4)
+                .map(|(_, p)| name(p.label()))
+                .collect::<Vec<_>>()
                 .join(" / "),
         ),
         key(
@@ -1178,6 +1268,13 @@ fn draw_help(f: &mut Frame, app: &App) {
         ),
         key("v", &name("volume.create")),
     ];
+    let extra_pages = super::dashboard::Page::available()
+        .skip(4)
+        .map(|(_, page)| name(page.label()))
+        .collect::<Vec<_>>();
+    if !extra_pages.is_empty() {
+        lines.insert(7, key("F10–F12", &extra_pages.join(" / ")));
+    }
     if app.shell {
         lines.push(key(
             "e / t",
