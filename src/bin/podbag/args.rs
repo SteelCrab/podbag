@@ -299,6 +299,8 @@ pub enum Cmd {
         cmd: SwarmCmd,
     },
     #[command(skip)]
+    // Only the Linux program runs it; the macOS and Windows programs send the words to it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExtendedNetwork(SwarmOptions),
     /// Manage Swarm services and their tasks
     #[command(disable_help_flag = true)]
