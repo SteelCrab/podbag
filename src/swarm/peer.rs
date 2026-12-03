@@ -66,6 +66,11 @@ fn invoke(dirs: &Dirs) -> Result<Command> {
 
 pub fn command(dirs: &Dirs, name: &str, args: &[String], legacy: bool) -> Result<()> {
     let mut cmd = invoke(dirs)?;
+    if name == "service"
+        && let Some(auth) = crate::image::auth::front_end_logins()
+    {
+        cmd.env("PODBAG_SWARM_CLI_AUTH", auth);
+    }
     if legacy {
         let endpoint = Endpoint::Socket {
             path: crate::api::default_socket(dirs),
@@ -114,6 +119,7 @@ pub fn client(dirs: &Dirs) -> Result<Client> {
     Ok(Client::new(ep))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn standalone_network(dirs: &Dirs, network: &str) -> Result<bool> {
     if !enrolled(dirs) {
         return Ok(false);
@@ -125,6 +131,7 @@ pub(crate) fn standalone_network(dirs: &Dirs, network: &str) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn attach(
     dirs: &Dirs,
     id: &str,
@@ -159,6 +166,29 @@ pub(crate) fn attach(
         .join(&key[..12]))
 }
 
+/// The address assigned to the primary overlay, as recorded by the Swarm allocator.
+#[cfg(target_os = "linux")]
+pub(crate) fn primary_ipv4(dirs: &Dirs, id: &str) -> Result<Option<std::net::Ipv4Addr>> {
+    if !dirs.data.join("swarmkit/attachments").join(id).is_dir() {
+        return Ok(None);
+    }
+    let records = client(dirs)?
+        .call("GET", &format!("/podbag/attachments/{id}"), None)
+        .map_err(error)?;
+    let primary = records.as_array().and_then(|records| {
+        records
+            .iter()
+            .find(|r| r["Primary"] == true)
+            .or_else(|| records.first())
+    });
+    Ok(primary
+        .and_then(|r| r["Addresses"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|cidr| cidr.split('/').next()?.parse().ok()))
+}
+
 /// Move existing standalone endpoints to the new container namespace before its
 /// first instruction. The private peer reads a namespace chosen by this shim.
 #[cfg(target_os = "linux")]
@@ -166,6 +196,7 @@ pub(crate) fn restore_endpoints(dirs: &Dirs, id: &str, pid: u32) -> Result<()> {
     if !dirs.data.join("swarmkit/attachments").join(id).is_dir() {
         return Ok(());
     }
+    let peer = client(dirs)?;
     let path = dirs
         .runtime
         .join("swarmkit")
@@ -185,15 +216,13 @@ pub(crate) fn restore_endpoints(dirs: &Dirs, id: &str, pid: u32) -> Result<()> {
             "check the runtime directory",
         )
     })?;
-    let result = client(dirs).and_then(|client| {
-        client
-            .call(
-                "PUT",
-                &format!("/podbag/attachments/{id}"),
-                Some(&json!({})),
-            )
-            .map_err(error)
-    });
+    let result = peer
+        .call(
+            "PUT",
+            &format!("/podbag/attachments/{id}"),
+            Some(&json!({})),
+        )
+        .map_err(error);
     let removed = std::fs::remove_file(path);
     result?;
     removed.map_err(|e| {
@@ -205,6 +234,7 @@ pub(crate) fn restore_endpoints(dirs: &Dirs, id: &str, pid: u32) -> Result<()> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn detach(dirs: &Dirs, id: &str, network: Option<&str>) -> Result<()> {
     if dirs.data.join("swarmkit/attachments").join(id).is_dir() {
         client(dirs)?

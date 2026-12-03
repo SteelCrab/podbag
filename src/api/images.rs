@@ -331,9 +331,10 @@ pub fn distribution(req: &Request, name: &str) -> Reply {
         Ok(login) => login,
         Err(reply) => return reply,
     };
-    match Reference::parse(name)
-        .and_then(|r| crate::image::registry::Registry::with_auth(login).distribution(&r))
-    {
+    match Reference::parse(name).and_then(|r| {
+        crate::image::registry::Registry::for_engine(&crate::paths::dirs()?, login)?
+            .distribution(&r)
+    }) {
         Ok(result) => Reply::Json(200, result),
         Err(e) => reply_error(&e),
     }

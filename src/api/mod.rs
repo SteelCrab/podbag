@@ -153,8 +153,9 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         .transpose()?;
     if crate::swarm::peer::enrolled(&dirs)
         && std::env::var_os("PODBAG_SWARM_EXECUTOR_ONLY").is_none()
+        && let Err(e) = crate::swarm::peer::client(&dirs)
     {
-        crate::swarm::peer::client(&dirs)?;
+        eprintln!("podbag: could not restore Swarm: {e}");
     }
     let on_demand = opts.timeout.is_some() || opts.activated.is_some();
     let program = on_demand.then(crate::upgrade::ProgramWatch::new).flatten();

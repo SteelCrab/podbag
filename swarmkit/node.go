@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -102,6 +104,23 @@ func (p *peer) restore() error {
 func (p *peer) missingIdentity() bool {
 	_, err := os.Stat(filepath.Join(p.data, "state", "certificates", "swarm-node.crt"))
 	return os.IsNotExist(err)
+}
+
+// The signed role survives process failures and manager locking.
+func (p *peer) confirmedWorker() bool {
+	if p.locked || p.n != nil && p.n.Manager() != nil {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(p.data, "state", "certificates", "swarm-node.crt"))
+	if err != nil {
+		return false
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	return err == nil && len(cert.Subject.OrganizationalUnit) == 1 && cert.Subject.OrganizationalUnit[0] == ca.WorkerRole
 }
 
 func address(raw, defaultPort string, advertise bool) (string, error) {
@@ -250,6 +269,10 @@ func (p *peer) start(join, token string, key []byte, lock, force bool) error {
 	if err != nil {
 		return err
 	}
+	if p.overlay != nil {
+		p.overlay.close()
+		p.overlay = nil
+	}
 	o := &overlay{dependencies: agent.NewDependencyManager(nil), engine: engine, settings: cfg, paths: p.paths, tasks: make(map[string]*api.Task), events: make(chan lncluster.ConfigEventType, 8)}
 	o.Executor = dockerexec.NewExecutor(&engineClient{APIClient: engine, overlay: o}, nil)
 	n, err := node.New(&node.Config{StateDir: filepath.Join(p.data, "state"), ListenControlAPI: filepath.Join(p.run, "control.sock"),
@@ -268,39 +291,63 @@ func (p *peer) start(join, token string, key []byte, lock, force bool) error {
 	p.n = n
 	done := make(chan error, 1)
 	go func() { done <- n.Err(context.Background()) }()
+	observeExit := func(err error) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.n == n {
+			p.nodeExited(err)
+		}
+	}
 	select {
 	case <-n.Ready():
-		p.locked = false
-		p.failure = ""
-		return nil
+		go func() { observeExit(<-done) }()
+		return p.nodeReady(n)
 	case err := <-done:
-		p.n = nil
-		var bad ca.ErrInvalidKEK
-		p.locked = errors.Is(err, node.ErrInvalidUnlockKey) || errors.As(err, &bad)
-		return err
+		return p.nodeExited(err)
 	case <-time.After(25 * time.Second):
 		go func() {
 			select {
 			case <-n.Ready():
 				p.mu.Lock()
-				defer p.mu.Unlock()
 				if p.n == n {
-					p.failure = ""
-					p.locked = false
+					if err := p.nodeReady(n); err != nil {
+						p.failure = err.Error()
+					}
 				}
+				p.mu.Unlock()
+				observeExit(<-done)
 			case err := <-done:
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.n == n && err != nil {
-					p.n = nil
-					p.failure = err.Error()
-					p.locked = errors.Is(err, node.ErrInvalidUnlockKey)
-				}
+				observeExit(err)
 			}
 		}()
 		return errors.New("the Swarm node is still attempting to connect")
 	}
 }
+
+func (p *peer) nodeReady(n *node.Node) error {
+	p.locked, p.failure = false, ""
+	cfg := *p.cfg
+	if !cfg.Recover && cfg.Joining == "" && cfg.NodeID == n.NodeID() {
+		return nil
+	}
+	cfg.NodeID, cfg.Recover, cfg.Joining = n.NodeID(), false, ""
+	if err := p.save(&cfg); err != nil {
+		return err
+	}
+	*p.cfg = cfg
+	return nil
+}
+
+func (p *peer) nodeExited(err error) error {
+	if err == nil {
+		err = errors.New("the Swarm node stopped")
+	}
+	var bad ca.ErrInvalidKEK
+	p.locked = errors.Is(err, node.ErrInvalidUnlockKey) || errors.As(err, &bad)
+	p.failure, p.n = err.Error(), nil
+	return err
+}
+
 func (p *peer) stopNode(ctx context.Context) error {
 	if p.n != nil {
 		if err := p.n.Stop(ctx); err != nil {
@@ -431,14 +478,6 @@ func (p *peer) init(req docker.InitRequest, join, token string) (string, error) 
 		}
 		return "", err
 	}
-	if cfg.Recover || cfg.Joining != "" || cfg.NodeID != p.n.NodeID() {
-		cfg.NodeID = p.n.NodeID()
-		cfg.Recover = false
-		cfg.Joining = ""
-		if err = p.save(cfg); err != nil {
-			return "", err
-		}
-	}
 	if join == "" {
 		ctx, c := context.WithTimeout(context.Background(), 15*time.Second)
 		defer c()
@@ -477,14 +516,7 @@ func (p *peer) unlock(key string) error {
 	return p.resume(b)
 }
 func (p *peer) resume(key []byte) error {
-	if err := p.start("", "", key, false, p.cfg.Recover); err != nil {
-		return err
-	}
-	if p.cfg.Recover {
-		p.cfg.Recover = false
-		return p.save(p.cfg)
-	}
-	return nil
+	return p.start("", "", key, false, p.cfg.Recover)
 }
 
 func (p *peer) manager(ctx context.Context) (*grpc.ClientConn, error) {

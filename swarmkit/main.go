@@ -4,6 +4,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,7 @@ import (
 	"github.com/docker/cli/cli/command/service"
 	swarmcmd "github.com/docker/cli/cli/command/swarm"
 	cliconfig "github.com/docker/cli/cli/config"
+	configtypes "github.com/docker/cli/cli/config/types"
 	"github.com/docker/cli/cli/flags"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/reexec"
@@ -87,6 +90,32 @@ func run() error {
 		root := &cobra.Command{Use: "podbag", SilenceUsage: true, SilenceErrors: true}
 		if err = cli.Initialize(&flags.ClientOptions{Hosts: []string{"unix://" + socket}, ConfigDir: cliconfig.Dir(), LogLevel: "error"}); err != nil {
 			return err
+		}
+		if encoded := os.Getenv("PODBAG_SWARM_CLI_AUTH"); encoded != "" {
+			// Keep the login in this client only. The supervisor and its executor outlive the command.
+			if err := os.Unsetenv("PODBAG_SWARM_CLI_AUTH"); err != nil {
+				return err
+			}
+			data, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				return errors.New("invalid forwarded registry credentials")
+			}
+			var logins map[string]configtypes.AuthConfig
+			if err := json.Unmarshal(data, &logins); err != nil {
+				return errors.New("invalid forwarded registry credentials")
+			}
+			cfg := cli.ConfigFile()
+			cfg.CredentialsStore = ""
+			if cfg.AuthConfigs == nil {
+				cfg.AuthConfigs = map[string]configtypes.AuthConfig{}
+			}
+			for registry, login := range logins {
+				if registry == "docker.io" {
+					registry = "https://index.docker.io/v1/"
+				}
+				delete(cfg.CredentialHelpers, registry)
+				cfg.AuthConfigs[registry] = login
+			}
 		}
 		groups := map[string]func(command.Cli) *cobra.Command{
 			"network": netcmd.NewNetworkCommand, "swarm": swarmcmd.NewSwarmCommand, "service": service.NewServiceCommand,
@@ -186,7 +215,7 @@ func serve(p paths) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	peer := &peer{paths: p, stop: cancel}
-	srv := &http.Server{Handler: peer, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: peer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 45 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	// Serve executor requests while recovering a manager or waiting for its key.
 	exited := make(chan error, 1)
 	peer.mu.Lock()
@@ -207,6 +236,10 @@ func serve(p paths) error {
 				idleSince = time.Now()
 				if err := peer.startEngine(); err != nil {
 					fmt.Fprintln(os.Stderr, "executor:", err)
+				} else if peer.n == nil && !peer.locked && !peer.missingIdentity() {
+					if err := peer.resume(nil); err != nil {
+						peer.failure = err.Error()
+					}
 				}
 			}
 			peer.mu.Unlock()

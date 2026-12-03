@@ -38,6 +38,25 @@ func (p paths) taskFilesRoot() (string, error) {
 	return p.sharedTaskFilesRoot(), nil
 }
 
+// A read-only bind retains noexec. Use a store-private executable tmpfs when a
+// service marks a config executable and the regular memory mount forbids it.
+func (p paths) execTaskFilesRoot() (string, error) {
+	root := filepath.Join(p.run, "executable-task-files")
+	if err := privateTaskDir(root); err != nil {
+		return "", err
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(root, &fs); err != nil {
+		return "", err
+	}
+	if fs.Type != unix.TMPFS_MAGIC || fs.Flags&unix.ST_NOEXEC != 0 {
+		if err := unix.Mount("podbag-task-configs", root, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID, "mode=0700"); err != nil {
+			return "", fmt.Errorf("executable Swarm configs require an executable tmpfs in the node runtime directory: %w", err)
+		}
+	}
+	return root, nil
+}
+
 func (p paths) sharedTaskFilesRoot() string {
 	id := sha256.Sum256([]byte(p.data))
 	return filepath.Join("/dev/shm", fmt.Sprintf("podbag-swarm-%d-%x", os.Geteuid(), id[:16]))
@@ -69,7 +88,24 @@ func (o *overlay) taskFiles(ctx context.Context, task *api.Task) (dir string, mo
 	if err = privateTaskDir(root); err != nil {
 		return "", nil, err
 	}
-	path, err := os.MkdirTemp(root, "task-")
+	prefix := "task-"
+	for _, cfg := range spec.Configs {
+		if f := cfg.GetFile(); f != nil && f.Mode.Perm()&0111 != 0 {
+			var fs unix.Statfs_t
+			if err := unix.Statfs(root, &fs); err != nil {
+				return "", nil, err
+			}
+			if fs.Flags&unix.ST_NOEXEC != 0 {
+				root, err = o.paths.execTaskFilesRoot()
+				if err != nil {
+					return "", nil, err
+				}
+				prefix = "task-exec-"
+			}
+			break
+		}
+	}
+	path, err := os.MkdirTemp(root, prefix)
 	if err != nil {
 		return "", nil, err
 	}
@@ -163,7 +199,8 @@ func fileOwner(id string) (int, error) {
 }
 
 func (p paths) removeTaskFiles() error {
-	for _, root := range []string{filepath.Join(p.run, "task-files"), p.sharedTaskFilesRoot()} {
+	execRoot := filepath.Join(p.run, "executable-task-files")
+	for _, root := range []string{filepath.Join(p.run, "task-files"), p.sharedTaskFilesRoot(), execRoot} {
 		if _, err := os.Lstat(root); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
@@ -171,6 +208,20 @@ func (p paths) removeTaskFiles() error {
 		}
 		if err := privateTaskDir(root); err != nil {
 			return err
+		}
+		if root == execRoot {
+			var dir, parent unix.Stat_t
+			if err := unix.Stat(root, &dir); err != nil {
+				return err
+			}
+			if err := unix.Stat(p.run, &parent); err != nil {
+				return err
+			}
+			if dir.Dev != parent.Dev {
+				if err := unix.Unmount(root, 0); err != nil {
+					return err
+				}
+			}
 		}
 		if err := os.RemoveAll(root); err != nil {
 			return err

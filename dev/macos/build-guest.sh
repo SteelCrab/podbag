@@ -20,6 +20,7 @@ case $arch in
 esac
 fragments=("$repo/dev/macos/kernel.config" "$repo/dev/macos/$cpu_config")
 
+if ! command -v go >/dev/null; then sudo -n apt-get install -y -q golang-go >/dev/null; fi
 need=()
 for tool in flex bison bc cpio zstd mkfs.ext4 gcc make; do command -v $tool >/dev/null || need+=($tool); done
 [ -e /usr/include/libelf.h ] || need+=(libelf)

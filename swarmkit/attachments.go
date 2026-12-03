@@ -27,6 +27,7 @@ import (
 type attachmentRecord struct {
 	Container, ContainerName, Task, Network, Name, Endpoint, Sandbox string
 	Addresses, Aliases                                               []string
+	Primary                                                          bool `json:",omitempty"`
 }
 type attachmentRequest struct {
 	Network, Name      string
@@ -140,6 +141,9 @@ func (p *peer) attachment(ctx context.Context, r *http.Request, id string) (any,
 		for _, record := range records {
 			if in.Network != "" && in.Network != record.Network && in.Network != record.Name {
 				continue
+			}
+			if in.Network != "" && record.Primary {
+				return nil, 409, errors.New("cannot disconnect the container's primary network")
 			}
 			found = true
 			if err = p.detach(ctx, record); err != nil {
@@ -256,7 +260,7 @@ func (o *overlay) attach(ctx context.Context, id, task string, in attachmentRequ
 	if err = sb.EnableService(); err != nil {
 		return zero, err
 	}
-	record := attachmentRecord{Container: id, ContainerName: in.Name, Task: task, Network: nw.ID(), Name: nw.Name(), Endpoint: ep.ID(), Sandbox: sb.ID(), Addresses: a.Addresses, Aliases: in.Aliases}
+	record := attachmentRecord{Primary: !in.Existing, Container: id, ContainerName: in.Name, Task: task, Network: nw.ID(), Name: nw.Name(), Endpoint: ep.ID(), Sandbox: sb.ID(), Addresses: a.Addresses, Aliases: in.Aliases}
 	dir := o.paths.attachmentsDir(id)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return zero, err
@@ -280,7 +284,7 @@ func (o *overlay) attach(ctx context.Context, id, task string, in attachmentRequ
 	return record, nil
 }
 
-func (p *peer) leaveAttachments(ctx context.Context) error {
+func (p *peer) leaveAttachments(ctx context.Context, force bool) error {
 	dirs, err := os.ReadDir(p.attachmentsDir(""))
 	if os.IsNotExist(err) {
 		return nil
@@ -294,6 +298,15 @@ func (p *peer) leaveAttachments(ctx context.Context) error {
 			return err
 		}
 		for _, r := range records {
+			if !force {
+				if p.n == nil || p.n.Agent() == nil {
+					return errors.New("cannot release network attachments until the node rejoins the swarm")
+				}
+				if err := p.detach(ctx, r); err != nil {
+					return err
+				}
+				continue
+			}
 			if p.n != nil && p.n.Agent() != nil {
 				// The manager may be unavailable during a forced leave.
 				attempt, cancel := context.WithTimeout(ctx, time.Second)

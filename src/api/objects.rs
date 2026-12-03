@@ -326,6 +326,38 @@ pub fn networks(req: &Request, ctx: &Ctx, rest: &[&str]) -> Option<Reply> {
                 )),
                 req.query.encoded()
             );
+            if let [id] = rest
+                && matches!(method, "GET" | "DELETE")
+                && let Ok((name, network)) = find_network(id)
+            {
+                let local_id = network.map_or_else(|| docker_id_of(&name), |n| n.docker_id());
+                let local = || {
+                    if method == "DELETE" {
+                        remove_network(ctx, id)
+                    } else {
+                        inspect_network(ctx, id)
+                    }
+                };
+                if local_id == *id {
+                    return Some(local());
+                }
+                match c.call("GET", &path, None) {
+                    Ok(remote) if remote["Id"] != *id => {
+                        return Some(message(
+                            400,
+                            format!("network {id} is ambiguous; use its ID"),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.status == 404 => return Some(local()),
+                    Err(e) => {
+                        return Some(message(
+                            if e.status == 0 { 503 } else { e.status },
+                            e.message,
+                        ));
+                    }
+                }
+            }
             match c.call(
                 method,
                 &path,
@@ -333,7 +365,7 @@ pub fn networks(req: &Request, ctx: &Ctx, rest: &[&str]) -> Option<Reply> {
             ) {
                 Ok(Value::Array(mut overlays)) if rest.is_empty() => {
                     if let Reply::Json(200, Value::Array(mut local)) = list_networks(req, ctx) {
-                        overlays.retain(|n| !local.iter().any(|l| l["Name"] == n["Name"]));
+                        overlays.retain(|n| !local.iter().any(|l| l["Id"] == n["Id"]));
                         local.append(&mut overlays);
                         return Some(Reply::Json(200, Value::Array(local)));
                     }

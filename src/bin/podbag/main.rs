@@ -198,7 +198,18 @@ fn wsl_argv(cli: &Cli, mut argv: Vec<String>) -> Result<Vec<String>, String> {
     use podbag::wsl::{wsl_path, wsl_volume};
     for (i, prefix) in swarm_input_files(cli, &argv) {
         let (option, path) = argv[i].split_at(prefix);
-        if path != "-" {
+        if matches!(cli.cmd, Cmd::Stack(_)) {
+            let paths = compose_paths(path)?;
+            let paths = paths
+                .iter()
+                .map(|p| wsl_path(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut record = csv::Writer::from_writer(Vec::new());
+            record.write_record(paths).map_err(|e| e.to_string())?;
+            let bytes = record.into_inner().map_err(|e| e.to_string())?;
+            let value = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            argv[i] = format!("{option}{}", value.strip_suffix('\n').unwrap_or(&value));
+        } else if path != "-" {
             argv[i] = format!("{option}{}", wsl_path(path)?);
         }
     }
@@ -277,6 +288,21 @@ fn wsl_argv(cli: &Cli, mut argv: Vec<String>) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+/// Docker's compose-file flag accepts a CSV record, including quoted commas.
+#[cfg(any(target_os = "macos", windows, test))]
+fn compose_paths(value: &str) -> Result<Vec<String>, String> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(value.as_bytes());
+    let record = reader
+        .records()
+        .next()
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    Ok(record.iter().map(str::to_owned).collect())
+}
+
 /// Host files consumed by Swarm object creation and stack loading. Return the
 /// index and the length of any attached option prefix, such as `-cFILE`.
 #[cfg(any(target_os = "macos", windows, test))]
@@ -284,7 +310,7 @@ fn swarm_input_files(cli: &Cli, argv: &[String]) -> Vec<(usize, usize)> {
     let mut files = Vec::new();
     let mut args = argv.iter().enumerate().skip(2);
     match (&cli.cmd, argv.get(1).map(String::as_str)) {
-        (Cmd::Stack(_), Some("deploy" | "config")) => {
+        (Cmd::Stack(_), Some("deploy" | "up" | "config")) => {
             while let Some((i, arg)) = args.next() {
                 if matches!(arg.as_str(), "-c" | "--compose-file") {
                     if let Some((j, _)) = args.next() {
@@ -415,6 +441,56 @@ fn runs_here(cli: &Cli) -> bool {
     )
 }
 
+/// The Docker create parser stops reading flags at the image. Ignore all container arguments after it.
+#[cfg(any(target_os = "macos", windows, test))]
+fn service_registry_image(args: &[String]) -> Option<&str> {
+    let (command, flags) = args.split_first()?;
+    if command != "create" {
+        return None;
+    }
+    let mut args = flags.iter().map(String::as_str);
+    let mut auth = false;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().filter(|_| auth);
+        }
+        if !arg.starts_with('-') {
+            return auth.then_some(arg);
+        }
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if flag == "--with-registry-auth" {
+            auth = value.is_none_or(|v| matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True"));
+        } else if flag.starts_with("--") {
+            if value.is_none()
+                && !matches!(
+                    flag,
+                    "--detach"
+                        | "--quiet"
+                        | "--tty"
+                        | "--read-only"
+                        | "--init"
+                        | "--no-resolve-image"
+                        | "--no-healthcheck"
+                        | "--help"
+                )
+            {
+                args.next()?;
+            }
+        } else {
+            // Short boolean flags can be grouped before a flag taking a value.
+            let rest = flag
+                .trim_start_matches('-')
+                .trim_start_matches(['d', 'q', 't']);
+            if rest.len() == 1 && value.is_none() {
+                args.next()?;
+            }
+        }
+    }
+    None
+}
+
 /// The logins a forwarded command needs, as environment for the engine in the VM or WSL:
 /// Docker's config and its credential helpers (the keychain on a Mac) are on this side.
 /// `build` takes one for each registry its Dockerfile pulls from. `run` and `create` skip
@@ -427,7 +503,10 @@ fn forwarded_logins(cli: &Cli) -> Vec<(String, String)> {
         Cmd::Pull { image } | Cmd::Push { image } => vec![image.clone()],
         Cmd::Service(opts) => match opts.basic_service() {
             Some(args::ServiceCmd::Create { image, .. }) => vec![image],
-            _ => Vec::new(),
+            _ => service_registry_image(&opts.args)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         },
         Cmd::Sandbox {
             cmd: args::SandboxCmd::Create(a),
@@ -491,10 +570,17 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
     };
     for (i, prefix) in swarm_input_files(cli, &f.argv) {
         let path = &f.argv[i][prefix..];
-        if path == "-" {
-            f.stdin = true;
+        let paths = if matches!(cli.cmd, Cmd::Stack(_)) {
+            compose_paths(path).unwrap_or_else(|_| vec![path.to_owned()])
         } else {
-            f.paths.push(path.to_owned());
+            vec![path.to_owned()]
+        };
+        for path in paths {
+            if path == "-" {
+                f.stdin = true;
+            } else {
+                f.paths.push(path);
+            }
         }
     }
     match &cli.cmd {
@@ -1108,6 +1194,42 @@ mod tests {
 
     #[test]
     fn swarm_input_files_forward_to_wsl() {
+        let args = [
+            "create",
+            "--with-registry-auth",
+            "--name",
+            "web",
+            "-q",
+            "-eVALUE=1",
+            "registry.example/team/web",
+            "arg",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            super::service_registry_image(&args),
+            Some("registry.example/team/web")
+        );
+        let args = ["create", "nginx", "--with-registry-auth"].map(str::to_owned);
+        assert_eq!(super::service_registry_image(&args), None);
+        assert_eq!(
+            via_wsl(&[
+                "stack",
+                "up",
+                "-c",
+                r#""C:\app\base,one.yml",D:\app\more.yml"#,
+                "-c=-",
+                "site"
+            ])
+            .unwrap(),
+            [
+                "stack",
+                "up",
+                "-c",
+                r#""/mnt/c/app/base,one.yml",/mnt/d/app/more.yml"#,
+                "-c=-",
+                "site"
+            ]
+        );
         assert_eq!(
             via_wsl(&["stack", "deploy", "-c", r"C:\app\compose.yml", "site"]).unwrap(),
             ["stack", "deploy", "-c", "/mnt/c/app/compose.yml", "site"]

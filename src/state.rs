@@ -68,6 +68,11 @@ pub fn remove_container_dir(dirs: &Dirs, id: &str) -> Result<()> {
     id::check(id)?;
     #[cfg(target_os = "linux")]
     crate::swarm::peer::detach(dirs, id, None)?;
+    remove_container_files(dirs, id)
+}
+
+pub(crate) fn remove_container_files(dirs: &Dirs, id: &str) -> Result<()> {
+    id::check(id)?;
     let dir = dirs.container_dir(id);
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),

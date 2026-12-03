@@ -22,7 +22,12 @@ func findService(ctx context.Context, c api.ControlClient, key string) (*api.Ser
 	}
 	var match *api.Service
 	for _, s := range all.Services {
-		if s.ID == key || s.Spec.Annotations.Name == key {
+		if s.ID == key {
+			return s, nil
+		}
+	}
+	for _, s := range all.Services {
+		if s.Spec.Annotations.Name == key {
 			return s, nil
 		}
 	}

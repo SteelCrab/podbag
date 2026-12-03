@@ -818,7 +818,10 @@ mod linux_launch {
             if !self.armed {
                 return;
             }
-            if state::remove_container_dir(&self.dirs, &self.id).is_err() {
+            if crate::swarm::peer::detach(&self.dirs, &self.id, None).is_err() {
+                return;
+            }
+            if state::remove_container_files(&self.dirs, &self.id).is_err() {
                 let _ = helper::run_store_op(
                     &StoreOp::RemoveContainer {
                         id: self.id.clone(),
@@ -1095,6 +1098,7 @@ mod linux_launch {
                     eprintln!("podbag: warning: published ports are discarded with --network host");
                     c.publish.clear();
                 }
+                crate::network::NetworkMode::None if c.swarm_netns.is_some() => {}
                 crate::network::NetworkMode::None => {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,

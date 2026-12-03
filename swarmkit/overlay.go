@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
@@ -18,6 +19,8 @@ import (
 	"github.com/docker/docker/libnetwork"
 	lncluster "github.com/docker/docker/libnetwork/cluster"
 	"github.com/docker/docker/libnetwork/config"
+	"github.com/docker/docker/libnetwork/netlabel"
+	"github.com/docker/docker/libnetwork/options"
 	nt "github.com/docker/docker/libnetwork/types"
 	"github.com/moby/swarmkit/v2/agent/exec"
 	"github.com/moby/swarmkit/v2/api"
@@ -179,7 +182,7 @@ func (o *overlay) start() error {
 			active[r.Sandbox] = []libnetwork.SandboxOption{}
 		}
 	}
-	c, err := libnetwork.New(config.OptionActiveSandboxes(active), config.OptionDataDir(filepath.Join(o.paths.data, "libnetwork")), config.OptionExecRoot(filepath.Join(o.paths.run, "libnetwork")))
+	c, err := libnetwork.New(config.OptionDriverConfig("bridge", options.Generic{netlabel.GenericData: options.Generic{"EnableIPTables": true, "EnableIPForwarding": true}}), config.OptionActiveSandboxes(active), config.OptionDataDir(filepath.Join(o.paths.data, "libnetwork")), config.OptionExecRoot(filepath.Join(o.paths.run, "libnetwork")))
 	if err != nil {
 		return err
 	}
@@ -188,9 +191,15 @@ func (o *overlay) start() error {
 		return err
 	}
 	o.controller = c
+	o.events = make(chan lncluster.ConfigEventType, 2)
 	c.SetClusterProvider(o)
 	o.events <- lncluster.EventNetworkKeysAvailable
-	c.AgentInitWait()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := c.WaitForNetworkAgent(ctx); err != nil {
+		o.stopController()
+		return err
+	}
 	return nil
 }
 
@@ -221,9 +230,13 @@ func (o *overlay) removeNetworks(ctx context.Context) error {
 func (o *overlay) close() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.stopController()
+	_ = o.engine.Close()
+}
+func (o *overlay) stopController() {
 	if o.controller != nil {
 		o.events <- lncluster.EventNodeLeave
-		o.controller.AgentStopWait()
+		o.controller.WaitForNetworkAgentExit()
 		o.controller.Stop()
 		o.controller = nil
 	}
@@ -260,16 +273,26 @@ func (o *overlay) network(a *api.NetworkAttachment) (*libnetwork.Network, error)
 	return o.controller.NewNetwork("overlay", n.Spec.Annotations.Name, n.ID, opts...)
 }
 func (o *overlay) sandbox(t *api.Task) (*libnetwork.Sandbox, error) {
-	if sb, err := o.controller.GetSandbox(t.ID); err == nil {
-		return sb, nil
+	sb, lookupErr := o.controller.GetSandbox(t.ID)
+	opts := []libnetwork.SandboxOption{libnetwork.OptionHostname(t.Annotations.Name)}
+	if spec := t.Spec.GetContainer(); spec != nil && spec.DNSConfig != nil {
+		dns := spec.DNSConfig
+		opts = append(opts, libnetwork.OptionDNS(dns.Nameservers), libnetwork.OptionDNSSearch(dns.Search), libnetwork.OptionDNSOptions(dns.Options))
 	}
-	sb, err := o.controller.NewSandbox(t.ID, libnetwork.OptionHostname(t.Annotations.Name))
-	if err != nil {
-		return nil, err
+	if lookupErr != nil {
+		var err error
+		sb, err = o.controller.NewSandbox(t.ID, opts...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	connected := map[string]bool{}
+	for _, ep := range sb.Endpoints() {
+		connected[ep.ID()] = true
 	}
 	complete := false
 	defer func() {
-		if !complete {
+		if !complete && lookupErr != nil {
 			_ = sb.Delete()
 		}
 	}()
@@ -277,6 +300,10 @@ func (o *overlay) sandbox(t *api.Task) (*libnetwork.Sandbox, error) {
 		nw, err := o.network(a)
 		if err != nil {
 			return nil, err
+		}
+		name := fmt.Sprintf("%s.%d.%s", t.ServiceAnnotations.Name, t.Slot, t.ID)
+		if ep, err := nw.EndpointByName(name); err == nil && connected[ep.ID()] {
+			continue
 		}
 		var ip4, ip6, vip net.IP
 		for _, addr := range a.Addresses {
@@ -305,7 +332,6 @@ func (o *overlay) sandbox(t *api.Task) (*libnetwork.Sandbox, error) {
 				}
 			}
 		}
-		name := fmt.Sprintf("%s.%d.%s", t.ServiceAnnotations.Name, t.Slot, t.ID)
 		ep, err := nw.CreateEndpoint(name, libnetwork.CreateOptionIpam(ip4, ip6, nil, nil), libnetwork.CreateOptionDNSNames([]string{name}), libnetwork.CreateOptionService(t.ServiceAnnotations.Name, t.ServiceID, vip, ports, a.Aliases))
 		if err != nil {
 			return nil, err

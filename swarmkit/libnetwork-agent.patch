@@ -1,0 +1,37 @@
+--- controller.go
++++ controller.go
+@@ -95,0 +96,2 @@
++	agentInitErr     error
++	agentLoopDone    chan struct{}
+@@ -114,0 +117 @@
++		agentLoopDone:    make(chan struct{}),
+@@ -225,0 +229 @@
++	defer close(c.agentLoopDone)
+@@ -243,0 +248,4 @@
++					c.mu.Lock()
++					c.agentInitErr = err
++					c.mu.Unlock()
++					c.agentInitComplete()
+@@ -244,0 +253 @@
++					return
+@@ -282,0 +292,20 @@
++
++// WaitForNetworkAgent returns the initialization error to the controller owner.
++func (c *Controller) WaitForNetworkAgent(ctx context.Context) error {
++	c.mu.Lock()
++	ready := c.agentInitDone
++	c.mu.Unlock()
++	if ready != nil {
++		select {
++		case <-ready:
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.agentInitErr
++}
++
++// WaitForNetworkAgentExit waits for the cluster event consumer before closing stores.
++func (c *Controller) WaitForNetworkAgentExit() { <-c.agentLoopDone }

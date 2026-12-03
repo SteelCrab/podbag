@@ -1007,7 +1007,9 @@ impl ContainerHandle {
         if let Ok(spec) = state::read_config(&dirs, &self.id) {
             crate::volume::plugin::release(&dirs, &spec)?;
         }
-        if state::remove_container_dir(&dirs, &self.id).is_ok() {
+        #[cfg(target_os = "linux")]
+        crate::swarm::peer::detach(&dirs, &self.id, None)?;
+        if state::remove_container_files(&dirs, &self.id).is_ok() {
             return Ok(());
         }
         // Files the container's users created (subordinate IDs when rootless).

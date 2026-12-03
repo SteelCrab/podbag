@@ -61,8 +61,10 @@ fi
 "$podbag" secret rm credential >/dev/null
 "$podbag" config rm settings >/dev/null
 
+printf '#!/bin/sh\necho batch-complete\n' | "$podbag" config create batch-entrypoint - >/dev/null
 "$podbag" service create --detach --no-resolve-image --mode replicated-job --replicas 2 \
-    --max-concurrent 1 --name batch nginx:alpine sh -c 'echo batch-complete' >/dev/null
+    --max-concurrent 1 --name batch --entrypoint /batch.sh \
+    --config source=batch-entrypoint,target=/batch.sh,mode=0555 nginx:alpine >/dev/null
 jobs_complete() {
     [[ $("$podbag" service ps batch --format '{{.CurrentState}}' | grep -c '^Complete') == 2 ]]
 }
@@ -77,6 +79,7 @@ fi
 timeout 15 "$podbag" service logs --raw batch >"$work/batch.log"
 [[ $(grep -c batch-complete "$work/batch.log") == 2 ]]
 "$podbag" service rm batch >/dev/null
+"$podbag" config rm batch-entrypoint >/dev/null
 echo "Verified two completed job replicas and the output from both tasks."
 
 "$podbag" service create --detach --no-resolve-image --mode global --oom-score-adj 75 --name per-node nginx:alpine >/dev/null
@@ -112,6 +115,10 @@ if "$podbag" run -d --network managed nginx:alpine >/dev/null 2>&1; then
     exit 1
 fi
 server=$("$podbag" run -d --name web-alone --network standalone nginx:alpine)
+if "$podbag" network disconnect standalone "$server" >/dev/null 2>&1; then
+    echo "The primary overlay was disconnected" >&2
+    exit 1
+fi
 "$podbag" run --rm --network standalone nginx:alpine wget -qO- --timeout=5 http://web-alone/ | grep -q 'Welcome to nginx'
 client=$("$podbag" run -d --network none nginx:alpine sleep 300)
 "$podbag" network connect standalone "$client"
@@ -136,6 +143,16 @@ bridged=$("$podbag" create --network bridge nginx:alpine sleep 300)
 "$podbag" exec "$bridged" wget -qO- --timeout=5 "http://$server_ip/" | grep -q 'Welcome to nginx'
 "$podbag" rm -f "$server" "$client" "$bridged" >/dev/null
 "$podbag" network rm standalone managed >/dev/null
+
+api_socket="$PODBAG_RUNTIME_DIR/docker.sock"
+local_id=$(curl -fsS --unix-socket "$api_socket" -H 'Content-Type: application/json' -d '{"Name":"duplicate","Driver":"bridge"}' http://localhost/networks/create | jq -er .Id)
+overlay_id=$("$podbag" network create -d overlay duplicate)
+status=$(curl -sS -o /dev/null -w '%{http_code}' --unix-socket "$api_socket" -X DELETE http://localhost/networks/duplicate)
+[[ $status == 400 ]]
+for id in "$local_id" "$overlay_id"; do
+    curl -fsS --unix-socket "$api_socket" -X DELETE "http://localhost/networks/$id"
+done
+echo "Ambiguous network deletion preserved both networks until deletion by ID."
 echo "Verified standalone overlay DNS, HTTP, live and stopped attachments, restart and manager authorization."
 
 "$podbag" network create -d overlay --attachable retained >/dev/null

@@ -104,6 +104,9 @@ func (e *engineClient) ContainerRemove(ctx context.Context, id string, opts cont
 		if err != nil {
 			return err
 		}
+		if strings.HasPrefix(dir, "task-exec-") {
+			root = filepath.Join(o.paths.run, "executable-task-files")
+		}
 		if err = os.RemoveAll(filepath.Join(root, dir)); err != nil {
 			return err
 		}

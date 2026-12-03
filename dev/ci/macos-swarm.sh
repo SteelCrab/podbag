@@ -36,9 +36,14 @@ check_web 1
 "$podbag" service scale web=3
 check_web 3
 "$podbag" network create -d overlay --attachable app >/dev/null
-"$podbag" run -d --network app --name frontend nginx:alpine >/dev/null
+"$podbag" run -d --network app -p 18081:80 --name frontend nginx:alpine >/dev/null
+"$podbag" run --rm --network host nginx:alpine wget -qO- -T 5 http://127.0.0.1:18081/ | grep -q "Welcome to nginx"
 "$podbag" run --rm --network app nginx:alpine wget -qO- -T 5 http://frontend/ | grep -q "Welcome to nginx"
+"$podbag" service create --name vip-test --network app --publish published=18080,target=80 nginx:alpine >/dev/null
+"$podbag" run --rm --network app nginx:alpine wget -qO- -T 5 http://vip-test/ | grep -q "Welcome to nginx"
+"$podbag" run --rm --network host nginx:alpine wget -qO- -T 5 http://127.0.0.1:18080/ | grep -q "Welcome to nginx"
+"$podbag" service rm vip-test >/dev/null
 "$podbag" rm -f frontend >/dev/null
 "$podbag" network rm app >/dev/null
 "$podbag" swarm leave --force
-echo "Verified overlay DNS and container-to-container HTTP in the macOS guest."
+echo "Verified overlay DNS, service VIP, ingress and standalone published-port HTTP in the macOS guest."

@@ -588,6 +588,11 @@ fn from_env_var(registry: &str) -> Option<Option<AuthConfig>> {
     Some(decode_map(&value).and_then(|map| find_login(&map, registry)))
 }
 
+/// Credentials already selected by the front end for this invocation.
+pub(crate) fn front_end_logins() -> Option<&'static str> {
+    FRONT_END.get().and_then(Option::as_deref)
+}
+
 /// The value of [`AUTH_ENV`] for these logins.
 pub fn encode_map(logins: &[(String, AuthConfig)]) -> String {
     let map: serde_json::Map<String, serde_json::Value> = logins

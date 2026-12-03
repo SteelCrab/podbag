@@ -101,14 +101,14 @@ func (p *peer) request(ctx context.Context, r *http.Request, path string) (any, 
 		if p.cfg == nil {
 			return nil, 503, errors.New("this node is not part of a swarm")
 		}
-		if (p.locked || p.n != nil && p.n.Manager() != nil) && !param(r, "force") {
+		if !param(r, "force") && !p.confirmedWorker() {
 			return nil, 503, errors.New("leaving a manager may remove the last copy of cluster state; use --force to confirm")
 		}
 		id := p.cfg.NodeID
 		if p.n != nil {
 			id = p.n.NodeID()
 		}
-		if err := p.leaveAttachments(ctx); err != nil {
+		if err := p.leaveAttachments(ctx, param(r, "force")); err != nil {
 			return nil, 500, err
 		}
 		if err := p.stopNode(ctx); err != nil {
