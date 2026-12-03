@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 env:
   QA_RUN: ''
-  QA_LESSONS: 'web-basics,container-lifecycle,volume-persistence'
+  QA_LESSONS: ''
 jobs:
   training:
     name: Training through the ${{ matrix.track }}

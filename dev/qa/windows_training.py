@@ -646,9 +646,17 @@ class Run:
                             at = snapshot['stage'] if snapshot else 'no session'
                             raise StepFailed(f'The course is at {at}, not at {step["key"]}')
                         before = state_of(snapshot, step['check'].get('name'))
-                        entry['input'], _ = self.act(terminal, step, snapshot, label)
-                        slow = 420 if 'pull' in json.dumps(entry['input']) else 150
-                        after = self.advance(terminal, step['key'], keys[index + 1], slow)
+                        entry['input'], printed = self.act(terminal, step, snapshot, label)
+                        if 'command' in entry['input']:
+                            # The command checked its step before the prompt came back.
+                            try:
+                                after = self.advance(terminal, step['key'], keys[index + 1], 8)
+                            except StepFailed as error:
+                                last = ' / '.join(line.strip() for line in printed.splitlines()[1:] if line.strip())
+                                raise StepFailed(f'{error}. The command printed: {last[-300:]}') from error
+                        else:
+                            slow = 420 if entry['input']['action'] == 'pull' else 150
+                            after = self.advance(terminal, step['key'], keys[index + 1], slow)
                         entry['state'] = [before, state_of(after, step['check'].get('name'))]
                         if 'action' in entry['input']:
                             self.after_ui(terminal, step)
