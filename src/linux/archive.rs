@@ -128,7 +128,7 @@ fn run(id: &str, json: &str, status: &mut StatusChannel) -> Result<()> {
             }
             return crate::linux::userns::run_in_namespaces(libc::CLONE_NEWNS, || {
                 super::rootfs::enter_files(&spec, rootless)?;
-                serve(&req, status)
+                serve(&req, &Writable::of(&spec, false), status)
             });
         }
         let st = state::read_state(&dirs, id)?;
@@ -138,7 +138,7 @@ fn run(id: &str, json: &str, status: &mut StatusChannel) -> Result<()> {
                 return serve_layer(&req, &view, &spec.name, rootless, status);
             }
             enter_running(pid, rootless, &spec.name)?;
-            return serve(&req, status);
+            return serve(&req, &Writable::of(&spec, true), status);
         }
         if Instant::now() >= deadline {
             return Err(Error::new(
@@ -293,7 +293,35 @@ fn serve_layer(
 
 /// Do the work in the container's root and report `done`. An error goes back to the
 /// caller, who reports it (or, after `done`, ends with a nonzero code).
-fn serve(req: &ArchiveRequest, status: &mut StatusChannel) -> Result<()> {
+/// Where a copy into the container may write: what its settings say, whatever this
+/// process could do. A container that does not run has its root mounted writable here.
+struct Writable {
+    /// The mounts that are present: each target, and whether it is read-only.
+    mounts: Vec<(String, bool)>,
+    read_only_root: bool,
+}
+
+impl Writable {
+    /// `running` tells whether the tmpfs mounts exist: in a container that does not run,
+    /// their places are plain directories of its root.
+    fn of(spec: &crate::spec::ContainerSpec, running: bool) -> Writable {
+        let mounts = spec
+            .mounts
+            .iter()
+            .filter(|m| running || !matches!(m.source, crate::volume::MountSource::Tmpfs { .. }))
+            .map(|m| {
+                let info = crate::containers::MountInfo::from(m);
+                (info.target, info.read_only)
+            })
+            .collect();
+        Writable {
+            mounts,
+            read_only_root: spec.security.read_only_rootfs,
+        }
+    }
+}
+
+fn serve(req: &ArchiveRequest, writable: &Writable, status: &mut StatusChannel) -> Result<()> {
     let root = Path::new("/");
     let done = |status: &mut StatusChannel, output: serde_json::Value| {
         status.report(&StatusMessage::Done { output });
@@ -323,6 +351,12 @@ fn serve(req: &ArchiveRequest, status: &mut StatusChannel) -> Result<()> {
             })
         }
         ArchiveOp::Put => {
+            crate::archive::check_writable(
+                root,
+                &req.path,
+                &writable.mounts,
+                writable.read_only_root,
+            )?;
             let mut input = std::io::stdin().lock();
             crate::archive::extract(root, &req.path, &mut input, &req.put)?;
             done(status, serde_json::Value::Null);

@@ -76,7 +76,7 @@ pub fn base_name(path: &str) -> String {
 }
 
 #[cfg(unix)]
-pub use unix::{extract, stat, write_tar};
+pub use unix::{check_writable, extract, stat, write_tar};
 
 #[cfg(unix)]
 mod unix {
@@ -453,6 +453,48 @@ mod unix {
     }
 
     /// `path` from the container's root, as Docker reads it: a relative path starts there.
+    /// Refuse a copy into the directory `path` when the container may not change files
+    /// there, with Docker's two reasons: the mount that holds the directory is read-only,
+    /// or the directory is in no mount and the container's root was created read-only.
+    /// `mounts` are the container's mounts that are present below `root`: each target,
+    /// and whether it is read-only.
+    pub fn check_writable(
+        root: &Path,
+        path: &str,
+        mounts: &[(String, bool)],
+        read_only_root: bool,
+    ) -> Result<()> {
+        // A destination that is missing is `extract`'s error to give.
+        let Ok(dest) = real_path(root, &absolute(path)) else {
+            return Ok(());
+        };
+        let holder = mounts
+            .iter()
+            .filter_map(|(target, read_only)| {
+                let target = real_path(root, &absolute(target)).ok()?;
+                dest.starts_with(&target)
+                    .then(|| (target.components().count(), *read_only))
+            })
+            .max_by_key(|(depth, _)| *depth);
+        let (why, next) = match holder {
+            Some((_, true)) => (
+                "mounted volume is marked read-only",
+                "copy to a path outside the read-only mount, or mount it without ro",
+            ),
+            None if read_only_root => (
+                "container rootfs is marked read-only",
+                "copy into a writable volume or bind mount, or create the container without --read-only",
+            ),
+            _ => return Ok(()),
+        };
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("cannot copy to {path} in the container"),
+            why,
+            next,
+        ))
+    }
+
     fn absolute(path: &str) -> String {
         if path.starts_with('/') {
             path.to_string()
@@ -710,6 +752,48 @@ mod tests {
             std::fs::read(root.path().join("dest/taken")).unwrap(),
             b"file"
         );
+    }
+
+    #[test]
+    fn copies_into_read_only_places_are_refused_in_docker_s_words() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["app", "data/sub", "data/rw", "locked"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        symlink("/data", root.path().join("link")).unwrap();
+        let mount = |target: &str, read_only: bool| (target.to_string(), read_only);
+        let why = |path: &str, mounts: &[(String, bool)], read_only_root: bool| {
+            check_writable(root.path(), path, mounts, read_only_root).map_err(|e| {
+                assert_eq!(e.kind, ErrorKind::InvalidInput);
+                e.why
+            })
+        };
+        let root_ro = Err("container rootfs is marked read-only".to_string());
+        let mount_ro = Err("mounted volume is marked read-only".to_string());
+
+        // A read-only root: only its writable mounts take a copy, also through a link.
+        let mounts = [mount("/data", false), mount("/locked", true)];
+        assert_eq!(why("/", &mounts, true), root_ro);
+        assert_eq!(why("/app", &mounts, true), root_ro);
+        assert_eq!(why("app/", &mounts, true), root_ro);
+        assert_eq!(why("/data", &mounts, true), Ok(()));
+        assert_eq!(why("/data/sub", &mounts, true), Ok(()));
+        assert_eq!(why("/link/sub", &mounts, true), Ok(()));
+        assert_eq!(why("/data/../app", &mounts, true), root_ro);
+        assert_eq!(why("/locked", &mounts, true), mount_ro);
+
+        // A writable root: only the read-only mounts refuse. The deepest mount decides.
+        assert_eq!(why("/app", &mounts, false), Ok(()));
+        assert_eq!(why("/locked", &mounts, false), mount_ro);
+        let nested = [mount("/data", true), mount("/data/rw", false)];
+        assert_eq!(why("/data/sub", &nested, false), mount_ro);
+        assert_eq!(why("/link/sub", &nested, false), mount_ro);
+        assert_eq!(why("/data/rw", &nested, true), Ok(()));
+
+        // A mount that is not there (a tmpfs of a stopped container) holds nothing, and
+        // a missing destination is left for the copy to report.
+        assert_eq!(why("/app", &[mount("/absent", false)], true), root_ro);
+        assert_eq!(why("/missing", &mounts, true), Ok(()));
     }
 
     #[test]

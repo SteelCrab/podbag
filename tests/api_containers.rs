@@ -95,6 +95,79 @@ fn docker_read_only_root_persists_and_leaves_mounts_writable() {
 }
 
 #[test]
+fn docker_cp_keeps_a_read_only_root_and_read_only_mounts_unchanged() {
+    let s = setup();
+    let file = s.sb.tmp.path().join("copied.txt");
+    std::fs::write(&file, "copied").unwrap();
+    let file = file.to_str().unwrap();
+    s.ok(&[
+        "create",
+        "--name",
+        "ro",
+        "--read-only",
+        "-v",
+        "data:/data",
+        "-v",
+        "locked:/locked:ro",
+        "--tmpfs",
+        "/scratch",
+        &s.image,
+        "sleep",
+        "300",
+    ]);
+    let refused = |target: &str, why: &str| {
+        let out = s.docker(&["cp", file, target]);
+        assert_eq!(out.status.code(), Some(1), "{target}: {out:?}");
+        assert!(stderr(&out).contains(why), "{target}: {}", stderr(&out));
+    };
+    let root = "container rootfs is marked read-only";
+    let mount = "mounted volume is marked read-only";
+    // Created, running, stopped: the root never takes the file. The tmpfs is there
+    // only while the container runs.
+    for running in [false, true, false] {
+        if running {
+            s.ok(&["start", "ro"]);
+        }
+        refused("ro:/", root);
+        refused("ro:/etc/copied.txt", root);
+        refused("ro:/locked/", mount);
+        s.ok(&["cp", file, "ro:/data/"]);
+        if running {
+            s.ok(&["cp", file, "ro:/scratch/"]);
+            assert_eq!(
+                s.ok(&["exec", "ro", "cat", "/scratch/copied.txt"]),
+                "copied"
+            );
+            s.ok(&["stop", "-t", "0", "ro"]);
+        }
+    }
+    s.ok(&["start", "ro"]);
+    assert_eq!(
+        s.ok(&[
+            "exec",
+            "ro",
+            "sh",
+            "-c",
+            "ls /copied.txt /etc/copied.txt /locked/copied.txt /scratch/copied.txt 2>/dev/null; cat /data/copied.txt",
+        ]),
+        "copied",
+    );
+    s.ok(&["rm", "-f", "ro"]);
+
+    // Without --read-only the root takes copies as before; a read-only mount does not.
+    s.ok(&[
+        "create",
+        "--name",
+        "rw",
+        "-v",
+        "locked:/locked:ro",
+        &s.image,
+    ]);
+    s.ok(&["cp", file, "rw:/"]);
+    refused("rw:/locked/", mount);
+}
+
+#[test]
 fn docker_device_mapping_persists_and_exposes_the_requested_node() {
     let s = setup();
     let args = [

@@ -1032,7 +1032,10 @@ podbag system docker restore    # back to the context you had (Docker Desktop, â
   - in a stopped container, podbag mounts its files privately for the copy, and no start
     begins meanwhile,
   - paths are the container's: a link to `/etc` means the container's `/etc`,
-  - `/proc` and `/sys` come out empty, as with Docker.
+  - `/proc` and `/sys` come out empty, as with Docker,
+  - a copy into a `--read-only` container is refused, running or not, unless it goes
+    into a writable volume or bind mount (`container rootfs is marked read-only`),
+  - a copy into a read-only mount is refused (`mounted volume is marked read-only`).
 - `docker save` writes Docker's archive format:
   - the store keeps files, not layer archives, so the saved layers (and the image ID) get
     new digests,
