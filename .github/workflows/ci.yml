@@ -540,7 +540,10 @@ jobs:
           cpu=$(target/release/podbag run --rm "$image" uname -m)
           echo "The container runs on $cpu"
           test "$cpu" = x86_64
-          if [[ $image != docker.io/library/alpine:3.22 ]]; then target/release/podbag tag "$image" alpine:3.22; fi
+          # The VM tests use both names from the cloned seed disk.
+          for ref in docker.io/library/alpine:3.22 mirror.gcr.io/library/alpine:3.22; do
+            if [[ $ref != "$image" ]]; then target/release/podbag tag "$image" "$ref"; fi
+          done
           target/release/podbag vm stop
       - name: Verify native Swarm scaling and overlay networking in the macOS guest
         timeout-minutes: 10
