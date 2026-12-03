@@ -73,6 +73,10 @@ dev/vm.sh static       # the static release binary, and a check of its size
 
 - `PODBAG_TEST_NETWORK=1` adds the tests that pull images or use the network.
 - `PODBAG_TEST_MACOS_VM=1 cargo test --test macos_vm` tests the macOS VM.
+- The `Windows Training coverage` workflow does every Training course on Windows through
+  the CLI, the TUI and Podbag Desktop (`dev/qa/windows_training.py`). Start it from the
+  Actions page for a CI run of main or for a release. A failure whose cause is known is a
+  line of `dev/qa/windows-training-known.json`.
 
 ### Podbag Desktop
 
