@@ -51,6 +51,7 @@ function Read-Text([string]$File) {
 
 # The screen as a PNG at FILE, and its words (`l`: their line) with their places in screen pixels.
 function Get-Frame([string]$File) {
+    $File = [IO.Path]::GetFullPath($File)
     $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $shot = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
     $large = [System.Drawing.Bitmap]::new($bounds.Width * $zoom, $bounds.Height * $zoom)

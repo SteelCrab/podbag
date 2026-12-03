@@ -126,6 +126,10 @@ class Terminal:
         self.process = PtyProcess.spawn([str(PODBAG), *arguments], dimensions=(ROWS, COLS), env=dict(os.environ))
         self.process.fileobj.settimeout(0.3)
         self.ended = False
+        # The pseudoconsole passes a program's questions to its terminal (where is the
+        # cursor, what are you): the TUI waits for the answers when it takes the screen back.
+        for screen in self.screens.values():
+            screen.write_process_input = self.process.write
 
     def feed(self, data):
         self.log.write(data)
@@ -415,7 +419,8 @@ class Desktop:
             try:
                 self.screen.show(self.app.pid)
                 frame = self.settled('start')
-            except StepFailed:
+            except StepFailed as error:
+                print(f'Waiting for Podbag Desktop: {error}', flush=True)
                 frame = None
             if frame and frame.find('Training') and (frame.find('Containers') or frame.find('Settings')):
                 break
@@ -424,6 +429,7 @@ class Desktop:
         # The sidebar ends a little right of its longest label.
         nav = min(frame.find('Training'), key=lambda place: place[2]['x'])[2]
         self.split = nav['x'] + 172
+        self.screen.keep()
         print(f'Podbag Desktop is open: {frame.width}x{frame.height}, content from x={self.split}', flush=True)
 
     def settled(self, label):
@@ -724,8 +730,9 @@ def main():
     if not args.track or not args.evidence:
         parser.error('--track and --evidence are required')
     only = [name for name in args.lessons.replace(' ', '').split(',') if name]
-    found = courses(args.evidence / 'modules', only)
-    folder = args.evidence / (args.name or args.track)
+    evidence = args.evidence.resolve()
+    found = courses(evidence / 'modules', only)
+    folder = evidence / (args.name or args.track)
     folder.mkdir(parents=True, exist_ok=True)
     version = subprocess.run([str(PODBAG), '--version'], capture_output=True, text=True, timeout=600).stdout.strip()
     print(f'{version}: {len(found)} courses in the {args.track} track', flush=True)
