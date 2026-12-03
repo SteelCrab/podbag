@@ -1,0 +1,98 @@
+name: Windows Training coverage
+on:
+  push:
+    branches: ['test/234-driver-trial']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: windows-training-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  QA_RUN: ''
+  QA_LESSONS: 'web-basics,container-lifecycle,volume-persistence'
+jobs:
+  training:
+    name: Training through the ${{ matrix.track }}
+    runs-on: windows-2025
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [cli, tui, desktop]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the Podbag build under test
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = $env:QA_RUN
+          if (-not $run) {
+            $run = gh run list -R $env:GITHUB_REPOSITORY --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          gh run download $run -R $env:GITHUB_REPOSITORY -n podbag-desktop-x86_64-windows -D packaged
+          if ($LASTEXITCODE -ne 0) { throw "Cannot download the Windows installer of CI run $run" }
+          gh run view $run -R $env:GITHUB_REPOSITORY --json databaseId,headSha,url | Tee-Object evidence/build.json
+          $msi = (Resolve-Path packaged/podbag-desktop-x86_64-windows.msi).Path
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($install.ExitCode -notin @(0, 3010)) { throw "MSI exit $($install.ExitCode)" }
+          # The runner starts with no WSL distributions. Its first-run tutorial covers the
+          # application's window when Podbag registers its WSL2 distribution.
+          $wsl = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+          if (-not (Test-Path $wsl)) { New-Item -Path $wsl | Out-Null }
+          New-ItemProperty -Path $wsl -Name OOBEComplete -PropertyType DWord -Value 1 -Force | Out-Null
+          $podbag = Join-Path $env:ProgramFiles 'Podbag Desktop/podbag.exe'
+          & $podbag --version
+          & $podbag vm start
+          if ($LASTEXITCODE -ne 0) { throw 'Podbag did not start its WSL distribution' }
+          python -m pip install --only-binary=:all: pywinpty==3.1.2 pyte==0.8.2
+      - name: Record a Docker step without a Docker CLI in the distribution
+        if: matrix.track == 'cli'
+        shell: pwsh
+        run: python -u dev/qa/windows_training.py --track cli --evidence evidence --lessons docker-cli --name stock
+      - name: Put the Docker CLI in the distribution
+        shell: pwsh
+        run: python -u dev/qa/windows_training.py --install-docker-cli
+      - name: Use a larger screen
+        if: matrix.track == 'desktop'
+        continue-on-error: true
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: Do the Training courses
+        shell: pwsh
+        run: python -u dev/qa/windows_training.py --track ${{ matrix.track }} --evidence evidence --lessons "$env:QA_LESSONS"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-training-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+  record:
+    name: Windows Training record
+    needs: training
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windows-training-*
+          path: evidence
+          merge-multiple: true
+      - name: Join the tracks
+        run: |
+          python3 dev/qa/windows_training_report.py evidence dev/qa/windows-training-known.json | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-training-record
+          path: |
+            evidence/coverage.md
+            evidence/coverage.json
