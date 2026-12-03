@@ -354,7 +354,9 @@ class Screen:
 
 
 def plain(text):
-    return re.sub(r'[^a-z0-9]', '', text.lower())
+    """TEXT as OCR can be trusted to read it: letters and digits, with the letters it takes
+    for digits (l and I for 1, O for 0) made the same."""
+    return re.sub(r'[^a-z0-9]', '', text.lower()).translate(str.maketrans('lio', '110'))
 
 
 def alike(read, wanted):
@@ -469,13 +471,22 @@ class Desktop:
             time.sleep(1.6)
         raise StepFailed(f'The driver did not reach the {title} page', 'driver')
 
-    def press(self, frame, label, what):
-        places = frame.find(label, left=self.split)
-        if not places:
-            raise StepFailed(f'The driver did not find {what} on the page', 'driver')
-        # The page's title is the top line; a button is below it.
-        self.pressed = frame.file
-        self.screen.click(max(places, key=lambda place: place[1]))
+    def press(self, volumes, label, target, what, tries=8):
+        """Click TARGET on the practice page. The page follows the session a moment later,
+        so look again when it is not there yet."""
+        for _ in range(tries):
+            frame = self.page(volumes, label)
+            places = frame.find(target, left=self.split)
+            if places:
+                # The page's title is the top line; a button is below it.
+                self.pressed = frame.file
+                self.screen.click(max(places, key=lambda place: place[1]))
+                return True
+            time.sleep(1.5)
+        if tries > 2:
+            read = frame.text(self.split)[-300:].replace('\n', ' / ')
+            raise StepFailed(f'The driver did not find {what} on the page. It read: {read}', 'driver')
+        return False
 
     def confirm(self, label):
         """Answer the question a removal asks."""
@@ -498,7 +509,6 @@ class Desktop:
         on_volumes = action in ('create-volume', 'remove-volume') or (
             action == 'inspect' and (name in volume_names or 'volume inspect' in (command or ''))
         )
-        frame = self.page(on_volumes, label)
         buttons = {
             'pull': 'Pull', 'remove-image': 'Remove image', 'create-volume': 'Create volume',
             'remove-network': 'Remove network', 'prune': 'Clean up',
@@ -506,22 +516,20 @@ class Desktop:
             'remove': 'Remove', 'remove-volume': 'Remove', 'logs': 'Logs',
         }
         if action in buttons:
-            self.press(frame, buttons[action], f'the {buttons[action]} button')
+            self.press(on_volumes, label, buttons[action], f'the {buttons[action]} button')
             if action.startswith('remove') or action == 'prune':
                 self.confirm(label)
-            return
-        if action in ('ports', 'open-web'):
+        elif action in ('ports', 'open-web'):
+            # The button is in the container's details: open its row first.
             button = 'View ports' if action == 'ports' else 'Open in browser'
-            if not frame.find(button, left=self.split):
-                self.press(frame, name, f'the row of {name}')
+            if not self.press(on_volumes, label, button, '', tries=2):
+                self.press(on_volumes, label, name, f'the row of {name}')
                 time.sleep(1.5)
-                frame = self.screen.frame(f'{label}-open')
-            self.press(frame, button, f'the {button} button')
-            return
-        if action in ('inspect', 'inspect-failed'):
-            self.press(frame, name, f'the row of {name}')
-            return
-        raise StepFailed(f'The driver has no Desktop click for {action}', 'driver')
+                self.press(on_volumes, f'{label}-open', button, f'the {button} button')
+        elif action in ('inspect', 'inspect-failed'):
+            self.press(on_volumes, label, name, f'the row of {name}')
+        else:
+            raise StepFailed(f'The driver has no Desktop click for {action}', 'driver')
 
     def close(self):
         self.app.kill()
