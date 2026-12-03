@@ -43,16 +43,16 @@ COMMANDS
     "$podbag" save -o "$files/nginx.tar" nginx:alpine
     rm -rf -- "$PODBAG_DATA_DIR" "$PODBAG_CONFIG_DIR" "$PODBAG_RUNTIME_DIR"
     for manager in docker podbag; do
-        sudo unshare --mount --net --pid --fork --mount-proc --kill-child \
+        sudo --preserve-env=PODBAG_SWARM_LEGACY_IPV4_SPI unshare --mount --net --pid --fork --mount-proc --kill-child \
             bash "$0" --inside "$work" "$manager" "$podbag" "$files"
         sudo rm -rf -- "$work/$manager" "$files/$manager"
     done
-    sudo unshare --mount --net --pid --fork --mount-proc --kill-child \
+    sudo --preserve-env=PODBAG_SWARM_LEGACY_IPV4_SPI unshare --mount --net --pid --fork --mount-proc --kill-child \
         bash "$(dirname "$0")/swarm-management.sh" "$work/management" "$podbag" "$files/nginx.tar" "$files/management"
     sudo rm -rf -- "$work/management" "$files/management"
     for mode in plain encrypted podbag-encrypted; do
         mkdir "$work/$mode"
-        sudo unshare --mount --net --pid --fork --mount-proc --kill-child \
+        sudo --preserve-env=PODBAG_SWARM_LEGACY_IPV4_SPI unshare --mount --net --pid --fork --mount-proc --kill-child \
             bash "$(dirname "$0")/swarm-overlay.sh" "$work/$mode" "$podbag" "$files/nginx.tar" "$files/$mode" "$mode"
         sudo rm -rf -- "$work/$mode" "$files/$mode"
     done

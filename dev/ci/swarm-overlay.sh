@@ -124,4 +124,40 @@ ingress_http() { curl --noproxy '*' -fsS --max-time 2 "http://$podbag_addr:18080
 wait_for ingress_http
 echo "Verified a published port on the Podbag worker forwarded HTTP to the task on the other node."
 docker service rm dockerweb podweb >/dev/null
-"$podbag" swarm leave
+if [[ $mode != podbag-encrypted ]]; then
+    "$podbag" swarm leave
+    exit 0
+fi
+
+# A worker stops for good. The Podbag manager marks it down and starts its task on
+# another node. Both nodes are Podbag nodes in this mode.
+manager_node=$(docker info --format '{{.Swarm.NodeID}}')
+worker_node=$(docker node ls -q --filter role=worker)
+task_runs_on() {
+    curl -fsS --unix-socket "$work/docker.sock" -G http://localhost/v1.44/tasks \
+        --data-urlencode 'filters={"service":["survivor"],"desired-state":["running"]}' |
+        jq -e --arg node "$1" 'any(.[]; .NodeID == $node and .Status.State == "running")' >/dev/null
+}
+docker node update --availability drain "$manager_node" >/dev/null
+docker service create --detach=true --no-resolve-image --name survivor nginx:alpine >/dev/null
+wait_for task_runs_on "$worker_node" || { docker service ps --no-trunc survivor >&2; exit 1; }
+docker node update --availability active "$manager_node" >/dev/null
+worker_pid=$(cat "$PODBAG_RUNTIME_DIR/swarmkit/owner.pid")
+[[ $(readlink "/proc/$worker_pid/exe") == *podbag-swarmkit* ]]
+kill -KILL "$worker_pid"
+ip link set pbpeer down
+ip link set pbdata down
+worker_down() { [[ $(docker node inspect "$worker_node" --format '{{.Status.State}}') == down ]]; }
+wait_for worker_down || { docker node ls >&2; exit 1; }
+wait_for task_runs_on "$manager_node" || { docker service ps --no-trunc survivor >&2; exit 1; }
+manager_podbag() {
+    nsenter --net=/run/netns/dockerlab env PODBAG_DATA_DIR="$data/manager" \
+        PODBAG_RUNTIME_DIR="$work/manager-run" PODBAG_CONFIG_DIR="$work/manager-config" "$podbag" "$@"
+}
+replacement=$(manager_podbag ps -q)
+[[ -n $replacement ]]
+manager_podbag exec "$replacement" wget -T 2 -qO- http://127.0.0.1/ | grep -q 'Welcome to nginx'
+docker node rm "$worker_node" >/dev/null
+[[ $(docker node ls -q | wc -l) == 1 ]]
+docker service rm survivor >/dev/null
+echo "The Podbag manager moved the task of a worker that never returned to another node and removed the worker."
