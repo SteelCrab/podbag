@@ -763,10 +763,11 @@ def main():
     try:
         for lesson, _, package in found:
             result = run.course(lesson, package)
-            # A registry's pull limit is the network's: wait and do the course once more.
-            if result['failed'] and result['failed']['source'] == 'environment':
-                time.sleep(90)
-                result = dict(run.course(lesson, package), repeated=True)
+            # A registry's pull limit is the network's, and a missed button is the driver's:
+            # neither says anything about Podbag, so do the course once more.
+            if result['failed'] and result['failed']['source'] in ('environment', 'driver'):
+                time.sleep(90 if result['failed']['source'] == 'environment' else 5)
+                result = dict(run.course(lesson, package), first_attempt=result['failed'])
             results.append(result)
             (folder / 'summary.json').write_text(json.dumps({'track': args.track, 'version': version,
                                                               'courses': results}, indent=1))

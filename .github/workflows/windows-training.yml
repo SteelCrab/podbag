@@ -1,7 +1,7 @@
 name: Windows Training coverage
 on:
   push:
-    branches: ['test/234-driver-trial']
+    branches: ['test/234-driver-trial*']
 permissions:
   contents: read
   actions: read
@@ -10,6 +10,7 @@ concurrency:
   cancel-in-progress: true
 env:
   QA_RUN: ''
+  QA_TAG: ''
   QA_LESSONS: ''
 jobs:
   training:
@@ -29,14 +30,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $run = $env:QA_RUN
-          if (-not $run) {
-            $run = gh run list -R $env:GITHUB_REPOSITORY --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
-          }
           New-Item -ItemType Directory -Force evidence | Out-Null
-          gh run download $run -R $env:GITHUB_REPOSITORY -n podbag-desktop-x86_64-windows -D packaged
-          if ($LASTEXITCODE -ne 0) { throw "Cannot download the Windows installer of CI run $run" }
-          gh run view $run -R $env:GITHUB_REPOSITORY --json databaseId,headSha,url | Tee-Object evidence/build.json
+          if ($env:QA_TAG) {
+            gh release download $env:QA_TAG -R $env:GITHUB_REPOSITORY -p podbag-desktop-x86_64-windows.msi -D packaged
+            if ($LASTEXITCODE -ne 0) { throw "Cannot download the Windows installer of $env:QA_TAG" }
+            gh release view $env:QA_TAG -R $env:GITHUB_REPOSITORY --json tagName,url | Tee-Object evidence/build.json
+          } else {
+            $run = $env:QA_RUN
+            if (-not $run) {
+              $run = gh run list -R $env:GITHUB_REPOSITORY --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+            }
+            gh run download $run -R $env:GITHUB_REPOSITORY -n podbag-desktop-x86_64-windows -D packaged
+            if ($LASTEXITCODE -ne 0) { throw "Cannot download the Windows installer of CI run $run" }
+            gh run view $run -R $env:GITHUB_REPOSITORY --json databaseId,headSha,url | Tee-Object evidence/build.json
+          }
           $msi = (Resolve-Path packaged/podbag-desktop-x86_64-windows.msi).Path
           $install = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
           if ($install.ExitCode -notin @(0, 3010)) { throw "MSI exit $($install.ExitCode)" }

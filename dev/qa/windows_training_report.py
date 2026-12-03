@@ -82,7 +82,18 @@ def main():
                            f'{total["failed"]} | {total["advertised"] - exercised} |')
     version = next(iter(runs.values()))['version']
     split = ', '.join(f'{count} {source}' for source, count in sorted(causes.items())) or 'none'
-    text = '\n'.join([f'Build under test: `{version}`.', '', *summary, '', f'Failed checks by cause: {split}.', '', *lines, ''])
+    notes = [f'Failed checks by cause: {split}.']
+    # The same Docker step before the Docker CLI was copied into the WSL distribution.
+    stock = folder / 'stock' / 'summary.json'
+    if stock.is_file():
+        for course in json.loads(stock.read_text())['courses']:
+            failed = course['failed']
+            if failed:
+                notes.append(f'Without a Docker CLI in the Podbag distribution, {course["lesson"]} stops at step '
+                             f'{failed["index"]} `{failed["key"]}`: {failed["reason"]}')
+    build = folder / 'build.json'
+    source = f' from {json.loads(build.read_text())["url"]}' if build.is_file() else ''
+    text = '\n'.join([f'Build under test: `{version}`{source}.', '', *summary, '', *notes, '', *lines, ''])
     (folder / 'coverage.md').write_text(text, encoding='utf-8')
     (folder / 'coverage.json').write_text(json.dumps(
         {'version': version, 'totals': totals, 'causes': causes, 'lessons': lessons}, indent=1))
