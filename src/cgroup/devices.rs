@@ -17,6 +17,8 @@ const BPF_CGROUP_DEVICE: u32 = 6;
 /// Groups below may add programs of their own; every one must allow an access.
 const BPF_F_ALLOW_MULTI: u32 = 2;
 
+/// Both types (a rule's `a`): no access carries this type.
+const ANY: i32 = 0;
 const BLOCK: i32 = 1;
 const CHAR: i32 = 2;
 const MKNOD: i32 = 1;
@@ -32,22 +34,43 @@ impl Rule {
     /// A rule for one device node: a block or character device, and the access it allows
     /// as `r`, `w` and `m` (make the node).
     pub fn device(block: bool, major: u32, minor: u32, access: &str) -> Rule {
-        let mut allowed = 0;
-        for c in access.chars() {
-            allowed |= match c {
-                'r' => READ,
-                'w' => WRITE,
-                'm' => MKNOD,
-                _ => 0,
-            };
-        }
         Rule(
             if block { BLOCK } else { CHAR },
             Some(major as i32),
             Some(minor as i32),
-            allowed,
+            access_bits(access),
         )
     }
+}
+
+impl From<&crate::spec::DeviceRule> for Rule {
+    /// A rule the user wrote (`--device-cgroup-rule`): a type or both, and numbers or any.
+    fn from(rule: &crate::spec::DeviceRule) -> Rule {
+        let kind = match rule.kind {
+            'b' => BLOCK,
+            'c' => CHAR,
+            _ => ANY,
+        };
+        let number = |n: Option<u32>| n.map(|n| n as i32);
+        Rule(
+            kind,
+            number(rule.major),
+            number(rule.minor),
+            access_bits(&rule.access),
+        )
+    }
+}
+
+/// `r`, `w` and `m` as the bits of an access.
+fn access_bits(access: &str) -> i32 {
+    access.chars().fold(0, |bits, c| {
+        bits | match c {
+            'r' => READ,
+            'w' => WRITE,
+            'm' => MKNOD,
+            _ => 0,
+        }
+    })
 }
 
 impl Rule {
@@ -135,7 +158,10 @@ fn program(extra: &[Rule]) -> Vec<Insn> {
         insn(LDX_W, 5, 1, 8, 0),        // r5 = minor
     ];
     for &Rule(kind, major, minor, access) in RULES.iter().chain(extra) {
-        let mut block = vec![insn(JNE_K, 2, 0, 0, kind)];
+        let mut block = Vec::new();
+        if kind != ANY {
+            block.push(insn(JNE_K, 2, 0, 0, kind));
+        }
         if access != ALL {
             // Allowed when every access asked for is in the rule's.
             block.push(insn(MOV32_X, 1, 3, 0, 0));
@@ -199,10 +225,14 @@ fn prog_name() -> [u8; 16] {
     name
 }
 
-/// The rules for the devices a container was given, from their host nodes as they are now.
-pub fn device_rules(devices: &[crate::spec::Device]) -> crate::Result<Vec<Rule>> {
+/// The rules for the devices a container was given, from their host nodes as they are now,
+/// then the rules the user wrote.
+pub fn device_rules(
+    devices: &[crate::spec::Device],
+    written: &[crate::spec::DeviceRule],
+) -> crate::Result<Vec<Rule>> {
     use rustix::fs::FileType;
-    devices
+    let mapped = devices
         .iter()
         .map(|d| {
             let bad = |why: String| {
@@ -226,7 +256,11 @@ pub fn device_rules(devices: &[crate::spec::Device]) -> crate::Result<Vec<Rule>>
                 &d.access,
             ))
         })
-        .collect()
+        .collect::<crate::Result<Vec<Rule>>>()?;
+    Ok(mapped
+        .into_iter()
+        .chain(written.iter().map(Rule::from))
+        .collect())
 }
 
 /// Attach the device rules to the cgroup open at `group`. They hold for every process
@@ -385,6 +419,35 @@ mod tests {
         assert_eq!(
             Rule::device(false, 1, 2, "mrw"),
             Rule(CHAR, Some(1), Some(2), ALL)
+        );
+    }
+
+    #[test]
+    fn written_rules_open_devices_by_type_and_number() {
+        let rule = |text: &str| Rule::from(&text.parse::<crate::spec::DeviceRule>().unwrap());
+        // Every USB device, as a character device.
+        let usb = [rule("c 189:* rw")];
+        assert!(allows_with(&usb, CHAR, 189, 0, READ | WRITE));
+        assert!(allows_with(&usb, CHAR, 189, 131, READ));
+        assert!(!allows_with(&usb, BLOCK, 189, 0, READ), "another type");
+        assert!(!allows_with(&usb, CHAR, 188, 0, READ), "another major");
+        // One minor of any major, read only.
+        let minor = [rule("b *:7 r")];
+        assert!(allows_with(&minor, BLOCK, 8, 7, READ));
+        assert!(!allows_with(&minor, BLOCK, 8, 7, WRITE));
+        assert!(!allows_with(&minor, BLOCK, 8, 6, READ));
+        // `a` is both types.
+        let both = [rule("a 42:* rwm")];
+        assert!(allows_with(&both, CHAR, 42, 1, ALL));
+        assert!(allows_with(&both, BLOCK, 42, 9, READ));
+        assert!(!allows_with(&both, BLOCK, 43, 9, READ));
+        assert!(
+            !allows_with(&both, BLOCK, 253, 0, READ),
+            "the host's disk stays closed"
+        );
+        assert_eq!(
+            rule("a *:* rwm").oci(),
+            serde_json::json!({"allow": true, "type": "a", "access": "rwm"})
         );
     }
 }

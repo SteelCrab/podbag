@@ -315,6 +315,18 @@ fn map_create_with(
             )?);
         }
     }
+    if !host["DeviceCgroupRules"].is_null() {
+        let rules = Vec::<String>::deserialize(&host["DeviceCgroupRules"]).map_err(|e| {
+            invalid(
+                "invalid DeviceCgroupRules",
+                &e.to_string(),
+                "pass a list of rules such as \"c 189:* rmw\"",
+            )
+        })?;
+        for rule in rules {
+            c = c.device_rule(rule.parse()?);
+        }
+    }
     if !host["DeviceRequests"].is_null() {
         let requests =
             Vec::<crate::gpu::Request>::deserialize(&host["DeviceRequests"]).map_err(|e| {
@@ -418,12 +430,6 @@ fn refuse_unsupported(host: &Value) -> Result<()> {
         ))
     };
     let listed = |key: &str| host[key].as_array().is_some_and(|a| !a.is_empty());
-    if listed("DeviceCgroupRules") {
-        return refuse(
-            "custom device cgroup rules",
-            "use --device with a host device path",
-        );
-    }
     for key in ["PidMode", "IpcMode", "UTSMode", "UsernsMode"] {
         let mode = host[key].as_str().unwrap_or("");
         if mode == "host" || mode.starts_with("container:") {
@@ -1139,6 +1145,7 @@ mod tests {
                 "CapDrop": ["MKNOD"],
                 "ReadonlyRootfs": true,
                 "Devices": [{"PathOnHost": "/dev/zero", "PathInContainer": "/dev/podbag-zero", "CgroupPermissions": "r"}],
+                "DeviceCgroupRules": ["c 189:* rmw", "b 8:0 r"],
                 "SecurityOpt": ["no-new-privileges:true", "seccomp=unconfined"],
                 "AutoRemove": true,
                 "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
@@ -1160,6 +1167,7 @@ mod tests {
             f["devices"],
             json!([{"host": "/dev/zero", "container": "/dev/podbag-zero", "access": "r"}])
         );
+        assert_eq!(f["device_rules"], json!(["c 189:* rmw", "b 8:0 r"]));
         assert_eq!(f["tty"], true);
         assert_eq!(f["interactive"], true);
         assert_eq!(f["name"], "web");
@@ -1313,6 +1321,14 @@ mod tests {
         let cases = [
             (
                 json!({"Devices": [{"PathOnHost": "dev/fuse", "PathInContainer": "/dev/fuse", "CgroupPermissions": "rwm"}]}),
+                ErrorKind::InvalidInput,
+            ),
+            (
+                json!({"DeviceCgroupRules": ["c 189 rmw"]}),
+                ErrorKind::InvalidInput,
+            ),
+            (
+                json!({"DeviceCgroupRules": [{"type": "c"}]}),
                 ErrorKind::InvalidInput,
             ),
             (json!({"Binds": ["rel/path:/x"]}), ErrorKind::InvalidInput),

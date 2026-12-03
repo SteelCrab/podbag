@@ -114,6 +114,9 @@ pub struct ContainerSpec {
     /// Device nodes of the host the container may use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<Device>,
+    /// Devices the container may use by type and number, beyond the mapped ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_rules: Vec<DeviceRule>,
     /// GPU selections to resolve on the host when the container starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_requests: Vec<crate::gpu::Request>,
@@ -270,6 +273,98 @@ fn device_error(why: &str) -> Error {
         why,
         "use HOST[:CONTAINER][:rwm], for example /dev/fuse:/dev/fuse:rw",
     )
+}
+
+/// Devices a container may use, by type and number, as Docker's `--device-cgroup-rule`
+/// writes them: `c 189:* rmw`. No node is made in `/dev`: the container makes its own,
+/// or gets one later (a USB device plugged in while it runs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct DeviceRule {
+    /// `c` for character devices, `b` for block devices, `a` for both.
+    pub kind: char,
+    /// None: any number (`*`).
+    pub major: Option<u32>,
+    pub minor: Option<u32>,
+    /// What the container may do: `r`, `w` and `m` (make the node).
+    pub access: String,
+}
+
+impl std::str::FromStr for DeviceRule {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let invalid = |why: &str| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid device cgroup rule {s:?}"),
+                why,
+                "use 'TYPE MAJOR:MINOR ACCESS', for example 'c 189:* rmw'",
+            )
+        };
+        let number = |text: &str| match text {
+            "*" => Ok(None),
+            digits if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) => digits
+                .parse::<u32>()
+                .ok()
+                .filter(|n| i32::try_from(*n).is_ok())
+                .map(Some)
+                .ok_or_else(|| invalid("a device number is too large")),
+            _ => Err(invalid("a device number is digits or *")),
+        };
+        let mut parts = s.split(' ');
+        let (Some(kind), Some(numbers), Some(access), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid("expected a type, the numbers and the access"));
+        };
+        let kind = match kind {
+            "a" => 'a',
+            "b" => 'b',
+            "c" => 'c',
+            _ => return Err(invalid("the type is a, b or c")),
+        };
+        let (major, minor) = numbers
+            .split_once(':')
+            .ok_or_else(|| invalid("write the numbers as MAJOR:MINOR"))?;
+        if !device_access(access) || access.len() > 3 {
+            return Err(invalid("access must contain one or more of r, w and m"));
+        }
+        Ok(Self {
+            kind,
+            major: number(major)?,
+            minor: number(minor)?,
+            access: access.into(),
+        })
+    }
+}
+
+impl TryFrom<String> for DeviceRule {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl std::fmt::Display for DeviceRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let number = |n: Option<u32>| n.map_or("*".to_string(), |n| n.to_string());
+        write!(
+            f,
+            "{} {}:{} {}",
+            self.kind,
+            number(self.major),
+            number(self.minor),
+            self.access
+        )
+    }
+}
+
+impl From<DeviceRule> for String {
+    fn from(rule: DeviceRule) -> String {
+        rule.to_string()
+    }
 }
 
 /// A further network of a container (`--network` given again; an entry of Docker's
@@ -720,6 +815,7 @@ pub(crate) fn spec_fixture() -> ContainerSpec {
         fixed_addresses: Default::default(),
         namespaces: Default::default(),
         devices: Vec::new(),
+        device_rules: Vec::new(),
         gpu_requests: Vec::new(),
         log_config: Default::default(),
         cri_log: None,
@@ -732,6 +828,47 @@ pub(crate) fn spec_fixture() -> ContainerSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_rules_read_and_print_as_docker_writes_them() {
+        let rule: DeviceRule = "c 189:* rmw".parse().unwrap();
+        assert_eq!(
+            rule,
+            DeviceRule {
+                kind: 'c',
+                major: Some(189),
+                minor: None,
+                access: "rmw".into(),
+            }
+        );
+        for text in ["c 189:* rmw", "b 8:0 r", "a *:* m", "c *:7 wr"] {
+            let rule: DeviceRule = text.parse().unwrap();
+            assert_eq!(rule.to_string(), text);
+            // A container's record holds the rule as that text.
+            let json = serde_json::to_value(&rule).unwrap();
+            assert_eq!(json, serde_json::json!(text));
+            assert_eq!(serde_json::from_value::<DeviceRule>(json).unwrap(), rule);
+        }
+        for text in [
+            "",
+            "c",
+            "c 189 rmw",
+            "c 189:* ",
+            "d 1:1 r",
+            "c 1:1 x",
+            "c 1:1 rwmr",
+            "c -1:1 r",
+            "c 1:+1 r",
+            "c 99999999999:1 r",
+            "c 1:1 r extra",
+            "c  1:1 r",
+            "char 1:1 r",
+        ] {
+            let error = text.parse::<DeviceRule>().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidInput, "{text:?}");
+        }
+        assert!(serde_json::from_str::<DeviceRule>(r#""c 1 r""#).is_err());
+    }
 
     #[test]
     fn security_without_profile_fields_reads_as_before() {

@@ -100,6 +100,9 @@ fn build(args: RunArgs) -> podbag::Result<Container> {
     for device in args.devices {
         c = c.device(device);
     }
+    for rule in args.device_cgroup_rules {
+        c = c.device_rule(rule);
+    }
     for request in args.gpus {
         c = c.gpus(request);
     }

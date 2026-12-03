@@ -395,6 +395,7 @@ fn host_config(f: &Facts) -> Value {
         "SecurityOpt": security_opt,
         "ReadonlyRootfs": f.spec.security.read_only_rootfs,
         "Devices": devices,
+        "DeviceCgroupRules": f.spec.device_rules,
         "DeviceRequests": f.spec.gpu_requests,
         "PublishAllPorts": false,
         "Init": null,

@@ -49,6 +49,8 @@ pub struct Container {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     devices: Vec<crate::spec::Device>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    device_rules: Vec<crate::spec::DeviceRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     gpu_requests: Vec<crate::gpu::Request>,
     #[serde(default)]
     network: Option<crate::network::NetworkMode>,
@@ -160,6 +162,7 @@ impl Container {
             security: crate::spec::Security::default(),
             mounts: Vec::new(),
             devices: Vec::new(),
+            device_rules: Vec::new(),
             gpu_requests: Vec::new(),
             swarm_netns: None,
             network: None,
@@ -347,6 +350,12 @@ impl Container {
     /// Make a host device available inside a root-mode container.
     pub fn device(mut self, device: crate::spec::Device) -> Container {
         self.devices.push(device);
+        self
+    }
+
+    /// Let a root-mode container use devices by type and number (`c 189:* rmw`).
+    pub fn device_rule(mut self, rule: crate::spec::DeviceRule) -> Container {
+        self.device_rules.push(rule);
         self
     }
 
@@ -1063,17 +1072,18 @@ mod linux_launch {
         let limits = c.limits()?;
         // SAFETY: geteuid has no preconditions.
         let rootless = unsafe { libc::geteuid() } != 0;
-        let uses_devices = !c.devices.is_empty() || !c.gpu_requests.is_empty();
+        let uses_devices =
+            !c.devices.is_empty() || !c.device_rules.is_empty() || !c.gpu_requests.is_empty();
         if rootless && uses_devices {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "cannot map a host device",
-                "device mappings require root on the Linux host",
-                "run podbag as root, or omit the device mapping",
+                "device mappings and device cgroup rules require root on the Linux host",
+                "run podbag as root, or omit the device mapping and the device cgroup rule",
             ));
         }
         crate::gpu::setup(&c.gpu_requests)?;
-        crate::cgroup::device_rules(&c.devices)?;
+        crate::cgroup::device_rules(&c.devices, &c.device_rules)?;
         let (placement, warning) = crate::cgroup::choose_placement(rootless, &limits)?;
         if uses_devices
             && !c.security.privileged
@@ -1257,6 +1267,7 @@ mod linux_launch {
                     fixed_addresses: c.fixed_addresses.clone(),
                     namespaces: namespaces.clone(),
                     devices: c.devices,
+                    device_rules: c.device_rules,
                     gpu_requests: c.gpu_requests,
                     log_config: c.log_config.clone(),
                     cri_log: None,
@@ -1306,6 +1317,7 @@ mod linux_launch {
                         fixed_addresses: c.fixed_addresses.clone(),
                         namespaces: namespaces.clone(),
                         devices: c.devices,
+                        device_rules: c.device_rules,
                         gpu_requests: c.gpu_requests,
                         log_config: c.log_config.clone(),
                         cri_log: None,

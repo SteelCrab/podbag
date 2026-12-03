@@ -304,7 +304,7 @@ pub fn resources(spec: &ContainerSpec, swap: bool) -> Result<Value> {
     } else {
         std::iter::once(json!({"allow": false, "access": "rwm"}))
             .chain(
-                crate::cgroup::device_rules(&spec.devices)?
+                crate::cgroup::device_rules(&spec.devices, &spec.device_rules)?
                     .iter()
                     .map(|r| r.oci()),
             )

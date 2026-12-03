@@ -202,6 +202,47 @@ fn docker_device_mapping_persists_and_exposes_the_requested_node() {
 }
 
 #[test]
+fn docker_device_cgroup_rules_persist_and_open_the_named_devices() {
+    // No driver has character major 300: an allowed open says "No such device", a
+    // refused one "Operation not permitted".
+    let s = setup();
+    let args = [
+        "create",
+        "--device-cgroup-rule",
+        "c 300:* rwm",
+        &s.image,
+        "sh",
+        "-c",
+        "[ -e /n ] || mknod /n c 300 7; cat /n",
+    ];
+    if !root_mode() {
+        let out = s.docker(&args);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains("require root"), "{}", stderr(&out));
+        return;
+    }
+    let id = s.ok(&args);
+    let id = id.trim();
+    assert_eq!(
+        s.ok(&[
+            "inspect",
+            "--format",
+            "{{json .HostConfig.DeviceCgroupRules}}",
+            id
+        ])
+        .trim(),
+        r#"["c 300:* rwm"]"#,
+    );
+    // Twice: the rule is in the container's record, not only in the first start.
+    for _ in 0..2 {
+        let out = s.docker(&["start", "-a", id]);
+        assert!(stderr(&out).contains("No such device"), "{out:?}");
+    }
+    let out = s.docker(&["create", "--device-cgroup-rule", "x 1:1 r", &s.image]);
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[test]
 fn docker_run_rm_prints_output_and_exit_code() {
     let s = unpulled();
     let out = s.docker(&[

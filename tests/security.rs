@@ -445,6 +445,59 @@ fn host_devices_stay_closed() {
     assert_eq!(ok(&usual), "4");
 }
 
+#[test]
+fn a_device_cgroup_rule_opens_the_devices_it_names() {
+    // No driver has character major 300. Opening such a node says "No such device" when
+    // the rules allow the open, and "Operation not permitted" when they refuse it. The
+    // node goes in the image's overlay, as above.
+    let reg = common::registry::FakeRegistry::start(false);
+    reg.push(
+        "img",
+        "v1",
+        &common::registry::TestImage {
+            layers: vec![common::registry::alpine_layer()],
+            config: serde_json::json!({"Env": ["PATH=/usr/sbin:/usr/bin:/sbin:/bin"]}),
+        },
+    );
+    let image = format!("{}/img:v1", reg.host);
+    let sb = Sandbox::new();
+    ok(&sb.podbag().args(["pull", &image]).output().unwrap());
+    let run = |options: &[&str], script: &str| {
+        sb.podbag()
+            .args(["run", "--rm"])
+            .args(options)
+            .args([&image, "sh", "-c", script])
+            .output()
+            .unwrap()
+    };
+    let read = "mknod /n c 300 7 && cat /n";
+    let rule = ["--device-cgroup-rule", "c 300:* r"];
+    if !root_mode() {
+        let out = run(&rule, read);
+        assert_eq!(out.status.code(), Some(125), "{}", stderr(&out));
+        assert!(stderr(&out).contains("require root"), "{}", stderr(&out));
+        return;
+    }
+    let closed = run(&[], read);
+    assert!(stderr(&closed).contains("not permitted"), "{closed:?}");
+    let open = run(&rule, read);
+    assert!(stderr(&open).contains("No such device"), "{open:?}");
+    // The rule gives what it says: this type, this major, this access.
+    let write = run(&rule, "mknod /n c 300 7 && echo x > /n");
+    assert!(stderr(&write).contains("not permitted"), "{write:?}");
+    let other = run(&["--device-cgroup-rule", "c 301:* rwm"], read);
+    assert!(stderr(&other).contains("not permitted"), "{other:?}");
+    let block = run(&["--device-cgroup-rule", "b 300:* rwm"], read);
+    assert!(stderr(&block).contains("not permitted"), "{block:?}");
+    let out = run(&["--device-cgroup-rule", "c 300 rwm"], "true");
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stderr(&out).contains("invalid device cgroup rule"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// The cgroup directory of a running container, from `inspect`.
 fn cgroup_of(sb: &Sandbox, name: &str) -> String {
     let text = ok(&sb.podbag().args(["inspect", name]).output().unwrap());

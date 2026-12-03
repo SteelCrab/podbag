@@ -438,7 +438,7 @@ pub(super) fn run(
         }
         devices.extend(nvidia.devices.iter().cloned());
     }
-    let device_rules = match crate::cgroup::device_rules(&devices) {
+    let device_rules = match crate::cgroup::device_rules(&devices, &spec.device_rules) {
         Ok(rules) => rules,
         Err(e) => return failed(status, e),
     };
