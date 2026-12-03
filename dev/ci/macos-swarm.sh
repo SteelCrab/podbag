@@ -19,29 +19,43 @@ else
 fi
 "$podbag" swarm init >/dev/null
 "$podbag" service create --name web --replicas 1 nginx:alpine
+wait_http() {
+    local url=$1
+    shift
+    # The container shell expands the probe variables.
+    # shellcheck disable=SC2016
+    "$podbag" "$@" sh -ec '
+        for attempt in $(seq 1 20); do
+            if page=$(wget -qO- -T 3 "$1") && printf "%s\n" "$page" | grep -Fq "Welcome to nginx"; then
+                exit 0
+            fi
+            sleep 1
+        done
+        echo "Nginx did not serve its welcome page at $1" >&2
+        exit 1
+    ' sh "$url"
+    echo "Nginx served HTTP at $url"
+}
 check_web() {
     local ids count=0
     ids=$("$podbag" ps -q)
     for id in $ids; do
-        "$podbag" exec "$id" sh -ec 'for n in 1 2 3 4 5; do
-            if wget -qO- http://127.0.0.1/ | grep -q "Welcome to nginx"; then exit 0; fi
-            sleep 1
-        done; exit 1'
+        wait_http http://127.0.0.1/ exec "$id"
         count=$((count+1))
     done
     [[ $count == "$1" ]]
-    echo "The macOS guest has $count running Nginx replicas serving HTTP."
+    echo "Running Nginx replicas serving HTTP in the macOS guest: $count"
 }
 check_web 1
 "$podbag" service scale web=3
 check_web 3
 "$podbag" network create -d overlay --attachable app >/dev/null
 "$podbag" run -d --network app -p 18081:80 --name frontend nginx:alpine >/dev/null
-"$podbag" run --rm --network host nginx:alpine wget -qO- -T 5 http://127.0.0.1:18081/ | grep -q "Welcome to nginx"
-"$podbag" run --rm --network app nginx:alpine wget -qO- -T 5 http://frontend/ | grep -q "Welcome to nginx"
+wait_http http://127.0.0.1:18081/ run --rm --network host nginx:alpine
+wait_http http://frontend/ run --rm --network app nginx:alpine
 "$podbag" service create --name vip-test --network app --publish published=18080,target=80 nginx:alpine >/dev/null
-"$podbag" run --rm --network app nginx:alpine wget -qO- -T 5 http://vip-test/ | grep -q "Welcome to nginx"
-"$podbag" run --rm --network host nginx:alpine wget -qO- -T 5 http://127.0.0.1:18080/ | grep -q "Welcome to nginx"
+wait_http http://vip-test/ run --rm --network app nginx:alpine
+wait_http http://127.0.0.1:18080/ run --rm --network host nginx:alpine
 "$podbag" service rm vip-test >/dev/null
 "$podbag" rm -f frontend >/dev/null
 "$podbag" network rm app >/dev/null
