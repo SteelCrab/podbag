@@ -451,7 +451,7 @@ esac
             assert json.loads((root / "ui.json").read_text())["engine"] == "podbag"
             tui_tools.local_settings(root, setting, wait, enter, keys)
             keys("2", "M")
-            wait("demo:stable")
+            wait("Space ✓")
             click("demo:first")
             click("demo:stable")
             click("Enter ↵")
