@@ -2125,14 +2125,7 @@ A rootless node can run services on one host. Cross-host service networks and
 the ingress routing mesh require rootful Linux nodes. For example, publishing
 `18080:80` on a service makes port 18080 available on a worker even when
 the task runs on the other node. Podbag nodes support separate control and data
-addresses. For encrypted mixed overlays, use a Docker Engine with the IPv4
-IPsec fix, such as 29.4.2. Set the Docker node's data address to its control
-address. The Podbag node can advertise a separate data address.
-
-Docker Engine 29.1.3 uses the older four-byte IPv4 calculation. When using
-encrypted overlays with this release, set `PODBAG_SWARM_LEGACY_IPV4_SPI=1`
-in the environment of each Podbag node before starting it. All peers on the
-encrypted network must use the same calculation.
+addresses.
 
 Podbag mounts Swarm secrets and configs read-only from tmpfs. A rootless worker
 maps file owners through its configured subordinate UID and GID ranges.
@@ -2160,6 +2153,10 @@ On a rootful node, create an attachable overlay for standalone containers.
 Use `podbag network connect` and `podbag network disconnect` to change a
 standalone container's attachments. A stopped container receives its configured
 endpoints when it starts. Service-only overlays reject manual attachments.
+A container created with `--network <overlay>` keeps that network until it is
+removed.
+When a bridge network and an overlay have the same name, `network rm` needs
+the network ID.
 
 ```sh
 podbag network create --driver overlay --attachable app
@@ -2191,6 +2188,43 @@ namespaces on Linux. It checks both manager and worker pairings. It also pauses
 the leader in a three-manager cluster, checks that the other managers can
 commit a change, and verifies that the returning manager receives that change.
 The host needs sudo, dockerd, the Docker CLI, curl and jq.
+
+### Docker Engine nodes in the same Swarm
+
+Podbag nodes and Docker Engine nodes use the same SwarmKit protocol. Each one
+can be a manager or a worker of a cluster that the other one created.
+
+- Join with the token and address that the manager prints: `podbag swarm join`
+  on a Podbag node, `docker swarm join` on a Docker node.
+- A manager of either kind schedules tasks on both kinds of worker. Raft copies
+  the cluster state to every manager.
+- Plain overlays and the ingress routing mesh work between the two kinds of
+  node. The data path port must be the same on every node.
+- For encrypted mixed overlays, use a Docker Engine with the IPv4 IPsec fix,
+  such as 29.4.2. Set the Docker node's data address to its control address.
+  The Podbag node can advertise a separate data address.
+- Docker Engine 29.1.3 uses the older four-byte IPv4 calculation. When using
+  encrypted overlays with this release, set `PODBAG_SWARM_LEGACY_IPV4_SPI=1`
+  in the environment of each Podbag node before starting it. All peers on the
+  encrypted network must use the same calculation.
+
+### When a node stops
+
+- **A manager.** A cluster with three managers continues when one stops: the
+  other two elect a leader. The returning manager receives the missed changes.
+  With one or two managers, a stopped manager stops all changes. When most
+  managers are lost for good, run `podbag swarm init --force-new-cluster` on a
+  remaining manager. It keeps the services and makes a one-manager cluster.
+- **A worker.** The manager marks a worker `down` about 15 seconds after its
+  last heartbeat. It then starts the worker's tasks on other nodes that meet the
+  service's constraints. `podbag node ls` shows the state.
+- **A worker that never returns.** Remove it with `podbag node rm <node>`.
+  The manager releases its tasks and overlay addresses.
+- **A worker that lost only its connection.** Its containers continue to run
+  until it connects again. Then it removes the tasks that the manager replaced.
+  For a short time, a service can have more running containers than replicas.
+  A worker removed with `node rm` cannot connect again: run
+  `podbag swarm leave` on it, which removes its tasks, and join it again.
 
 ### Existing file-backed manager and Docker API
 
@@ -2287,6 +2321,10 @@ docker service scale jobs=6
 
 ### How it runs without a daemon
 
+These three sections describe the file-backed manager. A node of a mixed Swarm
+(`podbag swarm init`) uses SwarmKit's own state, overlay networks with DNS, and
+secrets and configs on tmpfs, as [Manage a mixed Swarm](#manage-a-mixed-swarm) says.
+
 - Each task is an ordinary podbag container, named `<service>.<slot>.<task id>`, with
   Docker's swarm labels. `podbag ps` and `docker ps` show them.
 - A task restarts by the service's restart policy (`any`, `on-failure`, `none`), like any
@@ -2303,7 +2341,8 @@ docker service scale jobs=6
 
 ### Networks and ports
 
-- An `overlay` network is a podbag bridge network with the same name. The `ingress`
+- With the file-backed manager, an `overlay` network is a podbag bridge network with
+  the same name. The `ingress`
   network is one too. Tasks of a service without networks join `ingress`.
 - **As root**, a published port reaches every task: nftables rules send each new
   connection to a random task. It works from other hosts and from this host.
@@ -2317,7 +2356,7 @@ docker service scale jobs=6
 
 ### Secrets and configs
 
-- They are files under the data folder, readable only by their owner (`0600`; owned by
+- With the file-backed manager, they are files under the data folder, readable only by their owner (`0600`; owned by
   root as root). The API never returns a secret's data.
 - A task gets each one as a read-only file: secrets at `/run/secrets/<name>`, configs at
   their target. The mode, user and group come from the service (default `0444`, root).
