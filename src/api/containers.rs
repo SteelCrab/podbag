@@ -228,7 +228,7 @@ pub(super) fn shape(
     let dir = ctx.dirs.container_dir(&info.id);
     let volumes = ctx.dirs.data.join("volumes");
     let image = docker_image_name(&info.image);
-    let mut value = f(&Facts {
+    let value = f(&Facts {
         spec,
         state: &info.state,
         image: &image,
@@ -241,7 +241,11 @@ pub(super) fn shape(
         health: info.health.as_ref(),
     });
     #[cfg(target_os = "linux")]
-    add_overlay_networks(&ctx.dirs, &info.id, &mut value);
+    let value = {
+        let mut value = value;
+        add_overlay_networks(&ctx.dirs, &info.id, &mut value);
+        value
+    };
     value
 }
 
