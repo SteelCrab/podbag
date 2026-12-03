@@ -1,17 +1,33 @@
 name: Windows Training coverage
 on:
-  push:
-    branches: ['test/234-driver-trial*']
+  workflow_dispatch:
+    inputs:
+      run:
+        description: CI run whose Windows installer is tested (empty for the newest successful run on main)
+        required: false
+      tag:
+        description: Release tag whose Windows installer is tested, in place of a CI run
+        required: false
+      lessons:
+        description: Course ids, separated by commas (empty for every course)
+        required: false
+  pull_request:
+    paths:
+      - .github/workflows/windows-training.yml
+      - dev/qa/windows_training.py
+      - dev/qa/windows_training_report.py
+      - dev/qa/windows-screen.ps1
+      - dev/qa/windows-training-known.json
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: windows-training-${{ github.ref }}
+  group: windows-training-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 env:
-  QA_RUN: ''
-  QA_TAG: ''
-  QA_LESSONS: ''
+  QA_RUN: ${{ inputs.run }}
+  QA_TAG: ${{ inputs.tag }}
+  QA_LESSONS: ${{ inputs.lessons }}
 jobs:
   training:
     name: Training through the ${{ matrix.track }}

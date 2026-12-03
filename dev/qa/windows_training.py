@@ -1,12 +1,18 @@
 """Do every Podbag Training course on Windows, step by step, in one of its three interfaces.
 
     python dev/qa/windows_training.py --track cli|tui|desktop --evidence DIR [--lessons a,b]
+    python dev/qa/windows_training.py --install-docker-cli
 
 The installed podbag.exe starts each course in its WSL2 distribution. The driver types the
 step's command in the training shell, presses the TUI's keys, or clicks Podbag Desktop's
 buttons (found with Windows OCR). After each input it asks the practice engine for the
 course's current step, as Desktop does: a step passes when the course moved to the next one.
-Every step is a line of DIR/steps.jsonl; DIR/summary.json has each course's first failure.
+Every step is a line of DIR/TRACK/steps.jsonl; DIR/TRACK/summary.json has each course's
+first failure. dev/qa/windows_training_report.py joins the tracks.
+
+It needs Windows with WSL2, the installed Podbag Desktop package, and Python with pywinpty
+and pyte. The courses' `docker` steps need a Docker CLI in Podbag's distribution:
+--install-docker-cli copies one there.
 """
 
 import argparse
@@ -557,7 +563,7 @@ class Run:
         self.steps.write(json.dumps(fields) + '\n')
         self.steps.flush()
 
-    def advance(self, terminal, key, expected, seconds):
+    def advance(self, terminal, expected, seconds):
         """Wait until the course is at step EXPECTED; the snapshot."""
         end = time.monotonic() + seconds
         while True:
@@ -660,13 +666,13 @@ class Run:
                         if 'command' in entry['input']:
                             # The command checked its step before the prompt came back.
                             try:
-                                after = self.advance(terminal, step['key'], keys[index + 1], 8)
+                                after = self.advance(terminal, keys[index + 1], 8)
                             except StepFailed as error:
                                 last = ' / '.join(line.strip() for line in printed.splitlines()[1:] if line.strip())
                                 raise StepFailed(f'{error}. The command printed: {last[-300:]}') from error
                         else:
                             slow = 420 if entry['input']['action'] == 'pull' else 150
-                            after = self.advance(terminal, step['key'], keys[index + 1], slow)
+                            after = self.advance(terminal, keys[index + 1], slow)
                         entry['state'] = [before, state_of(after, step['check'].get('name'))]
                         if 'action' in entry['input']:
                             self.after_ui(terminal, step)
