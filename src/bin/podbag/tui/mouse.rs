@@ -39,6 +39,7 @@ pub fn hint_key(hint: &str) -> Option<KeyEvent> {
         "Tab" => KeyCode::Tab,
         "F2" => KeyCode::F(2),
         "F3" => KeyCode::F(3),
+        "F9" => KeyCode::F(9),
         _ => {
             let mut chars = hint.chars();
             match (chars.next(), chars.next()) {
@@ -197,6 +198,57 @@ mod tests {
         let s = screen(&mut app, 80, 24);
         click(&mut app, find(&s, "4 Networks"), Instant::now());
         assert_eq!(app.tab, Kind::Networks);
+    }
+
+    #[test]
+    fn wide_cards_and_page_shortcuts_use_the_visible_hit_areas() {
+        let mut app = sample();
+        screen(&mut app, 128, 31);
+        let card = app
+            .areas
+            .tabs
+            .iter()
+            .find(|(_, k)| *k == Kind::Images)
+            .unwrap()
+            .0;
+        click(
+            &mut app,
+            (card.right() - 1, card.bottom() - 1),
+            Instant::now(),
+        );
+        assert_eq!(app.tab, Kind::Images);
+        let shown = screen(&mut app, 128, 31);
+        let rows = app.areas.rows.unwrap().0;
+        let (x, _) = find(&shown, "sha256:");
+        assert!(x >= rows.right(), "the inspector belongs beside the table");
+        assert_eq!(
+            click(&mut app, find(&shown, "F7 Migrate"), Instant::now()),
+            Effect::Page(super::super::dashboard::Page::Migration)
+        );
+        screen(&mut app, 40, 10);
+        assert!(app.areas.pages.is_empty());
+        assert!(app.areas.tabs.iter().all(|(rect, _)| rect.right() <= 40));
+    }
+
+    #[test]
+    fn sleeping_vm_hides_stale_objects_and_links_to_settings() {
+        let mut app = sample();
+        app.vm_info =
+            Some(serde_json::json!({"state":"stopped", "next":{"cpus":4, "memoryMiB":4096}}));
+        let shown = screen(&mut app, 128, 31);
+        assert!(
+            shown.contains("4 vCPU") && shown.contains("4096 MiB"),
+            "{shown}"
+        );
+        assert!(shown.contains("offline") && shown.contains('—'), "{shown}");
+        assert!(!shown.contains("nginx:alpine"));
+        assert!(app.current().is_none());
+        assert_eq!(
+            click(&mut app, find(&shown, "F9 · Settings"), Instant::now()),
+            Effect::Page(super::super::dashboard::Page::Settings)
+        );
+        app.vm_info = Some(serde_json::json!({"state":"running"}));
+        assert!(screen(&mut app, 128, 31).contains("nginx:alpine"));
     }
 
     #[test]

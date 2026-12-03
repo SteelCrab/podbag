@@ -16,6 +16,7 @@ mod pull;
 mod resources;
 mod session;
 mod settings;
+mod theme;
 mod tools;
 mod training;
 mod tutorial;

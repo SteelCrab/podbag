@@ -2,7 +2,6 @@
 use super::dialog::{Result, Screen};
 pub(super) use crate::preferences::Appearance;
 use crate::preferences::{self, LANGS, THEMES};
-use ratatui::style::{Color, Style};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -47,6 +46,8 @@ impl Appearance {
     pub fn hint(&self, name: &str) -> String {
         let key = match name {
             "actions" => "col.actions",
+            "engine" => "settings.engine",
+            "settings" => "nav.settings",
             "start" => "action.start",
             "stop" => "action.stop",
             "restart" => "action.restart",
@@ -80,13 +81,6 @@ impl Appearance {
             name.to_owned()
         } else {
             self.text(key)
-        }
-    }
-    pub fn style(&self) -> Style {
-        match self.theme.as_str() {
-            "light" => Style::default().fg(Color::Black).bg(Color::White),
-            "dark" => Style::default().fg(Color::White).bg(Color::Black),
-            _ => Style::default(),
         }
     }
 }

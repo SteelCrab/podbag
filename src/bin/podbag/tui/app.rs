@@ -336,8 +336,21 @@ impl App {
         }
     }
 
+    pub(super) fn vm_asleep(&self) -> bool {
+        matches!(
+            self.vm_info
+                .as_ref()
+                .and_then(|v| v["state"].as_str())
+                .or(self.vm),
+            Some("stopped" | "standby" | "not set up")
+        )
+    }
+
     /// The rows of a tab, searched.
     pub fn rows(&self, kind: Kind) -> Vec<Row> {
+        if self.vm_asleep() {
+            return Vec::new();
+        }
         let query = if self.tab == kind {
             &self.search
         } else {
@@ -1154,6 +1167,13 @@ impl App {
                 ("Esc", "cancel"),
             ],
             Mode::Help => vec![("any key", "back")],
+            Mode::List if self.vm_asleep() => vec![
+                ("a", "actions"),
+                ("E", "engine"),
+                ("F9", "settings"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
             Mode::List => {
                 let mut keys = match self.tab {
                     Kind::Containers => vec![

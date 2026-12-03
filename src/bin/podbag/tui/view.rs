@@ -6,30 +6,45 @@
 use super::app::{App, Mode, Tone};
 use super::mouse::{Areas, hint_key};
 use super::pull::PullForm;
+use super::theme::Theme;
 use podbag::client::{Kind, short_id};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
-
-const ACCENT: Color = Color::Blue;
+use ratatui::widgets::{Block, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    f.buffer_mut().set_style(area, app.appearance.style());
+    let theme = app.appearance.palette();
+    f.buffer_mut().set_style(area, theme.canvas);
     app.areas = Areas::default();
-    let [header, tabs, body, message, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
+    let wide = area.width >= 96 && area.height >= 24;
+    let gutter = u16::from(wide);
+    let [header, workspace, keys] = Layout::vertical([
+        Constraint::Length(if wide { 3 } else { 1 }),
+        Constraint::Fill(1),
         Constraint::Length(1),
     ])
-    .areas(f.area());
+    .areas(area);
     draw_header(f, app, header);
-    draw_tabs(f, app, tabs);
+    let workspace = workspace.inner(Margin::new(gutter, 0));
+    let [tabs, body, pages, message] = Layout::vertical([
+        Constraint::Length(if wide { 4 } else { 1 }),
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(wide && !app.appearance.sidebar)),
+        Constraint::Length(1),
+    ])
+    .areas(workspace);
+    if wide {
+        draw_cards(f, app, tabs);
+    } else {
+        draw_tabs(f, app, tabs);
+    }
+    if pages.height > 0 {
+        draw_pages(f, app, pages);
+    }
     let body = if let Some(info) = app.vm_info.as_ref() {
         let summary = vm_summary(info, &app.appearance);
         if summary.is_empty() {
@@ -37,7 +52,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         } else {
             let [card, rest] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
-            f.render_widget(Paragraph::new(summary).style(Style::new().fg(ACCENT)), card);
+            f.render_widget(
+                Paragraph::new(summary).style(Style::new().fg(theme.accent)),
+                card,
+            );
             rest
         }
     } else {
@@ -49,7 +67,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             let height = parts.height(body.width).min(body.height.saturating_sub(3));
             let [body, panel] =
                 Layout::vertical([Constraint::Min(3), Constraint::Length(height)]).areas(body);
-            parts.draw(f, panel);
+            parts.draw(f, panel, theme);
             body
         }
         None => body,
@@ -79,6 +97,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Input { prompt, text, .. } => {
             popup(
                 f,
+                theme,
                 &prompt,
                 vec![Line::from(vec![
                     Span::raw(text),
@@ -116,8 +135,12 @@ impl TrainingParts<'_> {
     }
 
     /// Row by row from the top: in a short AREA the next step goes first, then the hint's end.
-    fn draw(self, f: &mut Frame, area: Rect) {
-        let block = Block::bordered().title(self.title.clone());
+    fn draw(self, f: &mut Frame, area: Rect, theme: Theme) {
+        let block = Block::bordered()
+            .style(theme.surface)
+            .border_style(Style::new().fg(theme.edge))
+            .title_style(theme.title())
+            .title(self.title.clone());
         let inner = block.inner(area);
         f.render_widget(block, area);
         let rows = self.hint_rows(inner.width);
@@ -146,11 +169,12 @@ fn training_parts(app: &App) -> Option<TrainingParts<'static>> {
     let panel = app.training.as_ref()?;
     let look = &app.appearance;
     let lang = look.lang();
+    let theme = look.palette();
     let mut above = Vec::new();
     if let Some(index) = panel.current.checked_sub(1) {
         above.push(Line::styled(
             format!("✓ {}", panel.name(index, lang)),
-            Style::new().fg(Color::Green),
+            Style::new().fg(theme.good),
         ));
     }
     above.push(Line::styled(
@@ -160,18 +184,18 @@ fn training_parts(app: &App) -> Option<TrainingParts<'static>> {
             panel.steps.len(),
             panel.name(panel.current, lang)
         ),
-        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     ));
     let below = if panel.current + 1 < panel.steps.len() {
         vec![Line::styled(
             format!("○ {}", panel.name(panel.current + 1, lang)),
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(theme.muted),
         )]
     } else {
         Vec::new()
     };
     let hint = Paragraph::new(super::training::hint(look, panel, &app.lists))
-        .style(Style::new().fg(Color::Yellow))
+        .style(Style::new().fg(theme.warn))
         .wrap(Wrap { trim: true });
     Some(TrainingParts {
         title: format!(" {} · {} ", look.text("training.title"), panel.title),
@@ -198,34 +222,41 @@ fn place(area: Rect, spans: &[Span]) -> Vec<Rect> {
 /// podbag, the engine (click or E to switch), the VM's state, where the `docker`
 /// command goes (click or D to switch), and whether events come.
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(10)]).areas(area);
-    let dim = Style::new().fg(Color::DarkGray);
+    let theme = app.appearance.palette();
+    f.buffer_mut().set_style(area, theme.bar);
+    let look = &app.appearance;
+    let state = if app.vm_asleep() {
+        look.text("terminal.offline")
+    } else if app.live {
+        look.text("terminal.live")
+    } else {
+        look.text("terminal.polling")
+    };
+    let line = Rect::new(area.x, area.y + area.height / 2, area.width, 1).intersection(area);
+    let [left, right] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length((Span::raw(&state).width() as u16 + 4).min(line.width / 2)),
+    ])
+    .areas(line);
+    let dim = Style::new().fg(Color::Rgb(203, 193, 220));
+    let brand = if area.width >= 96 {
+        concat!(" ◈ podbag ", env!("CARGO_PKG_VERSION"), " ")
+    } else {
+        " ◈ podbag "
+    };
     let mut spans = vec![
-        Span::styled(
-            " podbag ",
-            Style::new()
-                .fg(Color::White)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {} ", app.appearance.text("settings.engine")),
-            dim,
-        ),
-        Span::styled(
-            app.engine.clone(),
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(brand, theme.bar.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {} ", look.text("settings.engine")), dim),
+        Span::styled(app.engine.clone(), theme.bar.add_modifier(Modifier::BOLD)),
         Span::styled(" (E)", dim),
     ];
     if let Some(vm) = app.vm
         && app.vm_info.is_none()
     {
         let color = if vm == "running" {
-            Color::Green
+            Color::Rgb(143, 224, 190)
         } else {
-            Color::DarkGray
+            Color::Rgb(218, 206, 230)
         };
         spans.push(Span::styled("  VM ", dim));
         spans.push(Span::styled(vm, Style::new().fg(color)));
@@ -233,7 +264,10 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     let docker_at = spans.len() + 1;
     if let Some(d) = &app.docker {
         spans.push(Span::styled("  docker → ", dim));
-        spans.push(Span::styled(d.name.clone(), Style::new().fg(ACCENT)));
+        spans.push(Span::styled(
+            d.name.clone(),
+            theme.bar.add_modifier(Modifier::BOLD),
+        ));
     }
     let places = place(left, &spans);
     app.areas.engine = places.get(2).copied();
@@ -242,59 +276,138 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
         .as_ref()
         .and_then(|_| places.get(docker_at).copied());
     f.render_widget(Paragraph::new(Line::from(spans)), left);
-    let live = if app.live {
-        Span::styled("● live ", Style::new().fg(Color::Green))
+    let dot = if app.live && !app.vm_asleep() {
+        "●"
     } else {
-        Span::styled("○ polling ", Style::new().fg(Color::DarkGray))
+        "○"
+    };
+    let color = if app.vm_asleep() {
+        Color::Rgb(246, 197, 122)
+    } else if app.live {
+        Color::Rgb(143, 224, 190)
+    } else {
+        Color::Rgb(218, 206, 230)
     };
     f.render_widget(
-        Paragraph::new(Line::from(live)).alignment(Alignment::Right),
+        Paragraph::new(Line::styled(
+            format!("{dot} {state} "),
+            Style::new().fg(color),
+        ))
+        .alignment(Alignment::Right),
         right,
     );
 }
 
-fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
-    let mut spans = Vec::new();
-    for (n, k) in Kind::ALL.iter().enumerate() {
-        let label = app.appearance.text(&format!("nav.{}", k.segment()));
-        let text = if app.loaded {
-            format!(" {} {} {} ", n + 1, label, app.count(*k))
+fn resource_count(app: &App, kind: Kind) -> Option<usize> {
+    (app.loaded && !app.vm_asleep() && app.lists.errors[super::app::tab_index(kind)].is_none())
+        .then(|| app.count(kind))
+}
+
+fn resource_name(app: &App, kind: Kind) -> String {
+    app.appearance.text(&format!("nav.{}", kind.segment()))
+}
+
+fn draw_cards(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.appearance.palette();
+    let cards = Layout::horizontal([Constraint::Fill(1); 4])
+        .spacing(1)
+        .split(area);
+    // Two-line terminal pictograms for a container, image layers, volume and network.
+    let icons = [
+        ["┏━┯━┓", "┗━┷━┛"],
+        [" ◢██◣", "◢███◤"],
+        ["╭───╮", "╰═══╯"],
+        ["  ◇  ", "◇─┴─◇"],
+    ];
+    for (i, k) in Kind::ALL.into_iter().enumerate() {
+        let card = cards[i];
+        let active = k == app.tab;
+        let number = resource_count(app, k).map_or_else(|| "—".into(), |n| n.to_string());
+        let mut block = theme
+            .panel()
+            .title_bottom(Line::from(format!(" [{}] ", i + 1)).right_aligned());
+        if active {
+            block = block
+                .border_type(ratatui::widgets::BorderType::Thick)
+                .style(theme.selected)
+                .border_style(Style::new().fg(theme.accent))
+                .title_style(theme.selected);
+        }
+        let inner = block.inner(card).inner(Margin::new(1, 0));
+        f.render_widget(block, card);
+        let [icon, content] =
+            Layout::horizontal([Constraint::Length(7), Constraint::Fill(1)]).areas(inner);
+        let ink = if active {
+            Style::new().fg(Color::White)
         } else {
-            format!(" {} {} ", n + 1, label)
+            theme.title()
         };
-        let style = if *k == app.tab {
-            Style::new()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-        } else {
-            Style::new()
-        };
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(text, style));
+        f.render_widget(
+            Paragraph::new(vec![Line::from(icons[i][0]), Line::from(icons[i][1])]).style(ink),
+            icon,
+        );
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::styled(number, ink.add_modifier(Modifier::BOLD)),
+                Line::from(resource_name(app, k)),
+            ]),
+            content,
+        );
+        app.areas.tabs.push((card, k));
     }
-    let places = place(area, &spans);
-    app.areas.tabs = Kind::ALL
-        .iter()
-        .enumerate()
-        .map(|(n, k)| (places[2 * n + 1], *k))
-        .collect();
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.appearance.palette();
+    let labels = Kind::ALL.map(|k| resource_name(app, k));
+    let cells = Layout::horizontal([Constraint::Fill(1); 4]).split(area);
+    for (i, k) in Kind::ALL.into_iter().enumerate() {
+        let name = &labels[i];
+        let count = resource_count(app, k)
+            .map(|n| format!(" {n}"))
+            .unwrap_or_default();
+        let mut label = format!(" {} {name}{count}", i + 1);
+        if Span::raw(&label).width() > usize::from(cells[i].width) {
+            label = format!("{} {name}", i + 1);
+        }
+        let style = if k == app.tab {
+            theme.selected.add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.surface
+        };
+        f.render_widget(Paragraph::new(label).style(style), cells[i]);
+        app.areas.tabs.push((cells[i], k));
+    }
+}
+
+fn draw_pages(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.appearance.palette();
+    let cells = Layout::horizontal([Constraint::Fill(1); 4]).split(area);
+    for (i, page) in super::dashboard::Page::ALL.into_iter().enumerate() {
+        let row = cells[i];
+        let label = Line::from(vec![
+            Span::styled(format!("F{} ", i + 6), theme.title()),
+            Span::raw(app.appearance.text(page.label())),
+        ]);
+        f.render_widget(Paragraph::new(label).alignment(Alignment::Center), row);
+        app.areas.pages.push((row, page));
+    }
 }
 
 fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::new().borders(Borders::RIGHT);
+    let theme = app.appearance.palette();
+    let block = theme.panel();
     let inner = block.inner(area);
     f.render_widget(block, area);
     for (index, kind) in Kind::ALL.into_iter().enumerate() {
         let row = Rect::new(inner.x, inner.y + index as u16, inner.width, 1).intersection(inner);
         let style = if kind == app.tab {
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+            theme.selected
         } else {
-            Style::default()
+            theme.surface
         };
-        let name = app.appearance.text(&format!("nav.{}", kind.segment()));
         f.render_widget(
-            Paragraph::new(format!("{} {name}", index + 1)).style(style),
+            Paragraph::new(format!("{} {}", index + 1, resource_name(app, kind))).style(style),
             row,
         );
         app.areas.tabs.push((row, kind));
@@ -314,51 +427,61 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn headers(kind: Kind) -> (Vec<&'static str>, Vec<Constraint>) {
-    match kind {
-        Kind::Containers => (
-            vec!["col.name", "col.image", "detail.status", "col.ports"],
-            vec![
-                Constraint::Fill(2),
-                Constraint::Fill(3),
-                Constraint::Fill(3),
-                Constraint::Fill(3),
-            ],
-        ),
-        Kind::Images => (
-            vec!["col.name", "col.id", "col.size", "col.created"],
-            vec![
-                Constraint::Fill(4),
-                Constraint::Length(12),
-                Constraint::Length(16),
-                Constraint::Fill(2),
-            ],
-        ),
-        Kind::Volumes => (
-            vec!["col.name", "col.driver", "col.created"],
-            vec![
-                Constraint::Fill(3),
-                Constraint::Length(8),
-                Constraint::Fill(2),
-            ],
-        ),
-        Kind::Networks => (
-            vec!["col.name", "col.driver", "col.subnet", "col.id"],
-            vec![
-                Constraint::Fill(2),
-                Constraint::Length(8),
-                Constraint::Fill(2),
-                Constraint::Length(12),
-            ],
-        ),
+/// Source cell, heading and space for each visible column.
+fn columns(
+    kind: Kind,
+    width: u16,
+    inspector: bool,
+) -> &'static [(usize, &'static str, Constraint)] {
+    use Constraint::{Fill, Length};
+    match (kind, width) {
+        (Kind::Containers, 0..=58) => &[(0, "col.name", Fill(3)), (2, "detail.status", Fill(2))],
+        (Kind::Containers, _) => &[
+            (0, "col.name", Fill(2)),
+            (1, "col.image", Fill(3)),
+            (2, "detail.status", Fill(4)),
+            (3, "col.ports", Fill(3)),
+        ],
+        (Kind::Images, 0..=58) => &[(0, "col.name", Fill(3)), (2, "col.size", Fill(2))],
+        (Kind::Images, 59..=95) if inspector => &[
+            (0, "col.name", Fill(3)),
+            (2, "col.size", Length(10)),
+            (3, "col.created", Fill(1)),
+        ],
+        (Kind::Images, _) => &[
+            (0, "col.name", Fill(4)),
+            (1, "col.id", Length(12)),
+            (2, "col.size", Length(16)),
+            (3, "col.created", Fill(2)),
+        ],
+        (Kind::Volumes, 0..=44) => &[(0, "col.name", Fill(3)), (1, "col.driver", Fill(2))],
+        (Kind::Volumes, _) => &[
+            (0, "col.name", Fill(3)),
+            (1, "col.driver", Length(8)),
+            (2, "col.created", Fill(2)),
+        ],
+        (Kind::Networks, 0..=58) => &[(0, "col.name", Fill(3)), (1, "col.driver", Fill(2))],
+        (Kind::Networks, _) => &[
+            (0, "col.name", Fill(2)),
+            (1, "col.driver", Length(8)),
+            (2, "col.subnet", Fill(2)),
+            (3, "col.id", Length(12)),
+        ],
     }
 }
 
 /// What an empty list says.
 fn empty_text(app: &App) -> Vec<Line<'static>> {
+    let theme = app.appearance.palette();
+    if app.vm_asleep() {
+        return vec![
+            Line::styled(app.appearance.text("terminal.vmUnavailable"), theme.title()),
+            Line::from(format!("F9 · {}", app.appearance.text("nav.settings"))),
+        ];
+    }
     if let Some(error) = &app.lists.errors[super::app::tab_index(app.tab)] {
         return vec![
-            Line::styled(error.clone(), Style::new().fg(Color::Red)),
+            Line::styled(error.clone(), Style::new().fg(theme.bad)),
             Line::from(format!("F5 · {}", app.appearance.text("action.retry"))),
         ];
     }
@@ -372,7 +495,7 @@ fn empty_text(app: &App) -> Vec<Line<'static>> {
                 .replace("{q}", &app.search),
         )];
     }
-    let hint = Style::new().fg(ACCENT);
+    let hint = Style::new().fg(theme.accent);
     // The command of the engine shown.
     let cli = if app.engine == "podbag" {
         "podbag"
@@ -404,101 +527,197 @@ fn empty_text(app: &App) -> Vec<Line<'static>> {
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.rows(app.tab);
-    let (list_area, details_area) = if area.height >= 14 && !rows.is_empty() {
-        let [a, b] = Layout::vertical([Constraint::Min(5), Constraint::Length(7)]).areas(area);
-        (a, Some(b))
+    let theme = app.appearance.palette();
+    let split = area.width >= 102 && area.height >= 13;
+    let (list_area, details_area) = if split
+        && (!rows.is_empty()
+            || app
+                .vm_info
+                .as_ref()
+                .is_some_and(|v| app.vm_asleep() && v["next"].is_object()))
+    {
+        let [list, detail] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length((area.width / 3).min(48)),
+        ])
+        .spacing(1)
+        .areas(area);
+        (list, Some(detail))
+    } else if area.height >= 14 && !rows.is_empty() {
+        let [list, detail] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(7)]).areas(area);
+        (list, Some(detail))
     } else {
         (area, None)
     };
+    let block = theme
+        .panel()
+        .title(format!(" {} ", resource_name(app, app.tab)));
+    let inner = block.inner(list_area);
+    f.render_widget(block, list_area);
     if rows.is_empty() {
-        let block = Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(Color::DarkGray))
-            .title(Span::styled(
-                format!(
-                    " {} ",
-                    app.appearance.text(&format!("nav.{}", app.tab.segment()))
-                ),
-                Style::new().add_modifier(Modifier::BOLD),
-            ));
-        f.render_widget(Paragraph::new(empty_text(app)).block(block), list_area);
+        let mut lines = empty_text(app);
+        let asleep = app.vm_asleep();
+        if asleep && inner.height >= 13 && inner.width >= 42 {
+            // The podbag mark in terminal cells.
+            let logo = [
+                "   ⢀⡠⠢⣀⡀  ⢀ ",
+                " ⣦⣈⣀⡀ ⢀⢤⢈⣉⣵⡀",
+                "⢰⡿⠛⣿⡿⠻⣿⢹⣿⣿⣿⡇",
+                "⢸⣧⣤⣿⣧⣠⣿⢸⣿⣿⣿⡇",
+                "⠈⣿⣿⣿⣿⣿⣿⢸⣿⣿⣿⠁",
+                " ⠈⠉⠛⠛⠻⠿⠸⠛⠋⠁ ",
+                "",
+            ];
+            lines.splice(0..0, logo.map(|line| Line::styled(line, theme.title())));
+        }
+        let link_width = lines.last().map_or(0, Line::width) as u16;
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let height = text.line_count(inner.width.max(1)).min(u16::MAX as usize) as u16;
+        let inset = inner.height.saturating_sub(height) / 2;
+        let rect = Rect::new(inner.x, inner.y + inset, inner.width, inner.height - inset);
+        f.render_widget(text.alignment(Alignment::Center), rect);
+        if asleep && height <= rect.height && link_width <= rect.width {
+            let button = Rect::new(
+                rect.x + (rect.width - link_width) / 2,
+                rect.y + height - 1,
+                link_width,
+                1,
+            );
+            app.areas
+                .pages
+                .push((button, super::dashboard::Page::Settings));
+        }
+        if let (Some(detail), Some(info)) = (details_area, &app.vm_info) {
+            draw_vm_settings(f, app, info, detail);
+        }
         return;
     }
-    let (names, widths) = headers(app.tab);
+    let columns = columns(app.tab, inner.width, split);
     let header = Row::new(
-        names
-            .into_iter()
-            .map(|key| Cell::from(app.appearance.text(key).to_uppercase())),
+        columns
+            .iter()
+            .map(|(_, key, _)| Cell::from(app.appearance.text(key).to_uppercase())),
     )
-    .style(
-        Style::new()
-            .add_modifier(Modifier::BOLD)
-            .fg(Color::DarkGray),
-    );
+    .style(Style::new().fg(theme.muted).add_modifier(Modifier::BOLD));
     let body = rows.iter().map(|r| {
         let style = match r.tone {
-            Tone::Running => Style::new().fg(Color::Green),
-            Tone::Stopped => Style::new().fg(Color::DarkGray),
-            Tone::Other => Style::new().fg(Color::Yellow),
+            Tone::Running => Style::new().fg(theme.good),
+            Tone::Stopped => Style::new().fg(theme.muted),
+            Tone::Other => Style::new().fg(theme.warn),
             Tone::Normal => Style::new(),
         };
-        let mut cells: Vec<Cell> = r.cells.iter().map(|c| Cell::from(c.clone())).collect();
-        // The state colour on the status only; the name stays plain.
-        if app.tab == Kind::Containers {
-            cells[2] = Cell::from(r.cells[2].clone()).style(style);
-            Row::new(cells)
-        } else {
-            Row::new(cells).style(style)
-        }
+        Row::new(columns.iter().map(|&(i, _, _)| {
+            let cell = Cell::from(r.cells[i].as_str());
+            if app.tab == Kind::Containers && i == 2 {
+                cell.style(style)
+            } else {
+                cell
+            }
+        }))
     });
-    let table = Table::new(body, widths)
+    let table = Table::new(body, columns.iter().map(|(_, _, width)| *width))
         .header(header)
         .column_spacing(1)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD));
-    let mut state = TableState::default().with_selected(Some(app.selected_index()));
-    f.render_stateful_widget(table, list_area, &mut state);
+        .highlight_symbol("▸ ")
+        .row_highlight_style(theme.selected);
+    let selected = app.selected_index();
+    let mut state = TableState::default().with_selected(Some(selected));
+    f.render_stateful_widget(table, inner, &mut state);
     // Under the header row.
     let rows_area = Rect {
-        y: list_area.y + 1,
-        height: list_area.height.saturating_sub(1),
-        ..list_area
+        y: inner.y + 1,
+        height: inner.height.saturating_sub(1),
+        ..inner
     };
     app.areas.rows = Some((rows_area, state.offset()));
-    if let (Some(area), Some(row)) = (details_area, app.current()) {
-        draw_details(f, app, &row.id, &row.name, area);
+    if let (Some(area), Some(row)) = (details_area, rows.get(selected)) {
+        draw_details(f, app, &row.id, &row.name, area, split);
     }
 }
 
-/// The selected object's summary, under the list.
-fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
-    let field = |k: &str, v: String| {
-        let k = app.appearance.text(k);
-        Line::from(vec![
-            Span::styled(format!("{k:<9}"), Style::new().fg(Color::DarkGray)),
-            Span::raw(v),
-        ])
-    };
+/// Render the same data as stacked fields in the inspector or a compact key/value list.
+fn draw_fields(
+    f: &mut Frame,
+    app: &App,
+    title: &str,
+    fields: Vec<(&str, String)>,
+    area: Rect,
+    stacked: bool,
+) {
+    let theme = app.appearance.palette();
+    let block = theme
+        .panel()
+        .title(format!(" {title} "))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    let mut lines = Vec::new();
+    let spacious = stacked && usize::from(inner.height) >= fields.len() * 3;
+    for (key, value) in fields {
+        let label = app.appearance.text(key);
+        let value = if value.is_empty() {
+            "—".into()
+        } else {
+            value
+        };
+        if stacked {
+            lines.push(Line::styled(label, Style::new().fg(theme.muted)));
+            lines.push(Line::from(value));
+            if spacious {
+                lines.push(Line::from(""));
+            }
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{label:<9} "), Style::new().fg(theme.muted)),
+                Span::raw(value),
+            ]));
+        }
+    }
+    let text = Paragraph::new(lines).block(block);
+    f.render_widget(
+        if stacked {
+            text.wrap(Wrap { trim: false })
+        } else {
+            text
+        },
+        area,
+    );
+}
+
+fn draw_vm_settings(f: &mut Frame, app: &App, info: &serde_json::Value, area: Rect) {
+    let next = &info["next"];
+    let mut fields = Vec::new();
+    if let Some(n) = next["cpus"].as_u64() {
+        fields.push(("vm.cpu", format!("{n} vCPU")));
+    }
+    if let Some(n) = next["memoryMiB"].as_u64() {
+        fields.push(("vm.memory", format!("{n} MiB")));
+    }
+    if let Some(n) = next["idleSeconds"].as_u64() {
+        fields.push(("vm.idleSeconds", format!("{n} s")));
+    }
+    draw_fields(
+        f,
+        app,
+        &app.appearance.text("terminal.nextStart"),
+        fields,
+        area,
+        true,
+    );
+}
+
+fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect, stacked: bool) {
     let lines = match app.tab {
         Kind::Containers => {
             let Some(c) = app.lists.containers.iter().find(|c| c.id == id) else {
                 return;
             };
             vec![
-                field("col.id", short_id(&c.id).to_string()),
-                field("col.image", c.image.clone()),
-                field("detail.command", c.command.clone()),
-                field(
-                    "col.created",
-                    format!(
-                        "{}   Ports: {}",
-                        super::app::ago(app.now, c.created),
-                        if c.ports.is_empty() {
-                            "none".to_string()
-                        } else {
-                            c.ports_text()
-                        }
-                    ),
-                ),
+                ("col.id", short_id(&c.id).to_string()),
+                ("col.image", c.image.clone()),
+                ("detail.command", c.command.clone()),
+                ("col.created", super::app::ago(app.now, c.created)),
+                ("col.ports", c.ports_text()),
             ]
         }
         Kind::Images => {
@@ -508,9 +727,9 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
                 return;
             };
             vec![
-                field("col.id", i.id.clone()),
-                field("detail.tags", super::images::reference_summary(i, "")),
-                field(
+                ("col.id", i.id.clone()),
+                ("detail.tags", super::images::reference_summary(i, "")),
+                (
                     "detail.used",
                     app.lists
                         .containers
@@ -520,12 +739,12 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
-                field(
+                (
                     "col.size",
                     super::images::compression(&app.appearance, i)
                         .unwrap_or_else(|| super::app::size(i.size)),
                 ),
-                field("col.created", super::app::ago(app.now, i.created)),
+                ("col.created", super::app::ago(app.now, i.created)),
             ]
         }
         Kind::Volumes => {
@@ -533,10 +752,10 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
                 return;
             };
             vec![
-                field("col.name", v.name.clone()),
-                field("col.driver", v.driver.clone()),
-                field("detail.path", v.mountpoint.clone()),
-                field("col.created", v.created_at.clone()),
+                ("col.name", v.name.clone()),
+                ("col.driver", v.driver.clone()),
+                ("detail.path", v.mountpoint.clone()),
+                ("col.created", v.created_at.clone()),
             ]
         }
         Kind::Networks => {
@@ -544,10 +763,10 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
                 return;
             };
             vec![
-                field("col.id", n.id.clone()),
-                field("col.driver", n.driver.clone()),
-                field("col.subnet", n.subnet().to_string()),
-                field(
+                ("col.id", n.id.clone()),
+                ("col.driver", n.driver.clone()),
+                ("col.subnet", n.subnet().to_string()),
+                (
                     "detail.gateway",
                     n.ipam
                         .config
@@ -555,18 +774,11 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect) {
                         .map(|c| c.gateway.clone())
                         .unwrap_or_default(),
                 ),
-                field("detail.scope", n.scope.clone()),
+                ("detail.scope", n.scope.clone()),
             ]
         }
     };
-    let block = Block::new()
-        .borders(Borders::TOP)
-        .border_style(Style::new().fg(Color::DarkGray))
-        .title(Span::styled(
-            format!(" {name} "),
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    draw_fields(f, app, name, lines, area, stacked);
 }
 
 fn vm_summary(info: &serde_json::Value, look: &super::preferences::Appearance) -> String {
@@ -610,12 +822,8 @@ fn draw_text(f: &mut Frame, app: &mut App, area: Rect) {
     else {
         return;
     };
-    let block = Block::bordered()
-        .border_style(Style::new().fg(Color::DarkGray))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
+    let theme = app.appearance.palette();
+    let block = theme.panel().title(format!(" {title} "));
     let inner = block.inner(area);
     let page = usize::from(inner.height).max(1);
     if *logs && app.log_wrap && !lines.is_empty() {
@@ -658,7 +866,7 @@ fn draw_text(f: &mut Frame, app: &mut App, area: Rect) {
     let shown: Vec<Line> = if lines.is_empty() && *logs {
         vec![Line::styled(
             app.appearance.text("detail.noLogs"),
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(theme.muted),
         )]
     } else {
         lines
@@ -673,20 +881,21 @@ fn draw_text(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_message(f: &mut Frame, app: &App, area: Rect) {
+    let theme = app.appearance.palette();
     let line = if let Mode::Search = app.mode {
         Line::from(vec![
-            Span::styled("/", Style::new().fg(ACCENT)),
+            Span::styled("/", Style::new().fg(theme.accent)),
             Span::raw(app.search.clone()),
             Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
         ])
     } else if let Some(busy) = &app.busy {
-        Line::styled(format!("… {busy}"), Style::new().fg(Color::Yellow))
+        Line::styled(format!("… {busy}"), Style::new().fg(theme.warn))
     } else if let Some((text, error)) = &app.message {
-        let color = if *error { Color::Red } else { Color::Green };
+        let color = if *error { theme.bad } else { theme.good };
         Line::styled(text.clone(), Style::new().fg(color))
     } else if !app.search.is_empty() {
         Line::from(vec![
-            Span::styled("Search: ", Style::new().fg(Color::DarkGray)),
+            Span::styled("Search: ", Style::new().fg(theme.muted)),
             Span::raw(app.search.clone()),
         ])
     } else if let Some(v) = &app.update {
@@ -697,10 +906,10 @@ fn draw_message(f: &mut Frame, app: &App, area: Rect) {
                     .text("update.available")
                     .replace("{version}", v)
             ),
-            Style::new().fg(Color::Yellow),
+            Style::new().fg(theme.warn),
         )
     } else {
-        Line::styled(app.endpoint.clone(), Style::new().fg(Color::DarkGray))
+        Line::styled(app.endpoint.clone(), Style::new().fg(theme.muted))
     };
     f.render_widget(Paragraph::new(line), area);
 }
@@ -728,6 +937,12 @@ fn fit_hints(mut hints: Vec<(&'static str, String)>, width: usize) -> Vec<(&'sta
 }
 
 fn draw_keys(f: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.appearance.palette();
+    let wide = f.area().width >= 96;
+    if wide {
+        f.buffer_mut().set_style(area, theme.bar);
+    }
+    let area = area.inner(Margin::new(u16::from(wide), 0));
     let mut spans = Vec::new();
     let hints = fit_hints(
         app.key_help()
@@ -742,7 +957,13 @@ fn draw_keys(f: &mut Frame, app: &mut App, area: Rect) {
         }
         spans.push(Span::styled(
             *k,
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            if wide {
+                Style::new()
+                    .fg(Color::Rgb(219, 194, 255))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.title()
+            },
         ));
         spans.push(Span::raw(format!(" {what}")));
     }
@@ -766,7 +987,8 @@ fn draw_keys(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// The pull form: where from, the login there, the host and name, search results.
 fn draw_pull(f: &mut Frame, app: &App, form: &PullForm) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let theme = app.appearance.palette();
+    let dim = Style::new().fg(theme.muted);
     let cursor = Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED));
     let local = |english: &str, key: &str| {
         if app.appearance.lang() == "en" {
@@ -789,7 +1011,7 @@ fn draw_pull(f: &mut Frame, app: &App, form: &PullForm) {
         Some(None) => Span::styled(local("Not logged in", "terminal.noAccount"), dim),
         Some(Some(user)) => Span::styled(
             local("Logged in as {user}", "terminal.account").replace("{user}", user),
-            Style::new().fg(Color::Green),
+            Style::new().fg(theme.good),
         ),
     };
     let mut lines = vec![
@@ -797,7 +1019,7 @@ fn draw_pull(f: &mut Frame, app: &App, form: &PullForm) {
             label(&local("From", "pull.location")),
             Span::styled(
                 place.label(),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled("  (Tab / F2)", dim),
         ]),
@@ -825,16 +1047,12 @@ fn draw_pull(f: &mut Frame, app: &App, form: &PullForm) {
     }
     if let Some(e) = &form.error {
         lines.push(Line::from(""));
-        lines.push(Line::styled(e.clone(), Style::new().fg(Color::Red)));
+        lines.push(Line::styled(e.clone(), Style::new().fg(theme.bad)));
     } else if !form.found.is_empty() {
         lines.push(Line::from(""));
         for (i, r) in form.found.iter().enumerate() {
             let chosen = form.chosen == Some(i);
-            let style = if chosen {
-                Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else {
-                Style::new()
-            };
+            let style = if chosen { theme.selected } else { Style::new() };
             let about: String = r.about.chars().take(50).collect();
             lines.push(Line::from(vec![
                 Span::styled(format!("{:<28}", r.name), style),
@@ -848,15 +1066,13 @@ fn draw_pull(f: &mut Frame, app: &App, form: &PullForm) {
             dim,
         ));
     }
-    popup(f, &app.appearance.text("action.pull"), lines);
+    popup(f, theme, &app.appearance.text("action.pull"), lines);
 }
 
 /// A question, with Yes and No to click.
 fn draw_confirm(f: &mut Frame, app: &mut App, question: String) {
-    let button = Style::new()
-        .fg(Color::White)
-        .bg(ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let theme = app.appearance.palette();
+    let button = theme.selected;
     let buttons = vec![
         Span::raw("  "),
         Span::styled(format!(" {} ", app.appearance.text("terminal.yes")), button),
@@ -868,6 +1084,7 @@ fn draw_confirm(f: &mut Frame, app: &mut App, question: String) {
     ];
     let rect = popup(
         f,
+        theme,
         &app.appearance.text("confirm.title"),
         vec![
             Line::from(question),
@@ -885,11 +1102,12 @@ fn draw_confirm(f: &mut Frame, app: &mut App, question: String) {
 }
 
 fn draw_help(f: &mut Frame, app: &App) {
+    let theme = app.appearance.palette();
     let key = |k: &str, what: &str| {
         Line::from(vec![
             Span::styled(
                 format!(" {k:<13}"),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
             Span::raw(what.to_string()),
         ])
@@ -963,11 +1181,11 @@ fn draw_help(f: &mut Frame, app: &App) {
     }
     lines.push(key("m", &name("terminal.mouse")));
     lines.push(key("q", &name("tray.quit")));
-    popup(f, &name("terminal.keys"), lines);
+    popup(f, theme, &name("terminal.keys"), lines);
 }
 
 /// A box in the middle of the screen; where it is.
-fn popup(f: &mut Frame, title: &str, lines: Vec<Line>) -> Rect {
+fn popup(f: &mut Frame, theme: Theme, title: &str, lines: Vec<Line>) -> Rect {
     let area = f.area();
     let width = lines
         .iter()
@@ -985,12 +1203,7 @@ fn popup(f: &mut Frame, title: &str, lines: Vec<Line>) -> Rect {
         width,
         height,
     };
-    let block = Block::bordered()
-        .border_style(Style::new().fg(ACCENT))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
+    let block = theme.panel().title(format!(" {title} "));
     f.render_widget(Clear, rect);
     f.render_widget(Paragraph::new(lines).block(block), rect);
     rect

@@ -2,10 +2,7 @@
 use super::dialog::{Error, Result, Screen};
 use podbag::dashboard::local_kubernetes::{self as local, LocalAction, LocalCluster, Runtime};
 
-use ratatui::{
-    crossterm::event,
-    widgets::{Block, Paragraph},
-};
+use ratatui::{crossterm::event, widgets::Paragraph};
 use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -85,14 +82,12 @@ pub fn progress(ui: &mut Screen) -> Result<()> {
         let title = ui.t(ui.cluster.progress);
         let hint = ui.t("terminal.background");
         ui.terminal.draw(|f| {
+            let theme = ui.look.palette();
+            let area = super::dialog::dialog_area(f, theme);
             f.render_widget(
-                Paragraph::new(format!("{title}   {}:{:02}", elapsed / 60, elapsed % 60)).block(
-                    Block::bordered()
-                        .style(ui.look.style())
-                        .title(title.as_str())
-                        .title_bottom(hint.as_str()),
-                ),
-                f.area(),
+                Paragraph::new(format!("{title}   {}:{:02}", elapsed / 60, elapsed % 60))
+                    .block(theme.dialog(&title).title_bottom(hint.as_str())),
+                area,
             )
         })?;
         if event::poll(Duration::from_millis(100))? {
