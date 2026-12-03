@@ -11,6 +11,7 @@ import (
 	"github.com/docker/docker/daemon/cluster/convert"
 	runopts "github.com/docker/docker/runconfig/opts"
 	"github.com/moby/swarmkit/v2/api"
+	"github.com/moby/swarmkit/v2/api/naming"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -320,7 +321,16 @@ func taskID(ctx context.Context, c api.ControlClient, key string) (string, error
 	}
 	names := map[string]string{}
 	for _, t := range list.Tasks {
-		names[t.ID] = t.Annotations.Name
+		names[t.ID] = naming.Task(t)
+	}
+	if len(names) == 0 {
+		// The key is no ID prefix. It can be a task name such as web.1.<id>.
+		if list, err = c.ListTasks(ctx, &api.ListTasksRequest{}); err != nil {
+			return "", err
+		}
+		for _, t := range list.Tasks {
+			names[t.ID] = naming.Task(t)
+		}
 	}
 	return resourceID(key, names)
 }

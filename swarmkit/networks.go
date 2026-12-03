@@ -90,7 +90,9 @@ func (p *peer) networks(ctx context.Context, c api.ControlClient, r *http.Reques
 			}
 			return len(values) == 0
 		}
-		if prefix("name", v.Name) && prefix("id", v.ID) && f.ExactMatch("scope", v.Scope) && f.ExactMatch("driver", v.Driver) && f.MatchKVList("label", v.Labels) {
+		// Every Swarm network is a custom network, as in Docker's type filter.
+		custom := len(f.Get("type")) == 0 || f.ExactMatch("type", "custom")
+		if custom && prefix("name", v.Name) && prefix("id", v.ID) && f.ExactMatch("scope", v.Scope) && f.ExactMatch("driver", v.Driver) && f.MatchKVList("label", v.Labels) {
 			out = append(out, v)
 		}
 	}

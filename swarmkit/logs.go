@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -97,6 +98,17 @@ func (p *peer) logs(w http.ResponseWriter, r *http.Request, kind, id string) {
 	for {
 		batch, err := stream.Recv()
 		if err != nil {
+			// Only the end of the stream is a complete log. Report the rest
+			// to the client, unless it left or this node is stopping.
+			if err != io.EOF && ctx.Err() == nil {
+				text := []byte("Error grabbing logs: " + err.Error() + "\n")
+				if tty {
+					_, _ = w.Write(text)
+				} else {
+					_, _ = stdcopy.NewStdWriter(w, stdcopy.Systemerr).Write(text)
+				}
+				_ = flush.Flush()
+			}
 			return
 		}
 		for _, line := range batch.Messages {
@@ -109,6 +121,12 @@ func (p *peer) logs(w http.ResponseWriter, r *http.Request, kind, id string) {
 				prefix.WriteString(at.UTC().Format("2006-01-02T15:04:05.000000000Z07:00") + " ")
 			}
 			if param(r, "details") {
+				// The worker's own attributes come first; the context IDs are authoritative.
+				for _, attr := range line.Attrs {
+					if !strings.HasPrefix(attr.Key, "com.docker.swarm.") {
+						fmt.Fprintf(&prefix, "%s=%s,", attr.Key, attr.Value)
+					}
+				}
 				fmt.Fprintf(&prefix, "com.docker.swarm.node.id=%s,com.docker.swarm.service.id=%s,com.docker.swarm.task.id=%s ", line.Context.NodeID, line.Context.ServiceID, line.Context.TaskID)
 			}
 			data := append([]byte(prefix.String()), line.Data...)
