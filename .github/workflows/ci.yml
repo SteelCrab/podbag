@@ -67,8 +67,7 @@ jobs:
       - name: Verify worker enrollment with an external certificate authority
         run: |
           export PODBAG_SWARM_TEST_BIN="$PWD/target/$TARGET/release/podbag"
-          # The pre-module networkdb dependency also uses the wrong language version in vet.
-          go -C swarmkit test -vet=off -mod=readonly -gcflags='github.com/docker/docker/libnetwork/networkdb=-lang=go1.18' -run '^TestExternalCA$' .
+          sh dev/ci/build-swarmkit.sh --test -run '^TestExternalCA$'
       - name: Run containers
         run: |
           sudo install -m 0755 "target/$TARGET/release/podbag" /usr/local/bin/podbag
