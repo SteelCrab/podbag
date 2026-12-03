@@ -411,6 +411,7 @@ class Desktop:
         (settings / 'settings.json').write_text('{"language":"en","cliNoticeDismissed":true,"compressionPromptSeen":true}')
         self.app = subprocess.Popen([str(DESKTOP)], env=dict(os.environ, PODBAG_NO_UPDATE_CHECK='1'))
         self.split = 0
+        self.pressed = None
         end = time.monotonic() + 150
         while True:
             time.sleep(2)
@@ -473,6 +474,7 @@ class Desktop:
         if not places:
             raise StepFailed(f'The driver did not find {what} on the page', 'driver')
         # The page's title is the top line; a button is below it.
+        self.pressed = frame.file
         self.screen.click(max(places, key=lambda place: place[1]))
 
     def confirm(self, label):
@@ -663,12 +665,13 @@ class Run:
                             if self.track == 'desktop':
                                 time.sleep(1.2)
                                 frame = self.desktop.screen.frame(f'{label}-after')
+                                entry['pressed'] = self.desktop.pressed.name
                                 entry['window'] = frame.file.name
                                 entry['window_text'] = frame.text(self.desktop.split)[-600:]
                     entry['status'] = 'pass'
                     passed += 1
                     if self.desktop:
-                        self.desktop.screen.keep(*([frame.file] if 'window' in entry else []))
+                        self.desktop.screen.keep(*([frame.file, self.desktop.pressed] if 'window' in entry else []))
                 except StepFailed as error:
                     output = terminal.text[mark:][-1500:]
                     limited = any(word in terminal.text[mark:] for word in LIMITED)
