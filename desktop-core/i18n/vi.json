@@ -531,6 +531,8 @@
   "tray.vmStopped": "VM: đã tắt",
   "tray.running": "Đang chạy: {n}",
   "tray.runningUnknown": "Đang chạy: –",
+  "tray.openTui": "Mở bảng điều khiển terminal",
+  "tray.tuiSettings": "Cài đặt bảng điều khiển terminal…",
   "tray.open": "Mở podbag",
   "tray.startVm": "Bật VM",
   "tray.stopVm": "Tắt VM",

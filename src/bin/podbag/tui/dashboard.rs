@@ -11,6 +11,8 @@ use std::path::Path;
 
 pub enum Change {
     None,
+    Quit,
+    Training(tutorial::Launch),
     Logs {
         id: String,
         name: String,
@@ -20,7 +22,10 @@ pub enum Change {
     Vm(bool),
     Terminal,
     #[cfg(unix)]
-    UpgradeTerminal,
+    UpgradeTerminal {
+        exe: std::path::PathBuf,
+        version: Option<String>,
+    },
     Pull,
     /// A volume was created: its name.
     Volume(String),
@@ -57,6 +62,7 @@ pub fn page(
     lab: &mut Lab,
     page: Page,
 ) -> Result<Change> {
+    ui.history.visit(super::session::Route::Page(page));
     match page {
         Page::Kubernetes => super::local_kubernetes::open(ui)?,
         Page::Migration => {
@@ -66,7 +72,9 @@ pub fn page(
                 resources::cluster(ui, true)?
             }
         }
-        Page::Tutorials => tutorial::run(ui, lab)?,
+        Page::Tutorials => {
+            return tutorial::run(ui, lab, None).map(|l| l.map_or(Change::None, Change::Training));
+        }
         Page::Settings => return settings(ui, target, exe),
     }
     Ok(Change::None)
@@ -89,6 +97,7 @@ pub fn open(
         keys.extend([
             "run.button",
             "analysis.scan",
+            "image.browse",
             "nav.models",
             "nav.extensions",
         ]);
@@ -96,6 +105,7 @@ pub fn open(
     let i = ui.menu("col.actions", &keys)?;
     match keys[i] {
         "run.button" => return super::containers::create(ui, target, image),
+        "image.browse" => super::images::browse(ui, target, image)?,
         "analysis.scan" => super::containers::scan(ui, target, image)?,
         "nav.models" => super::tools::models(ui, runner)?,
         "nav.extensions" => super::tools::addons(ui, target)?,
@@ -153,6 +163,39 @@ fn advanced_settings(local: bool, practice: bool) -> Vec<&'static str> {
     keys
 }
 
+fn settings_matches(
+    rows: &[(String, String)],
+    sections: usize,
+    query: &str,
+) -> Vec<(usize, String)> {
+    let query = podbag::dashboard::fold_search(query);
+    let query = query.as_str();
+    let mut matches: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, search))| {
+            (!query.is_empty() || *i < sections)
+                && query.split_whitespace().all(|word| search.contains(word))
+        })
+        .map(|(i, (label, _))| (i, label.clone()))
+        .collect();
+    if !query.is_empty() {
+        matches.sort_by_key(|(_, label)| {
+            let text = podbag::dashboard::fold_search(label);
+            if text == query {
+                0
+            } else if text.starts_with(query) {
+                1
+            } else if text.contains(query) {
+                2
+            } else {
+                3
+            }
+        });
+    }
+    matches
+}
+
 fn settings(ui: &mut Screen, target: &Target, exe: &Path) -> Result<Change> {
     let mut keys = vec![
         "settings.engine",
@@ -161,6 +204,10 @@ fn settings(ui: &mut Screen, target: &Target, exe: &Path) -> Result<Change> {
         "settings.theme",
         "settings.launchAtLogin",
         "status.terminal",
+        "settings.notifications",
+        "settings.terminalCommand",
+        "terminal.systemTray",
+        "terminal.newWindow",
         "settings.about",
         "star.open",
     ];
@@ -171,8 +218,62 @@ fn settings(ui: &mut Screen, target: &Target, exe: &Path) -> Result<Change> {
         target.choice == Choice::Podbag,
         in_practice(),
     ));
-    let i = ui.menu("nav.settings", &keys)?;
-    match keys[i] {
+    let sections = keys.len();
+    keys.extend([
+        "notifications.status",
+        "notifications.history",
+        "update.check",
+        "update.install",
+    ]);
+    if keys.contains(&"settings.vm")
+        && cli::vm_status(exe).is_ok_and(|vm| vm["resourcesEditable"] == true)
+    {
+        keys.extend(["settings.cpus", "vm.memory", "vm.idleSeconds"]);
+    }
+    if keys.contains(&"settings.network") {
+        keys.extend(super::settings::NETWORK_FIELDS);
+    }
+    let rows: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let label = ui.t(key);
+            let terms = match *key {
+                "engineConfig.title" => "engineConfig",
+                "compression.label" => "compression",
+                "settings.launchAtLogin" => "startup",
+                "vm.memory" => "memory",
+                "vm.idleSeconds" => "idle",
+                "notifications.status" | "notifications.history" => "notifications",
+                "update.install" | "update.check" => "updates",
+                "terminal.newWindow" | "status.terminal" => "terminalCommand",
+                _ => key.strip_prefix("settings.").unwrap_or(""),
+            };
+            let mut search = label.to_lowercase();
+            if !terms.is_empty() {
+                search.push(' ');
+                search.push_str(
+                    &ui.t(&format!("settings.search.terms.{terms}"))
+                        .to_lowercase(),
+                );
+            }
+            if *key == "kube.localTitle" {
+                for k in ["nav.kubernetes", "kube.localNodes", "kube.localVersion"] {
+                    search.push(' ');
+                    search.push_str(&ui.t(k).to_lowercase());
+                }
+            }
+            if super::settings::NETWORK_FIELDS.contains(key) {
+                search.push(' ');
+                search.push_str(&ui.t("settings.network").to_lowercase());
+            }
+            (label, podbag::dashboard::fold_search(&search))
+        })
+        .collect();
+    let i = ui.pick_live(&ui.t("nav.settings"), |q| {
+        Ok(settings_matches(&rows, sections, q))
+    })?;
+    let key = keys[i];
+    match key {
         "settings.engine" => {
             if ui.menu("settings.engine", &["engine.connect", "action.inspect"])? == 0 {
                 return Ok(Change::Engine(resources::engine(
@@ -189,13 +290,25 @@ fn settings(ui: &mut Screen, target: &Target, exe: &Path) -> Result<Change> {
         }
         "settings.builders" => super::tools::buildx(ui, target)?,
         "engineConfig.title" => super::settings::config(ui, exe)?,
-        "settings.network" => super::settings::network(ui, exe)?,
+        "settings.network" => super::settings::network(ui, exe, None)?,
+        field if super::settings::NETWORK_FIELDS.contains(&field) => {
+            super::settings::network(ui, exe, Some(field))?
+        }
+        "kube.localTitle" => super::local_kubernetes::local_page(ui, true)?,
+        "settings.terminalCommand" => super::native::terminal_command(ui, exe)?,
+        "terminal.systemTray" => super::native::tray(ui, exe)?,
+        "terminal.newWindow" => super::native::open_terminal(ui)?,
+        "settings.notifications" | "notifications.status" | "notifications.history" => {
+            super::session::notifications(ui, key)?
+        }
+        "update.check" | "update.install" => return super::native::updates_at(ui, exe, Some(key)),
+        "settings.cpus" | "vm.memory" | "vm.idleSeconds" => return vm(ui, exe, Some(key)),
         "settings.registryProxy" => super::settings::proxy(ui, exe)?,
         "compression.label" => super::settings::compression(ui, exe)?,
         "settings.vmStorage" => super::settings::storage(ui, exe)?,
         "settings.sharedFolders" => super::settings::shares(ui, exe)?,
         "settings.syncShares" => super::settings::sync(ui, exe)?,
-        "settings.vm" => return vm(ui, exe),
+        "settings.vm" => return vm(ui, exe, None),
         "settings.updates" => return updates(ui, exe),
         "settings.language" => preferences::appearance(ui, true)?,
         "settings.theme" => preferences::appearance(ui, false)?,
@@ -213,67 +326,10 @@ fn settings(ui: &mut Screen, target: &Target, exe: &Path) -> Result<Change> {
 }
 
 fn updates(ui: &mut Screen, exe: &Path) -> Result<Change> {
-    let file = crate::preferences::file("update.json")?;
-    let read = |check| cli::updates(exe, Some(&file), check, super::now() as u64);
-    let mut versions = ui.work(&ui.t("settings.updates"), |_| Ok(read(cli::Check::Never)))?;
-    loop {
-        let mut keys = vec!["action.inspect", "update.check"];
-        if versions.newer {
-            keys.push("update.install")
-        }
-        let i = ui.menu("settings.updates", &keys)?;
-        match keys[i] {
-            "update.check" => {
-                versions = ui.work(&ui.t("update.check"), |_| Ok(read(cli::Check::Now)))?;
-                if let Some(error) = versions.error.as_ref() {
-                    return Err(Error::Failed(error.clone()));
-                }
-                ui.message(
-                    &ui.t("settings.updates"),
-                    &if versions.newer {
-                        ui.t("update.available")
-                            .replace("{version}", versions.latest.as_deref().unwrap_or(""))
-                    } else {
-                        ui.t("update.upToDate")
-                    },
-                )?;
-            }
-            "update.install" => {
-                ui.confirm(
-                    &format!("podbag → {}", versions.latest.as_deref().unwrap_or("")),
-                    "update.install",
-                )?;
-                let result = ui.work(&ui.t("update.installing"), |_| Ok(cli::upgrade(exe)))?;
-                let details = [Some(result.output.as_str()), result.command.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ui.message_with_copy(
-                    &ui.t(if result.ok {
-                        "update.done"
-                    } else {
-                        "update.failed"
-                    }),
-                    &details,
-                    result.command.as_deref().unwrap_or(&details),
-                )?;
-                #[cfg(unix)]
-                if result.needs_admin {
-                    ui.confirm(&ui.t("update.needsAdmin"), "update.openTerminal")?;
-                    return Ok(Change::UpgradeTerminal);
-                }
-                return Ok(Change::None);
-            }
-            _ => ui.message(
-                &ui.t("settings.updates"),
-                &serde_json::to_string_pretty(&versions).map_err(|e| e.to_string())?,
-            )?,
-        }
-    }
+    super::native::updates_at(ui, exe, None)
 }
 
-fn vm(ui: &mut Screen, exe: &Path) -> Result<Change> {
+fn vm(ui: &mut Screen, exe: &Path, field: Option<&str>) -> Result<Change> {
     let state = ui.work(&ui.t("settings.vm"), |_| cli::vm_status(exe))?;
     let running = state["state"] == "running";
     let mut keys = vec!["action.inspect"];
@@ -285,7 +341,13 @@ fn vm(ui: &mut Screen, exe: &Path) -> Result<Change> {
     if state["resourcesEditable"] == true {
         keys.push("settings.apply")
     }
-    let i = ui.menu("settings.vm", &keys)?;
+    let i = if let Some(field) = field {
+        keys.iter()
+            .position(|k| *k == "settings.apply")
+            .ok_or_else(|| Error::Failed(ui.t(field)))?
+    } else {
+        ui.menu("settings.vm", &keys)?
+    };
     let action = match keys[i] {
         "action.inspect" => {
             ui.message(
@@ -315,26 +377,48 @@ fn vm(ui: &mut Screen, exe: &Path) -> Result<Change> {
                 .parse()
                 .map_err(|_| Error::Failed(format!("Invalid value for {title}")))
             };
-            let cpus = number("settings.cpus", "cpus", "vCPU")?
-                .try_into()
-                .map_err(|_| Error::Failed("Invalid CPU count".into()))?;
-            let memory_mib = number("vm.memory", "memoryMiB", "MiB")?;
-            let idle_seconds = number("vm.idleSeconds", "idleSeconds", "s")?;
+            let cpus = (if field.is_none_or(|k| k == "settings.cpus") {
+                Some(number("settings.cpus", "cpus", "vCPU")?)
+            } else {
+                None
+            })
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| Error::Failed("Invalid CPU count".into()))?;
+            let memory_mib = if field.is_none_or(|f| f == "vm.memory") {
+                Some(number("vm.memory", "memoryMiB", "MiB")?)
+            } else {
+                None
+            };
+            let idle_seconds = if field.is_none_or(|f| f == "vm.idleSeconds") {
+                Some(number("vm.idleSeconds", "idleSeconds", "s")?)
+            } else {
+                None
+            };
             let restart = running
                 && ui.menu(
                     "settings.vmApplyTitle",
                     &["settings.nextStart", "settings.restartNow"],
                 )? == 1;
             let values = cli::VmSettings {
-                cpus: Some(cpus),
-                memory_mib: Some(memory_mib),
-                idle_seconds: Some(idle_seconds),
+                cpus,
+                memory_mib,
+                idle_seconds,
                 restart,
                 ..cli::VmSettings::default()
             };
             ui.confirm(
                 &format!(
-                    "{cpus} vCPU · {memory_mib} MiB · {idle_seconds}s · {}",
+                    "{} · {}",
+                    [
+                        cpus.map(|n| format!("{n} vCPU")),
+                        memory_mib.map(|n| format!("{n} MiB")),
+                        idle_seconds.map(|n| format!("{n}s"))
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · "),
                     ui.t(if restart {
                         "settings.restartNow"
                     } else {
@@ -369,4 +453,24 @@ fn vm(ui: &mut Screen, exe: &Path) -> Result<Change> {
     }
     ui.work(&ui.t(keys[i]), |_| cli::vm_action(exe, action))?;
     Ok(Change::Vm(action != "stop"))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    #[test]
+    fn exact_control_precedes_a_synonym_and_accents_are_optional() {
+        let rows = vec![
+            ("Shell".into(), "terminal command".into()),
+            ("Terminal command".into(), "terminal command".into()),
+            (
+                "Mémoire".into(),
+                podbag::dashboard::fold_search("Mémoire RAM"),
+            ),
+        ];
+        assert_eq!(settings_matches(&rows, 2, "terminal command")[0].0, 1);
+        assert_eq!(settings_matches(&rows, 2, "memoire")[0].0, 2);
+        assert_eq!(settings_matches(&rows, 2, "RAM")[0].0, 2);
+        assert_eq!(settings_matches(&rows, 2, "").len(), 2);
+    }
 }

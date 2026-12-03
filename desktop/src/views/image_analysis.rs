@@ -282,10 +282,7 @@ fn severity_colors(ui: &Ui, severity: Severity) -> (Color, Color) {
 }
 
 fn summary(ui: &mut Ui, area: Rect, y: f32, tr: Tr, report: &Report) -> f32 {
-    let counts = report.findings.iter().fold([0; 5], |mut counts, finding| {
-        counts[finding.severity as usize] += 1;
-        counts
-    });
+    let counts = report.severity_counts();
     let w = (area.w - 32.) / 5.;
     for (i, (severity, count)) in Severity::ALL.into_iter().zip(counts).enumerate() {
         let x = area.x + i as f32 * (w + 8.);

@@ -28,6 +28,8 @@ pub const HAS_TRAY: bool = cfg!(any(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open,
+    OpenTui,
+    TuiSettings,
     Update,
     Settings,
     /// Point the `docker` command at podbag.
@@ -47,6 +49,8 @@ impl Action {
     pub fn from_id(id: &str) -> Option<Action> {
         Some(match id {
             "open" => Action::Open,
+            "open-tui" => Action::OpenTui,
+            "tui-settings" => Action::TuiSettings,
             "update" => Action::Update,
             "settings" | "app-settings" => Action::Settings,
             "docker-podbag" => Action::DockerPodbag,
@@ -68,6 +72,7 @@ pub enum NativeMsg {
     Action(Action),
     /// The pointer entered or clicked the tray item: read the engine's state now.
     TrayHover,
+    HideToTray,
     /// Background work for the tray ended: show the core's state again.
     TrayRefresh,
 }
@@ -88,6 +93,7 @@ pub struct Native {
     tray: Option<Box<dyn TrayView>>,
     /// Closing hides the window.
     hide_on_close: bool,
+    tray_lease: Option<podbag_desktop_core::system_tray::Registration>,
 }
 
 impl Native {
@@ -100,6 +106,7 @@ impl Native {
             send,
             tray: None,
             hide_on_close,
+            tray_lease: None,
         }
     }
 
@@ -107,6 +114,11 @@ impl Native {
     pub fn set_tray(&mut self, mut tray: Box<dyn TrayView>) {
         tray.show(&self.api.tray());
         self.tray = Some(tray);
+    }
+
+    /// Keep the tray registered while this native event loop is alive.
+    pub fn register_tray(&mut self, lease: podbag_desktop_core::system_tray::Registration) {
+        self.tray_lease = Some(lease);
     }
 
     fn refresh_tray(&mut self) {
@@ -138,6 +150,16 @@ impl Native {
     pub fn act(&mut self, action: Action, cx: &mut Cx) {
         match action {
             Action::Open => self.show_window(cx),
+            Action::OpenTui => self.background(|api| {
+                if let Err(e) = api.open_terminal("tui") {
+                    eprintln!("podbag-desktop: {e}");
+                }
+            }),
+            Action::TuiSettings => self.background(|api| {
+                if let Err(e) = api.open_terminal("tui-settings") {
+                    eprintln!("podbag-desktop: {e}");
+                }
+            }),
             Action::Update => {
                 self.show_window(cx);
                 self.desktop.open_section("updates");
@@ -208,6 +230,7 @@ impl UiApp for Native {
                 std::thread::spawn(move || api.refresh(true));
             }
             NativeMsg::TrayRefresh => self.refresh_tray(),
+            NativeMsg::HideToTray => self.close_requested(cx),
         }
         self.after();
     }
@@ -252,6 +275,8 @@ mod tests {
     fn menu_ids_map_to_their_actions() {
         for (id, action) in [
             ("open", Action::Open),
+            ("open-tui", Action::OpenTui),
+            ("tui-settings", Action::TuiSettings),
             ("update", Action::Update),
             ("settings", Action::Settings),
             ("app-settings", Action::Settings),

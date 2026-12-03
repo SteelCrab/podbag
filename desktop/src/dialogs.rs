@@ -4,11 +4,15 @@
 //! from Docker and the run form, which their views paint. Escape closes them; Tab stays inside
 //! them.
 
+mod star_scene;
+
+use std::time::Instant;
+
 use podbag_desktop_core::Kind;
 use podbag_desktop_core::vm::VmSettings;
 use podbag_ui::ui::Ui;
 use podbag_ui::widgets::button::{self, Kind as ButtonKind};
-use podbag_ui::widgets::dialog::{buttons_row, dialog};
+use podbag_ui::widgets::dialog::{buttons_row, dialog, opening_dialog};
 use podbag_ui::widgets::logs::{LogView, log_view};
 use podbag_ui::widgets::text_field::text_field;
 use podbag_ui::winit::keyboard::NamedKey;
@@ -106,7 +110,10 @@ pub enum Dialog {
         lines: LogView,
     },
     /// The first launch: star the project on GitHub?
-    Star,
+    Star {
+        first_frame: Option<Instant>,
+        playback: star_scene::Playback,
+    },
     /// Once: turn on image compression?
     Compression,
     Migration(Box<crate::views::migrate::MigrationDialog>),
@@ -114,6 +121,7 @@ pub enum Dialog {
     Run(Box<crate::views::run::RunForm>),
 }
 
+pub const STAR_PLAYBACK: Id = Id(0x7374_6172_706c_6179);
 pub const ID: Id = Id(0x6469_616c_6f67);
 pub const CANCEL: Id = Id(0x6469_616c_6f68);
 pub const YES: Id = Id(0x6469_616c_6f69);
@@ -121,6 +129,13 @@ pub const LATER: Id = Id(0x6469_616c_6f6a);
 pub const INPUT: Id = Id(0x6469_616c_6f6b);
 
 impl Dialog {
+    pub fn star() -> Self {
+        Self::Star {
+            first_frame: None,
+            playback: Default::default(),
+        }
+    }
+
     pub fn confirm(tr: &Tr, text: String, yes: Option<String>, then: Then) -> Dialog {
         Dialog::Confirm {
             title: tr.t("confirm.title"),
@@ -205,11 +220,33 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
             }
             false
         }
-        Dialog::Star => dialog(ui, ID, 440., |ui, r| {
-            let mut y = r.y;
+        Dialog::Star {
+            first_frame,
+            playback,
+        } => opening_dialog(ui, ID, 440., first_frame, |ui, r, elapsed| {
+            let stage = r.with_h(120.);
+            star_scene::paint(ui, stage, elapsed, playback);
+            let mut y = stage.bottom() + 14.;
             y += heading(ui, r.x, y, r.w, &tr.t("star.title")) + 10.;
             y += ui.paragraph(r.x, y, r.w, &tr.t("star.text"), ui.style(), t.ink2) + 18.;
             let (skip, open) = (tr.t("star.skip"), tr.t("star.open"));
+            let (icon, label) = if playback.paused() {
+                (crate::icons::Icon::Start, "action.resume")
+            } else {
+                (crate::icons::Icon::Pause, "action.pause")
+            };
+            if button::icon_button(
+                ui,
+                STAR_PLAYBACK,
+                Rect::new(r.x, y, 32., 32.),
+                icon.id(),
+                &tr.t(label),
+                button::IconKind::Plain,
+                true,
+            ) {
+                playback.toggle(elapsed);
+                ui.repaint();
+            }
             let star = Some(crate::icons::Icon::Star.id());
             let widths = [
                 button::width(ui, &open, star, false),
@@ -435,7 +472,7 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
         {
             crate::views::local_kubernetes::open_installer(d);
         }
-        Outcome::Close if matches!(dlg, Dialog::Star) => {
+        Outcome::Close if matches!(dlg, Dialog::Star { .. }) => {
             crate::views::notices::star_answered(d, false)
         }
         // Escape is Not now too.
@@ -507,7 +544,7 @@ fn finish(d: &mut Desktop, ui: &mut Ui, dlg: Dialog, yes: bool) {
                 crate::views::sync_shares::act(d, podbag_desktop_core::vm::SyncAction::Remove(name))
             }
         },
-        Dialog::Star => crate::views::notices::star_answered(d, true),
+        Dialog::Star { .. } => crate::views::notices::star_answered(d, true),
         Dialog::Compression => crate::views::compression::answer(d, true),
         Dialog::Choose { mut change, .. } => {
             change.restart = yes;

@@ -1,4 +1,5 @@
 use crate::args::LabCmd;
+pub(crate) mod browser;
 use podbag::volume_lesson::{self, Module};
 #[cfg(unix)]
 mod containers;
@@ -122,7 +123,7 @@ pub fn command(cmd: LabCmd) -> i32 {
                     if tui {
                         args.push("--tui".into());
                     }
-                    let code = podbag::windows::forward(&args, &[]);
+                    let code = browser::forward(&dir, &args)?;
                     if code != 0 {
                         return Err(io::Error::other("The lab did not finish in WSL."));
                     }
@@ -169,6 +170,7 @@ fn course_tui(cmd: &crate::args::Cmd) -> Option<(bool, bool)> {
             once,
             no_mouse,
             engine: None,
+            ..
         } => Some((once, !no_mouse)),
         _ => None,
     }
@@ -473,6 +475,7 @@ pub fn scoped(root: &Path, cmd: crate::args::Cmd) -> i32 {
                 once,
                 Some(Choice::Socket(volume_lesson::containers::socket(root))),
                 mouse,
+                matches!(cmd, crate::args::Cmd::Tui { settings: true, .. }),
             );
         }
         let result = if course {
@@ -539,7 +542,8 @@ pub fn scoped(root: &Path, cmd: crate::args::Cmd) -> i32 {
             once,
             no_mouse,
             engine: None,
-        } => crate::tui::run(once, Some(Choice::Socket(socket)), !no_mouse),
+            settings,
+        } => crate::tui::run(once, Some(Choice::Socket(socket)), !no_mouse, settings),
         _ => {
             eprintln!(
                 "podbag: this practice shell supports podbag volume and podbag tui. Type exit to leave."

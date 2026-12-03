@@ -1494,7 +1494,7 @@ podbag lab remove container-network
 |---|---|
 | `a` or `F2` | Open the actions menu from a resource list |
 | `1`–`4`, `Tab`, `←` `→` | Switch the list |
-| `Alt+←`, `Alt+→` | Go back or forward through the lists visited |
+| `Alt+←`, `Alt+→` | Revisit lists, details, Kubernetes resources and tutorial modules |
 | `v` | Create a named volume from Volumes |
 | `F5` | Refresh the current resources |
 | `F6` / `F7` / `F8` / `F9` | Open Kubernetes / migration / tutorials / settings |
@@ -1514,6 +1514,12 @@ podbag lab remove container-network
 | `?` | All keys |
 | `q` | Quit |
 
+Use `Alt+Left` and `Alt+Right` to revisit lists, details, logs, Kubernetes
+resources and tutorial modules. Opening a history entry reads its current
+data. In logs, `w` wraps long lines and `f` toggles follow. Press `N` to
+read the last 50 task results. Settings lets you clear this history and choose
+whether routine messages appear. Errors always appear.
+
 #### Actions
 
 - Press `a` from any resource list.
@@ -1523,18 +1529,21 @@ podbag lab remove container-network
 | Entry | What you can do |
 |---|---|
 | Run container | Create and start a container on the selected engine. From Images, the form starts with the selected image. Set the name, ports, environment, mounts, command, restart policy and automatic removal. A missing image is pulled first. The new container opens in Logs |
+| Image details (tags, files and layers) | Browse image aliases and repository digests, compare stored and original sizes, see file owners and jump from a file to the layer that created it. File and layer reports depend on engine support |
 | Scan image | Run local Trivy on the selected engine’s image. Browse packages and findings by severity. From Images the scan uses the selected row |
 | Models | Start or stop a private Ollama runner, pull a model, generate text and unload the model. Esc during a download or generation stops the runner. Quitting the TUI stops its runner |
 | Extensions | Install a local manifest, enable or disable the extension, view its content, change engine-summary permission or remove it. Desktop and TUI share installed extensions and models |
 | Create volume | Create a named volume on the selected engine |
 | Pull image / Log in | Choose a registry, sign in, search Docker Hub or pull a reference |
 | Import from Docker | With Podbag selected, copy one or more tagged images from Docker. Press `Space` to mark tags and `Enter` to review |
-| Kubernetes | Install, inspect, reset or remove the local Kind cluster. Choose a version, node count and, on macOS, a provider. To browse resources, choose a context, current or all namespaces, and Pods, Services, Deployments or PVCs. On OpenShift, Routes are also listed. Filter rows, inspect JSON or refresh |
+| Kubernetes | Install, inspect, reset or remove the local Kind cluster. Choose a version, node count and, on macOS, a provider. To browse resources, choose a context, current or all namespaces, and Pods, Services, Deployments or PVCs. On OpenShift, open a Route in the browser or inspect its current definition. Local cluster jobs continue when you leave the progress screen. Reopen Kubernetes or Settings → Local Kubernetes to see the result. Filter rows, inspect JSON or refresh |
 | Migrate | Browse all local engines or select a source. Choose a resource and destination. For Kubernetes, choose the destination namespace. Review the transfer, follow its progress and verify the destination |
-| Tutorials | Install a local `.podbag` lesson, create a practice volume, edit JSON, serve it over HTTP, read the response and remove the module. `Ctrl+S` saves the file |
+| Tutorials | Browse installed and available courses, search translated steps and commands, refresh the catalog and manage installations. Open a study guide, launch CLI or TUI practice, or install a local `.podbag` lesson, create a practice volume, edit JSON, serve it over HTTP, read the response and remove the module. `Ctrl+S` saves the file |
 | Settings | Connect to an engine, inspect it, check for updates, install an update, open a host shell or the project page. Set the terminal language and theme. Manage sign-in startup when Podbag Desktop is installed |
 | Settings → Virtual machine | With Podbag selected on macOS or Windows, inspect, start, stop or restart the VM. On macOS, change CPU, memory and idle timeout. Choose whether to restart immediately or apply the changes at the next start |
 
+- Open Settings directly with `podbag tui --settings`. Type a setting name or a related term to find controls, including VM resource and network fields. The VM summary shows the running container count, CPU use and memory when the host reports them.
+- Use **Terminal command** to manage the standalone CLI. **Updates** reports and updates the installed Desktop package and CLI. **System tray** starts the installed native tray. The tray can reopen the TUI after its terminal closes. Use **New terminal window** to open a host terminal. Press `t` on a running container to open its shell in a new window, or `e` to use the current one.
 - In **Settings** (`F9`), **Builders** manages Buildx builders for the selected local endpoint.
   With the local Podbag engine selected, edit and validate `config.toml`, change bridge and DNS defaults,
   or configure idle image compression. Registry proxy settings are available on Linux and macOS.

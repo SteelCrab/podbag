@@ -1025,19 +1025,34 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(layer).unwrap();
         let gz = gz.finish().unwrap();
-        let cfg = config(&[digest(layer)], "/oci");
+        let types = [
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.oci.image.config.v1+json",
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        ];
+        layout(layer, &gz, types, "/oci", name)
+    }
+
+    /// An OCI layout of one image. `blob` is `layer` as the archive holds it; `types` are
+    /// the media types of the manifest, the config and the layer.
+    fn layout(
+        layer: &[u8],
+        blob: &[u8],
+        types: [&str; 3],
+        cmd: &str,
+        name: &str,
+    ) -> (Vec<u8>, String) {
+        let cfg = config(&[digest(layer)], cmd);
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
-                       "digest": digest(&cfg), "size": cfg.len()},
-            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                        "digest": digest(&gz), "size": gz.len()}],
+            "mediaType": types[0],
+            "config": {"mediaType": types[1], "digest": digest(&cfg), "size": cfg.len()},
+            "layers": [{"mediaType": types[2], "digest": digest(blob), "size": blob.len()}],
         }))
         .unwrap();
         let index = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
-            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "manifests": [{"mediaType": types[0],
                            "digest": digest(&manifest), "size": manifest.len(),
                            "annotations": {"io.containerd.image.name": name,
                                            "org.opencontainers.image.ref.name": "latest"}}],
@@ -1046,7 +1061,7 @@ mod tests {
         let tar = tar_of(&[
             ("oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#),
             (&format!("blobs/sha256/{}", hex(&cfg)), &cfg),
-            (&format!("blobs/sha256/{}", hex(&gz)), &gz),
+            (&format!("blobs/sha256/{}", hex(blob)), blob),
             (&format!("blobs/sha256/{}", hex(&manifest)), &manifest),
             ("index.json", &index),
         ]);
@@ -1104,6 +1119,30 @@ mod tests {
         assert_eq!(name, "docker.io/local/oci:v1");
         let (_, by_prefix) = store.find(&config_digest["sha256:".len()..][..12]).unwrap();
         assert_eq!(by_prefix.digest, manifest_digest);
+    }
+
+    /// `ctr images export` keeps the layers of a Docker image as it holds them: plain tar.
+    #[test]
+    fn loads_a_containerd_export_with_plain_docker_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(&tmp);
+        let l = layer(&[("etc/os", b"plain")]);
+        let types = [
+            "application/vnd.docker.distribution.manifest.v2+json",
+            "application/vnd.docker.container.image.v1+json",
+            "application/vnd.docker.image.rootfs.diff.tar",
+        ];
+        let (archive, manifest_digest) =
+            layout(&l, &l, types, "/plain", "docker.io/local/plain:v1");
+        let report = store
+            .load(&mut archive.as_slice(), u64::MAX, &none)
+            .unwrap();
+        assert_eq!(report.names, ["docker.io/local/plain:v1"]);
+        let (_, record) = store.find("local/plain:v1").unwrap();
+        assert_eq!(record.digest, manifest_digest);
+        assert_eq!(record.diff_ids, [digest(&l)]);
+        let root = store.rootfs_path(&record.digest);
+        assert_eq!(std::fs::read(root.join("etc/os")).unwrap(), b"plain");
     }
 
     #[cfg(target_os = "linux")]

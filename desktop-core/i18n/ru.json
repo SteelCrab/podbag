@@ -531,6 +531,8 @@
   "tray.vmStopped": "ВМ: остановлена",
   "tray.running": "Работают: {n}",
   "tray.runningUnknown": "Работают: –",
+  "tray.openTui": "Открыть терминальную панель",
+  "tray.tuiSettings": "Настройки терминальной панели…",
   "tray.open": "Открыть podbag",
   "tray.startVm": "Запустить ВМ",
   "tray.stopVm": "Остановить ВМ",

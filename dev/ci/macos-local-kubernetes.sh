@@ -107,3 +107,8 @@ test_bin=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "po
 cp "$test_bin" "$scratch/app/podbag-test"
 "$scratch/app/podbag-test" "$test_name" --ignored --exact --nocapture | tee "$scratch/test.log"
 grep -qFx "test $test_name ... ok" "$scratch/test.log"
+# The guest starts its agent again when it ends, and the test can pass over that.
+if grep -F -A 24 "the VM agent ended" "$PODBAG_MAC_HOME/console.log"; then
+  echo "The VM agent ended during the test." >&2
+  exit 1
+fi

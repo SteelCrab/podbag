@@ -531,6 +531,8 @@
   "tray.vmStopped": "VM: 꺼짐",
   "tray.running": "실행 중: {n}",
   "tray.runningUnknown": "실행 중: –",
+  "tray.openTui": "터미널 대시보드 열기",
+  "tray.tuiSettings": "터미널 대시보드 설정…",
   "tray.open": "podbag 열기",
   "tray.startVm": "VM 시작",
   "tray.stopVm": "VM 중지",

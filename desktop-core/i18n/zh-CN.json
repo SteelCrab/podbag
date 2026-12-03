@@ -531,6 +531,8 @@
   "tray.vmStopped": "虚拟机：已停止",
   "tray.running": "运行中：{n}",
   "tray.runningUnknown": "运行中：–",
+  "tray.openTui": "打开终端面板",
+  "tray.tuiSettings": "终端面板设置…",
   "tray.open": "打开 podbag",
   "tray.startVm": "启动虚拟机",
   "tray.stopVm": "停止虚拟机",

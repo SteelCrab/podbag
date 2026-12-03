@@ -531,6 +531,8 @@
   "tray.vmStopped": "VM: detenida",
   "tray.running": "En ejecución: {n}",
   "tray.runningUnknown": "En ejecución: –",
+  "tray.openTui": "Abrir el panel de terminal",
+  "tray.tuiSettings": "Ajustes del panel de terminal…",
   "tray.open": "Abrir podbag",
   "tray.startVm": "Iniciar la VM",
   "tray.stopVm": "Detener la VM",

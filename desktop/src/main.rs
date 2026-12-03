@@ -45,7 +45,15 @@ fn webview_data() -> Option<PathBuf> {
     dir
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    let terminal_tray = std::env::args_os().any(|a| a == "--tui-tray");
+    if terminal_tray && !podbag_desktop::platform::HAS_TRAY {
+        eprintln!("This build has no system tray support");
+        return std::process::ExitCode::FAILURE;
+    }
+    if terminal_tray && podbag_desktop_core::system_tray::running().unwrap_or(false) {
+        return std::process::ExitCode::SUCCESS;
+    }
     let mock = std::env::args().any(|a| a == "--mock")
         || std::env::var("PODBAG_DESKTOP_MOCK").is_ok_and(|v| !v.is_empty() && v != "0");
     // Debug builds: a window that floats without taking the focus, and preview commands
@@ -120,7 +128,7 @@ fn main() {
         height: 800.,
         min_size: Some((560., 480.)),
         titlebar_drag: Some(podbag_desktop::shell::TITLEBAR_DRAG),
-        activate: !shot,
+        activate: !shot && !terminal_tray,
         always_on_top: shot,
         debug: std::env::var_os("PODBAG_DESKTOP_LOG").is_some(),
         icon: Some(images::window_icon()),
@@ -129,15 +137,46 @@ fn main() {
         ..WindowOptions::default()
     };
     // Runs on the main thread once the event loop runs, as the tray and menus need.
-    app.run(window, move || {
-        let tray = start_tray(&backend);
+    let mut outcome = std::process::ExitCode::SUCCESS;
+    app.run(window, || {
+        let mut lease = None;
+        let mut existing = false;
+        let mut tray = start_tray(&backend);
+        if tray.is_some() && (!mock || terminal_tray) {
+            let sender = send.clone();
+            match podbag_desktop_core::system_tray::register(move || {
+                sender(NativeMsg::Action(podbag_desktop::platform::Action::Quit));
+            }) {
+                Ok(Some(file)) => lease = Some(file),
+                Ok(None) => {
+                    existing = true;
+                    tray = None;
+                }
+                Err(e) => eprintln!("podbag-desktop: cannot register the tray: {e}"),
+            }
+        }
+        if terminal_tray {
+            if lease.is_some() {
+                send(NativeMsg::HideToTray);
+            } else {
+                if !existing {
+                    eprintln!("No system tray available in this desktop session");
+                    outcome = std::process::ExitCode::FAILURE;
+                }
+                send(NativeMsg::Action(podbag_desktop::platform::Action::Quit));
+            }
+        }
         let desktop = Desktop::new(backend, events, options);
         let mut native = Native::new(desktop, send, tray.is_some());
+        if let Some(file) = lease {
+            native.register_tray(file);
+        }
         if let Some(tray) = tray {
             native.set_tray(tray);
         }
         UiView::new(native)
     });
+    outcome
 }
 
 fn click_at(line: &str) -> Option<Point> {

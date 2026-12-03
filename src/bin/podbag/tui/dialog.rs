@@ -12,11 +12,12 @@ use std::{
     collections::BTreeSet,
     io::{self, Write},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub enum Error {
     Back,
+    Navigate(isize),
     Failed(String),
     Io(io::Error),
 }
@@ -40,6 +41,9 @@ impl From<ApiError> for Error {
 pub struct Screen<'a> {
     pub terminal: &'a mut DefaultTerminal,
     pub look: &'a mut Appearance,
+    pub history: &'a mut super::session::History,
+    pub notices: &'a mut super::session::Notices,
+    pub cluster: &'a mut super::local_kubernetes::Job,
 }
 
 fn input_event() -> Result<Event> {
@@ -48,6 +52,15 @@ fn input_event() -> Result<Event> {
         if let Event::Key(k) = &e {
             if k.kind == KeyEventKind::Release {
                 continue;
+            }
+            if k.modifiers.contains(KeyModifiers::ALT)
+                && matches!(k.code, KeyCode::Left | KeyCode::Right)
+            {
+                return Err(Error::Navigate(if k.code == KeyCode::Left {
+                    -1
+                } else {
+                    1
+                }));
             }
             if k.code == KeyCode::Esc
                 || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
@@ -60,6 +73,18 @@ fn input_event() -> Result<Event> {
 }
 
 impl Screen<'_> {
+    pub(super) fn next_event(&self) -> Result<Event> {
+        loop {
+            match input_event() {
+                Err(Error::Navigate(step)) if !self.history.can_step(step) => continue,
+                other => return other,
+            }
+        }
+    }
+    pub fn visit_training(&mut self, id: &str) {
+        self.history
+            .visit(super::session::Route::Training(id.into()));
+    }
     pub fn t(&self, key: &str) -> String {
         self.look.text(key)
     }
@@ -86,21 +111,42 @@ impl Screen<'_> {
         Ok(self.select(title, rows, false)?[0])
     }
     pub fn select(&mut self, title: &str, rows: &[String], multi: bool) -> Result<Vec<usize>> {
+        self.select_rows(title, multi, false, |q| {
+            Ok(rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    let text = row.to_lowercase();
+                    q.split_whitespace().all(|word| text.contains(word))
+                })
+                .map(|(i, row)| (i, row.clone()))
+                .collect())
+        })
+    }
+
+    /// A searchable picker whose rows may change while it is open.
+    pub fn pick_live(
+        &mut self,
+        title: &str,
+        rows: impl FnMut(&str) -> Result<Vec<(usize, String)>>,
+    ) -> Result<usize> {
+        Ok(self.select_rows(title, false, true, rows)?[0])
+    }
+
+    fn select_rows(
+        &mut self,
+        title: &str,
+        multi: bool,
+        live: bool,
+        mut rows: impl FnMut(&str) -> Result<Vec<(usize, String)>>,
+    ) -> Result<Vec<usize>> {
         let mut cursor = 0usize;
         let mut query = String::new();
         let mut chosen = BTreeSet::new();
         let mut state = ListState::default();
         let style = self.look.style();
         loop {
-            let q = query.to_lowercase();
-            let visible: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    let text = s.to_lowercase();
-                    q.split_whitespace().all(|word| text.contains(word))
-                })
-                .collect();
+            let visible = rows(&query.to_lowercase())?;
             cursor = cursor.min(visible.len().saturating_sub(1));
             state.select((!visible.is_empty()).then_some(cursor));
             let hints = if multi {
@@ -159,7 +205,10 @@ impl Screen<'_> {
                     foot,
                 );
             })?;
-            match input_event()? {
+            if live && !event::poll(Duration::from_millis(800))? {
+                continue;
+            }
+            match self.next_event()? {
                 Event::Key(KeyEvent { code, .. }) => match code {
                     KeyCode::Up => cursor = cursor.saturating_sub(1),
                     KeyCode::Down => cursor = cursor.saturating_add(1),
@@ -265,7 +314,7 @@ impl Screen<'_> {
                 );
                 f.render_widget(Paragraph::new(hint).style(style), foot);
             })?;
-            match input_event()? {
+            match self.next_event()? {
                 Event::Key(k) => match k.code {
                     KeyCode::Enter if !multiline => return Ok(value.iter().collect()),
                     KeyCode::Char('s')
@@ -315,6 +364,11 @@ impl Screen<'_> {
             }
         }
     }
+    pub fn outcome(&mut self, title: &str, body: &str, error: bool) -> Result<()> {
+        self.notices
+            .record(super::now(), &format!("{title} · {body}"), error);
+        self.message(title, body)
+    }
     pub fn message(&mut self, title: &str, body: &str) -> Result<()> {
         self.message_with_copy(title, body, body)
     }
@@ -338,7 +392,7 @@ impl Screen<'_> {
                 );
                 f.render_widget(p.block(block).scroll((scroll, 0)), f.area());
             })?;
-            if let Event::Key(k) = input_event()? {
+            if let Event::Key(k) = self.next_event()? {
                 match k.code {
                     KeyCode::Char('y') => {
                         let mut out = io::stdout().lock();
@@ -364,15 +418,7 @@ impl Screen<'_> {
         title: &str,
         task: impl FnOnce(&dyn Fn(&str)) -> std::result::Result<T, String> + Send,
     ) -> Result<T> {
-        self.run_work(title, false, None, task)
-    }
-
-    pub fn timed_work<T: Send>(
-        &mut self,
-        title: &str,
-        task: impl FnOnce() -> std::result::Result<T, String> + Send,
-    ) -> Result<T> {
-        self.run_work(title, true, None, |_| task())
+        self.run_work(title, None, task)
     }
 
     pub fn work_until<T: Send>(
@@ -386,17 +432,15 @@ impl Screen<'_> {
         } else {
             title.to_owned()
         };
-        self.run_work(&title, false, cancel, task)
+        self.run_work(&title, cancel, task)
     }
 
     fn run_work<T: Send>(
         &mut self,
         title: &str,
-        timed: bool,
         cancel: Option<&dyn Fn()>,
         task: impl FnOnce(&dyn Fn(&str)) -> std::result::Result<T, String> + Send,
     ) -> Result<T> {
-        let started = Instant::now();
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let job = scope.spawn(move || {
@@ -407,13 +451,6 @@ impl Screen<'_> {
             let mut phase = String::new();
             let mut cancelled = false;
             loop {
-                if timed {
-                    let elapsed = started.elapsed();
-                    let frame = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-                        [(elapsed.as_millis() / 100 % 10) as usize];
-                    let seconds = elapsed.as_secs();
-                    phase = format!("{frame}  {title}   {}:{:02}", seconds / 60, seconds % 60);
-                }
                 self.terminal.draw(|f| {
                     f.render_widget(
                         Paragraph::new(phase.as_str())

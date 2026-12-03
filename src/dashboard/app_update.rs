@@ -166,6 +166,17 @@ pub fn install(
     wanted: Option<&Version>,
     current: &Version,
 ) -> Result<Restart, String> {
+    let app = std::env::current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
+    install_for(installer, wanted, current, &app)
+}
+
+/// Install on behalf of the Desktop executable and restart it after this process exits.
+pub fn install_for(
+    installer: &Installer,
+    wanted: Option<&Version>,
+    current: &Version,
+    _desktop_exe: &Path,
+) -> Result<Restart, String> {
     let release = upgrade::fetch_release(wanted)?;
     let to = &release.version;
     if wanted.is_none() && to <= current {
@@ -182,7 +193,7 @@ pub fn install(
         #[cfg(target_os = "linux")]
         Installer::Deb | Installer::Rpm => linux::install(installer, &release, &asset),
         #[cfg(windows)]
-        Installer::Msi => windows::install(&release, &asset),
+        Installer::Msi => windows::install(&release, &asset, _desktop_exe),
         #[allow(unreachable_patterns)]
         _ => Err("this package does not belong to this system".into()),
     }
@@ -379,7 +390,7 @@ pub fn windows_script(pid: u32, msi: &Path, exe: &Path, dir: &Path) -> String {
 mod windows {
     use super::*;
 
-    pub fn install(release: &Release, asset: &str) -> Result<Restart, String> {
+    pub fn install(release: &Release, asset: &str, exe: &Path) -> Result<Restart, String> {
         let dir =
             std::env::temp_dir().join(format!("podbag-desktop-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -389,7 +400,6 @@ mod windows {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
         let mut cmd = Command::new("powershell.exe");
         cmd.args([
             "-NoProfile",
@@ -398,7 +408,7 @@ mod windows {
             "Hidden",
             "-Command",
         ])
-        .arg(windows_script(std::process::id(), &msi, &exe, &dir));
+        .arg(windows_script(std::process::id(), &msi, exe, &dir));
         Ok(Restart(cmd))
     }
 }

@@ -196,7 +196,7 @@ pub fn command(d: &mut Desktop, line: &str) {
                 d.notices.cli = d.api.terminal_command();
             }
         }
-        ["star"] => d.open_dialog(crate::dialogs::Dialog::Star),
+        ["star"] => d.open_dialog(crate::dialogs::Dialog::star()),
         ["models", action, rest @ ..] => {
             use podbag_desktop_core::model_runner::Action;
             let text = rest.join(" ");

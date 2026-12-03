@@ -43,7 +43,7 @@ pub struct Notices {
 /// of the terminal command.
 pub fn start(d: &mut Desktop) {
     if d.api.take_star_prompt() {
-        d.open_dialog(Dialog::Star);
+        d.open_dialog(Dialog::star());
     } else {
         compression::prompt(d);
     }

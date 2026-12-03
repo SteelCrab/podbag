@@ -237,6 +237,9 @@ fn setup() -> Vec<Error> {
         set_clock(time);
     }
     let _ = rustix::system::sethostname(b"podbag");
+    // The kernel logs the fault of a process that a signal ends (arm64 has it off): the
+    // log explains an agent that ended, see `fault_report`.
+    let _ = std::fs::write("/proc/sys/debug/exception-trace", "1");
     loopback_up();
     let pnp = std::fs::read_to_string("/proc/net/pnp").unwrap_or_default();
     if let Err(e) = std::fs::write("/etc/resolv.conf", resolv_conf(&pnp)) {
@@ -417,11 +420,57 @@ fn reap_until_poweroff(signals: &[i32], mut agent: Option<libc::pid_t>) -> ! {
             }
             if Some(pid) == agent {
                 eprintln!("podbag: the VM agent ended (status {status:#x}); starting it again");
+                if libc::WIFSIGNALED(status) {
+                    for line in fault_report(&kernel_log(), pid) {
+                        eprintln!("podbag: kernel: {line}");
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 agent = start_agent();
             }
         }
     }
+}
+
+/// The most lines of the kernel's log that one ended agent adds to the console.
+const FAULT_LINES: usize = 24;
+
+/// What the kernel still holds of its log.
+fn kernel_log() -> String {
+    // The log buffer of this kernel is at most 128 KiB.
+    let mut log = vec![0u8; 1 << 17];
+    // SAFETY: klogctl's "read all" (3) fills at most `len` bytes of the buffer.
+    let n = unsafe { libc::klogctl(3, log.as_mut_ptr().cast(), log.len() as libc::c_int) };
+    log.truncate(usize::try_from(n).unwrap_or(0));
+    String::from_utf8_lossy(&log).into_owned()
+}
+
+/// What the kernel logged about process `pid` when a signal ended it: from the first line
+/// that names it (as `program[pid]`: the fault's address, instruction and file) to the end
+/// of the log, at most [`FAULT_LINES`] lines. The log's last lines when none names it.
+fn fault_report(log: &str, pid: libc::pid_t) -> Vec<&str> {
+    // A line is `<level>[time] text`: the level is of no use on the console.
+    let lines: Vec<&str> = log
+        .lines()
+        .map(|line| match line.split_once('>') {
+            Some((level, rest)) if level.starts_with('<') => rest,
+            _ => line,
+        })
+        .collect();
+    let named = format!("[{pid}]");
+    let from = lines
+        .iter()
+        .rposition(|line| line.contains(&named))
+        .map(|last| {
+            // The lines of one fault follow each other: go back to its first.
+            let mut first = last;
+            while first > 0 && last - first + 1 < FAULT_LINES && lines[first - 1].contains(&named) {
+                first -= 1;
+            }
+            first
+        })
+        .unwrap_or(lines.len().saturating_sub(FAULT_LINES / 4));
+    lines[from..].iter().copied().take(FAULT_LINES).collect()
 }
 
 /// End every process, flush the disks, and turn the VM off.
@@ -465,6 +514,45 @@ pub fn power_off() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_report_starts_at_the_agents_fault() {
+        let log = "<6>[   10.000000] podbag0: port 1(veth1) entered forwarding state\n\
+                   <6>[   55.120000] init[77]: segfault at 10 ip 00005581c2a5f1c3 sp 00007ffd4c3a2b50 error 4 in init[5f1c3,5581c2a00000+2e8000]\n\
+                   <6>[   55.120010] Code: 48 8b 47 10\n\
+                   <6>[   55.300000] podbag0: port 2(veth2) entered disabled state\n";
+        assert_eq!(
+            fault_report(log, 77),
+            [
+                "[   55.120000] init[77]: segfault at 10 ip 00005581c2a5f1c3 sp 00007ffd4c3a2b50 error 4 in init[5f1c3,5581c2a00000+2e8000]",
+                "[   55.120010] Code: 48 8b 47 10",
+                "[   55.300000] podbag0: port 2(veth2) entered disabled state",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fault_report_without_the_agent_is_the_end_of_the_log() {
+        let log: String = (0..40)
+            .map(|i| format!("<6>[ {i}.000000] line {i}\n"))
+            .collect();
+        let report = fault_report(&log, 77);
+        assert_eq!(report.len(), FAULT_LINES / 4);
+        assert_eq!(report.last(), Some(&"[ 39.000000] line 39"));
+        // Another process with these digits in its number is not the agent.
+        assert_eq!(fault_report("<6>[ 1.0] init[177]: segfault\n", 77).len(), 1);
+        assert!(fault_report("", 77).is_empty());
+    }
+
+    #[test]
+    fn a_fault_report_is_short() {
+        let log: String = (0..100)
+            .map(|i| format!("<4>[ {i}.000000] init[77]: trace {i}\n"))
+            .collect();
+        let report = fault_report(&log, 77);
+        assert_eq!(report.len(), FAULT_LINES);
+        assert_eq!(report.last(), Some(&"[ 99.000000] init[77]: trace 99"));
+    }
 
     #[test]
     fn the_clock_comes_from_the_command_line() {

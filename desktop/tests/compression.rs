@@ -297,11 +297,11 @@ fn another_dialog_puts_the_question_off_and_the_star_prompt_comes_first() {
         first_launch: true,
         ..MockOptions::default()
     });
-    assert!(matches!(app(&h).dialog, Some(dialogs::Dialog::Star)));
+    assert!(matches!(app(&h).dialog, Some(dialogs::Dialog::Star { .. })));
     // Asked while another dialog is open: not this launch.
     compression::prompt(&mut h.view_mut().app);
     wake(&mut h);
-    assert!(matches!(app(&h).dialog, Some(dialogs::Dialog::Star)));
+    assert!(matches!(app(&h).dialog, Some(dialogs::Dialog::Star { .. })));
     assert!(!seen(&h));
     // After the star prompt, the question.
     click(&mut h, dialogs::CANCEL);

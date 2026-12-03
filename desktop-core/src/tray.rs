@@ -61,6 +61,8 @@ pub struct TrayModel {
     pub status: String,
     pub running: String,
     pub open: String,
+    pub open_tui: String,
+    pub tui_settings: String,
     pub settings: String,
     /// The `docker` submenu's title.
     pub docker: String,
@@ -121,6 +123,8 @@ impl TrayModel {
             status,
             running,
             open: t("tray.open"),
+            open_tui: t("tray.openTui"),
+            tui_settings: t("tray.tuiSettings"),
             settings: t("tray.settings"),
             docker,
             docker_switch,

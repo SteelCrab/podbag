@@ -531,6 +531,8 @@
   "tray.vmStopped": "VM: stopped",
   "tray.running": "Running: {n}",
   "tray.runningUnknown": "Running: –",
+  "tray.openTui": "Open terminal dashboard",
+  "tray.tuiSettings": "Terminal dashboard settings…",
   "tray.open": "Open podbag",
   "tray.startVm": "Start VM",
   "tray.stopVm": "Stop VM",

@@ -77,24 +77,15 @@ impl Verb {
             Verb::Remove { .. } => "Removing",
         }
     }
-
-    /// What is shown when it is done.
-    pub fn done(self) -> &'static str {
-        match self {
-            Verb::Start => "Started",
-            Verb::Stop => "Stopped",
-            Verb::Restart => "Restarted",
-            Verb::Pause => "Paused",
-            Verb::Unpause => "Resumed",
-            Verb::Remove { .. } => "Removed",
-        }
-    }
 }
 
 /// What the runtime must do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Dashboard,
+    ContainerWindow(String),
+    Notices,
+    Browse(super::session::Route),
     Page(super::dashboard::Page),
     SaveLayout,
     ChooseRegistry,
@@ -161,10 +152,11 @@ pub enum Msg {
     /// An event: the lists changed.
     Changed,
     Features(Features),
+    VmInfo(Option<serde_json::Value>),
     /// An action ended: what to show, and whether it failed.
     Done(String, bool),
     /// Inspect's text.
-    Text(String, Vec<String>),
+    Inspector(u64, String, Vec<String>),
     /// A log line, for the log view of this generation.
     LogLine(u64, String),
     LogEnd(u64, Option<String>),
@@ -227,8 +219,12 @@ pub struct App {
     pub selected: [usize; 4],
     pub search: String,
     searches: [String; 4],
-    history: Vec<Kind>,
-    history_index: usize,
+    pub history: super::session::History,
+    pub notices: super::session::Notices,
+    pub log_wrap: bool,
+    pub detail_serial: u64,
+    pub visual_lines: usize,
+    pub vm_info: Option<serde_json::Value>,
     pub mode: Mode,
     /// The last message, and whether it is an error.
     pub message: Option<(String, bool)>,
@@ -309,8 +305,12 @@ impl App {
             selected: [0; 4],
             search: String::new(),
             searches: Default::default(),
-            history: vec![Kind::Containers],
-            history_index: 0,
+            history: super::session::History::new(Kind::Containers),
+            notices: Default::default(),
+            log_wrap: false,
+            detail_serial: 0,
+            visual_lines: 0,
+            vm_info: None,
             mode: Mode::List,
             message: None,
             busy: None,
@@ -338,6 +338,12 @@ impl App {
 
     /// The rows of a tab, searched.
     pub fn rows(&self, kind: Kind) -> Vec<Row> {
+        let query = if self.tab == kind {
+            &self.search
+        } else {
+            &self.searches[tab_index(kind)]
+        };
+        let needle = query.trim().to_lowercase();
         let all: Vec<Row> = match kind {
             Kind::Containers => self
                 .lists
@@ -381,9 +387,19 @@ impl App {
                     rows.into_iter().map(|(id, name)| Row {
                         id,
                         cells: vec![
-                            name.clone(),
+                            if self.training.is_some() {
+                                name.clone()
+                            } else {
+                                super::images::reference_summary(i, &needle)
+                            },
                             short_id(&i.id).to_string(),
-                            size(i.size),
+                            if let Some((stored, _, percent)) =
+                                i.podbag_compression.and_then(|c| c.saved())
+                            {
+                                format!("{} (−{percent}%)", podbag::image::human_size(stored))
+                            } else {
+                                size(i.size)
+                            },
                             ago(self.now, i.created),
                         ],
                         name,
@@ -433,12 +449,6 @@ impl App {
                 })
                 .collect(),
         };
-        let query = if self.tab == kind {
-            &self.search
-        } else {
-            &self.searches[tab_index(kind)]
-        };
-        let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return all;
         }
@@ -451,7 +461,8 @@ impl App {
                     && self.lists.images[*index]
                         .repo_tags
                         .iter()
-                        .any(|tag| tag.to_lowercase().contains(&needle)))
+                        .chain(&self.lists.images[*index].repo_digests)
+                        .any(|reference| reference.to_lowercase().contains(&needle)))
                     || (kind == Kind::Containers
                         && self.lists.containers[*index]
                             .state
@@ -501,10 +512,22 @@ impl App {
         if self.tab == k {
             return;
         }
-        self.history.truncate(self.history_index + 1);
-        self.history.push(k);
-        self.history_index += 1;
+        self.detail_serial = self.detail_serial.wrapping_add(1);
+        self.history.visit(super::session::Route::List(k));
         self.show_tab(k);
+    }
+
+    pub fn navigate(&mut self, step: isize) -> Effect {
+        self.detail_serial = self.detail_serial.wrapping_add(1);
+        match self.history.step(step) {
+            Some(super::session::Route::List(kind)) => {
+                self.show_tab(kind);
+                self.mode = Mode::List;
+                Effect::CloseLogs
+            }
+            Some(route) => Effect::Browse(route),
+            None => Effect::None,
+        }
     }
 
     fn show_tab(&mut self, k: Kind) {
@@ -513,13 +536,20 @@ impl App {
         self.search = std::mem::take(&mut self.searches[tab_index(k)]);
     }
 
-    fn say(&mut self, text: impl Into<String>, error: bool) {
-        self.message = Some((text.into(), error));
+    pub(super) fn say(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        self.notices.record(super::now(), &text, error);
+        if error || self.appearance.routine_notices {
+            self.message = Some((text, error));
+        }
     }
 
     /// Another engine: nothing of the old one stays.
     pub fn switched(&mut self, engine: String, endpoint: String, shell: bool) {
-        self.message = Some((format!("Engine: {engine}"), false));
+        self.say(
+            format!("{}: {engine}", self.appearance.text("settings.engine")),
+            false,
+        );
         self.engine = engine;
         self.endpoint = endpoint;
         self.shell = shell;
@@ -527,8 +557,8 @@ impl App {
         self.loaded = false;
         self.selected = [0; 4];
         self.searches = Default::default();
-        self.history = vec![self.tab];
-        self.history_index = 0;
+        self.history = super::session::History::new(self.tab);
+        self.vm_info = None;
         self.search.clear();
         self.mode = Mode::List;
         self.busy = None;
@@ -565,6 +595,7 @@ impl App {
             Msg::Lists(Ok(l)) => self.set_lists(l),
             Msg::Lists(Err(e)) => self.say(e, true),
             Msg::Live(l) => self.live = l,
+            Msg::VmInfo(value) => self.vm_info = value,
             Msg::Changed => {}
             Msg::Features(f) => self.features = f,
             Msg::Done(text, error) => {
@@ -573,7 +604,10 @@ impl App {
                     self.say(text, error);
                 }
             }
-            Msg::Text(title, lines) => {
+            Msg::Inspector(serial, title, lines) => {
+                if self.detail_serial != serial {
+                    return;
+                }
                 self.mode = Mode::Text {
                     title,
                     lines,
@@ -642,7 +676,7 @@ impl App {
     pub fn open_logs(&mut self, name: &str) -> u64 {
         self.log_generation += 1;
         self.mode = Mode::Text {
-            title: format!("Logs: {name}"),
+            title: format!("{}: {name}", self.appearance.text("action.logs")),
             lines: Vec::new(),
             scroll: 0,
             logs: true,
@@ -673,6 +707,11 @@ impl App {
         self.acted();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Effect::Quit;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            return self.navigate(if key.code == KeyCode::Left { -1 } else { 1 });
         }
         match self.mode.clone() {
             Mode::List => self.list_key(key),
@@ -722,7 +761,11 @@ impl App {
                     if let Purpose::PullTag { repository } = purpose {
                         let tag = if text.is_empty() { "latest" } else { &text };
                         let image = format!("{repository}:{tag}");
-                        self.busy = Some(format!("Pulling {image}"));
+                        self.busy = Some(
+                            self.appearance
+                                .text("pull.pulling")
+                                .replace("{name}", &image),
+                        );
                         return Effect::Pull(image);
                     }
                     if text.is_empty() {
@@ -758,13 +801,19 @@ impl App {
         else {
             return Effect::None;
         };
-        let last = lines.len().saturating_sub(page);
+        let last = if *logs && self.log_wrap {
+            self.visual_lines
+        } else {
+            lines.len()
+        }
+        .saturating_sub(page);
         // While following, the view is at the end.
         if *follow {
             *scroll = last;
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.history.visit(super::session::Route::List(self.tab));
                 let was_logs = *logs;
                 self.mode = Mode::List;
                 return if was_logs {
@@ -791,9 +840,14 @@ impl App {
                 *scroll = last;
                 *follow = *logs;
             }
+            KeyCode::Char('w') if *logs => {
+                self.log_wrap = !self.log_wrap;
+                return Effect::None;
+            }
             KeyCode::Char('f') if *logs => {
                 *follow = !*follow;
                 *scroll = last;
+                return Effect::None;
             }
             _ => {}
         }
@@ -813,6 +867,7 @@ impl App {
                 return self.open_pull();
             }
             KeyCode::Char('q') => return Effect::Quit,
+            KeyCode::Char('N') => return Effect::Notices,
             KeyCode::Esc => {
                 self.search.clear();
                 self.message = None;
@@ -835,14 +890,6 @@ impl App {
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('/') => self.mode = Mode::Search,
-            KeyCode::Left | KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
-                let step = if key.code == KeyCode::Left { -1 } else { 1 };
-                self.history_index = self
-                    .history_index
-                    .saturating_add_signed(step)
-                    .min(self.history.len() - 1);
-                self.show_tab(self.history[self.history_index]);
-            }
             KeyCode::Char('f' | 'k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::Search
             }
@@ -868,11 +915,11 @@ impl App {
             KeyCode::Char('D') => self.ask_docker_cli(),
             KeyCode::Char('m') => {
                 self.mouse = !self.mouse;
-                let text = if self.mouse {
-                    "The mouse is on"
+                let text = self.appearance.text(if self.mouse {
+                    "terminal.mouseOn"
                 } else {
-                    "The mouse is off: the terminal selects text"
-                };
+                    "terminal.mouseOff"
+                });
                 self.say(text, false);
                 return Effect::Mouse(self.mouse);
             }
@@ -910,7 +957,9 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete => {
                 if row.builtin {
                     self.say(
-                        format!("{} is built in: it cannot be removed", row.name),
+                        self.appearance
+                            .text("terminal.builtin")
+                            .replace("{name}", &row.name),
                         true,
                     );
                     return Effect::None;
@@ -968,7 +1017,10 @@ impl App {
             }
             KeyCode::Char('n') if containers && self.features.rename => {
                 self.mode = Mode::Input {
-                    prompt: format!("New name for {}", row.name),
+                    prompt: self
+                        .appearance
+                        .text("terminal.renamePrompt")
+                        .replace("{name}", &row.name),
                     text: row.name.clone(),
                     purpose: Purpose::Rename { id: row.id.clone() },
                 };
@@ -978,18 +1030,23 @@ impl App {
                 id: row.id.clone(),
                 name: row.name.clone(),
             },
-            KeyCode::Char('e') if containers => {
+            KeyCode::Char(k @ ('e' | 't')) if containers => {
                 if !self.shell {
-                    self.say("No shell: the docker CLI is not installed", true);
+                    self.say(self.appearance.text("terminal.noShell"), true);
                     Effect::None
                 } else if row.running {
+                    if k == 't' {
+                        return Effect::ContainerWindow(row.id.clone());
+                    }
                     Effect::Shell {
                         id: row.id.clone(),
                         name: row.name.clone(),
                     }
                 } else {
                     self.say(
-                        format!("{} is not running: start it first (s)", row.name),
+                        self.appearance
+                            .text("terminal.startFirst")
+                            .replace("{name}", &row.name),
                         true,
                     );
                     Effect::None
@@ -1033,6 +1090,27 @@ impl App {
         if d.from_env {
             question.push_str(" DOCKER_HOST is set: shells that set it keep using it.");
         }
+        if self.appearance.lang() != "en" {
+            question = self
+                .appearance
+                .text(if to_podbag {
+                    "docker.askUse"
+                } else {
+                    "docker.askBack"
+                })
+                .replace(
+                    "{name}",
+                    if to_podbag {
+                        &d.name
+                    } else {
+                        self.docker_previous.as_deref().unwrap_or("default")
+                    },
+                );
+            if d.from_env {
+                question.push(' ');
+                question.push_str(&self.appearance.text("docker.env"));
+            }
+        }
         self.mode = Mode::Confirm {
             question,
             then: Effect::DockerCli { to_podbag },
@@ -1061,6 +1139,7 @@ impl App {
                 ("↑↓", "scroll"),
                 ("PgUp/PgDn", "page"),
                 ("f", "follow"),
+                ("w", "wrap"),
                 ("Esc", "back"),
             ],
             Mode::Text { .. } => vec![("↑↓", "scroll"), ("PgUp/PgDn", "page"), ("Esc", "back")],
@@ -1207,7 +1286,16 @@ pub mod tests {
         for c in "/stable".chars() {
             app.on_key(key(c));
         }
-        assert_eq!(app.rows(Kind::Images).len(), 1);
+        let rows = app.rows(Kind::Images);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0], "demo:stable");
+        app.lists.images[0].repo_digests = vec!["secondary@sha256:cafe".into()];
+        app.search = "CAFE".into();
+        let rows = app.rows(Kind::Images);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0], "secondary@sha256:cafe");
+        assert_eq!(rows[0].name, "alpine:latest");
+        assert_eq!(rows[0].id, app.lists.images[0].id);
     }
 
     #[test]
@@ -1472,10 +1560,14 @@ pub mod tests {
                 .collect()
         };
         let row = |id: &str, name: &str| (id.to_string(), name.to_string(), name.to_string());
-        // Outside training mode: one row, the image by its ID.
+        // Outside training mode all references share one row; actions still use the image ID.
         assert_eq!(
             shown(&app),
-            [row("sha256:2222222222222222", "my-busybox:1")]
+            [(
+                "sha256:2222222222222222".into(),
+                "my-busybox:1".into(),
+                "busybox:1.37 · my-busybox:1".into()
+            )]
         );
         app.switch(Kind::Images);
         app.on_key(key('d'));

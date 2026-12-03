@@ -53,12 +53,7 @@ impl Compression {
 /// An image's compressed size on disk, its plain size, and the space saved in whole
 /// percent. None when the engine gave no plain size.
 pub fn saved(sizes: &podbag::client::CompressionSizes) -> Option<(u64, u64, u64)> {
-    if sizes.original_size == 0 {
-        return None;
-    }
-    let ratio = sizes.size as f64 / sizes.original_size as f64;
-    let percent = ((1. - ratio) * 100.).round().max(0.) as u64;
-    Some((sizes.size, sizes.original_size, percent))
+    sizes.saved()
 }
 
 #[cfg(test)]

@@ -1,43 +1,7 @@
 //! Repository names and version badges inside one image's table row.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use podbag_desktop_core::{ImageSummary, split_tag};
+use podbag_desktop_core::ImageSummary;
 use podbag_ui::{Rect, TextStyle, ui::Ui};
-
-use crate::lists::short_id;
-
-#[derive(Default)]
-struct Versions<'a> {
-    tags: BTreeSet<&'a str>,
-    digests: BTreeSet<&'a str>,
-}
-
-fn repositories<'a>(image: &'a ImageSummary, query: &str) -> BTreeMap<&'a str, Versions<'a>> {
-    let all = image.id.to_lowercase().contains(query);
-    let mut repos = BTreeMap::<_, Versions>::new();
-    for reference in image.repo_tags.iter().chain(&image.repo_digests) {
-        if reference.is_empty() || reference.starts_with("<none>") {
-            continue;
-        }
-        if !all && !reference.to_lowercase().contains(query) {
-            continue;
-        }
-        if let Some((name, digest)) = reference.split_once('@') {
-            repos.entry(name).or_default().digests.insert(digest);
-        } else {
-            let (name, tag) = split_tag(reference);
-            let versions = repos.entry(name).or_default();
-            if let Some(tag) = tag {
-                versions.tags.insert(tag);
-            }
-        }
-    }
-    if repos.is_empty() {
-        repos.entry(short_id(&image.id)).or_default();
-    }
-    repos
-}
 
 struct RepositoryLine {
     name: String,
@@ -77,7 +41,7 @@ impl ImageRow {
             names: Vec::new(),
             badges: Vec::new(),
         };
-        for (name, versions) in repositories(image, query) {
+        for (name, versions) in image.repositories(query) {
             row.references += if versions.tags.is_empty() {
                 versions
                     .digests

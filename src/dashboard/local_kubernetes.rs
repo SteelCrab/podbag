@@ -1604,6 +1604,43 @@ mod tests {
         ))
     }
 
+    /// Wait until a CoreDNS pod is available. CoreDNS is ready only after it reached the API
+    /// server through the `kubernetes` Service, so this shows that Service addresses work.
+    fn wait_for_cluster_dns(
+        timeout: std::time::Duration,
+        kubectl: impl Fn(&[&str]) -> Result<String, String>,
+    ) -> Result<(), String> {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + timeout;
+        let mut last = String::from("no probe completed before the deadline");
+        let mut interval = Duration::from_millis(250);
+        while Instant::now() < deadline {
+            match kubectl(&[
+                "get",
+                "--raw=/apis/apps/v1/namespaces/kube-system/deployments/coredns",
+                "--request-timeout=10s",
+            ]) {
+                Ok(response) => {
+                    let value: serde_json::Value = serde_json::from_str(&response)
+                        .map_err(|error| format!("invalid CoreDNS deployment: {error}"))?;
+                    let available = value["status"]["availableReplicas"].as_u64().unwrap_or(0);
+                    if available > 0 {
+                        println!("CoreDNS pods available through the Service network: {available}");
+                        return Ok(());
+                    }
+                    last = "no CoreDNS pod is available".into();
+                }
+                Err(error) => last = error,
+            }
+            std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+            interval = (interval * 2).min(Duration::from_secs(3));
+        }
+        Err(format!(
+            "Kubernetes Services did not work within {timeout:?}: {last}"
+        ))
+    }
+
     fn kind_nodes(ready: &[bool]) -> String {
         let items: Vec<_> = ready
             .iter()
@@ -1692,6 +1729,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cluster_dns_waits_for_an_available_coredns_pod() {
+        let calls = Cell::new(0);
+        wait_for_cluster_dns(std::time::Duration::from_secs(5), |args| {
+            assert_eq!(
+                args,
+                [
+                    "get",
+                    "--raw=/apis/apps/v1/namespaces/kube-system/deployments/coredns",
+                    "--request-timeout=10s"
+                ]
+            );
+            match calls.replace(calls.get() + 1) {
+                0 => Err("kubectl: the server is not ready".into()),
+                1 => Ok(r#"{"status":{"replicas":2,"unavailableReplicas":2}}"#.into()),
+                _ => Ok(r#"{"status":{"replicas":2,"availableReplicas":1}}"#.into()),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn cluster_dns_times_out_with_the_last_reason() {
+        let error = wait_for_cluster_dns(std::time::Duration::from_millis(80), |_| {
+            Ok(r#"{"status":{"replicas":2,"unavailableReplicas":2}}"#.into())
+        })
+        .unwrap_err();
+        assert!(error.contains("Services did not work"), "{error}");
+        assert!(error.contains("no CoreDNS pod is available"), "{error}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "boots an isolated Podbag VM and needs kind, kubectl, and the Docker CLI"]
@@ -1739,6 +1808,7 @@ mod tests {
                 60
             };
             wait_for_kind_ready(2, std::time::Duration::from_secs(seconds), kubectl)?;
+            wait_for_cluster_dns(std::time::Duration::from_secs(seconds), kubectl)?;
             if runtime == Runtime::Podbag {
                 check_podbag_runtime(2, &kubectl)?;
             }

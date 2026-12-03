@@ -4,6 +4,8 @@ import sys
 
 
 IMAGE = "sha256:" + "1a" * 32
+LAYERS = [{"created_by": "COPY app", "diff_id": "sha256:base-layer"},
+          {"created_by": "COPY demo", "diff_id": "sha256:source-layer"}]
 
 
 def program(path, source):
@@ -30,7 +32,11 @@ esac
     program(root / "kind", """#!/bin/sh
 case "$1" in
   get) exit 0 ;;
-  create) while [ "$1" != "--kubeconfig" ]; do shift; done; touch "$2" ;;
+  create) if [ -f "$PODBAG_UI_DIR/pause-create" ]; then
+      touch "$PODBAG_UI_DIR/creating"
+      for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f "$PODBAG_UI_DIR/pause-create" ] || break; sleep 1; done
+    fi
+    while [ "$1" != "--kubeconfig" ]; do shift; done; touch "$2" ;;
   delete) exit 0 ;;
   *) exit 1 ;;
 esac
@@ -74,6 +80,68 @@ server.serve_forever()
         "description": "Test rendering", "permissions": ["engineSummary"],
         "content": [{"type": "text", "text": "Fixture content"}, {"type": "engineSummary"}],
     }))
+
+
+def image_details(action, wait, enter, keys):
+    action("Image details")
+    wait("Tags and digests")
+    wait("Compressed: 600B (1.5kB before)")
+    wait("60% smaller")
+    enter("Tags and digests")
+    enter("abcdef")
+    wait("mirror/demo@sha256:abcdef")
+    keys("Escape")
+    wait("demo:stable")
+    keys("Escape")
+    wait("Layers")
+    enter("Files")
+    wait("Shared with other images: 60B")
+    enter("/etc/demo")
+    enter("Selected file")
+    wait("Images sharing this file: 2")
+    wait("sha256:shared-owner")
+    wait("Build command: COPY demo")
+    keys("Escape")
+    wait("Source layer 2 of 2")
+    enter("Source layer")
+    wait("Layer 2 of 2")
+    wait("sha256:source-layer")
+    wait("Modified · /etc/demo")
+    wait("Added · /etc/example")
+    keys("Escape")
+    wait("Selected file")
+    keys("Escape")
+    wait("Total file data")
+    enter("/app")
+    enter("Selected file")
+    wait("Only this image uses this file.")
+    keys("Escape")
+    wait("Selected file")
+    keys("Escape")
+    wait("Total file data")
+    keys("Escape")
+    wait("Tags and digests")
+    enter("Layers")
+    enter("COPY app")
+    wait("No files were added or modified")
+    keys("Escape")
+    wait("COPY demo")
+    keys("Escape")
+    wait("Tags and digests")
+    keys("Escape")
+    wait("a actions")
+
+    action("Scan image")
+    wait("Trivy")
+    keys("Down", "Enter")
+    wait("Installed packages (1)")
+    wait("Critical 0 · High 1 · Medium 0 · Low 0 · Unknown 0")
+    enter("Vulnerabilities")
+    wait("DEMO-1")
+    keys("Escape")
+    wait("Installed packages (1)")
+    keys("Escape")
+    wait("a actions")
 
 
 def exercise(root, engine, action, setting, wait, enter, keys):
@@ -122,16 +190,7 @@ def exercise(root, engine, action, setting, wait, enter, keys):
     keys("Escape")
     wait("a actions")
 
-    action("Scan image")
-    wait("Trivy")
-    keys("Down", "Enter")
-    wait("Installed packages (1)")
-    enter("Vulnerabilities")
-    wait("DEMO-1")
-    keys("Escape")
-    wait("Installed packages (1)")
-    keys("Escape")
-    wait("a actions")
+    image_details(action, wait, enter, keys)
 
     action("Extensions")
     enter("Install manifest")
@@ -205,9 +264,18 @@ def exercise(root, engine, action, setting, wait, enter, keys):
     wait("Node count")
     keys("Enter")
     wait("Create cluster")
+    (root / "pause-create").touch()
     keys("Down", "Enter")
+    wait("Continue in background")
+    keys("Escape")
+    wait("a actions")
+    setting("Local Kubernetes")
+    wait("Continue in background")
+    (root / "pause-create").unlink()
     wait("Cluster created")
     keys("Enter")
+    wait("a actions")
+    action("Kubernetes")
     wait("Manage local cluster")
     enter("Manage local cluster")
     enter("Details")

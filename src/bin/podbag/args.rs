@@ -211,6 +211,9 @@ pub enum Cmd {
     /// A client of the Docker API: podbag, Docker, or a socket (the saved choice, else
     /// DOCKER_HOST when it is a Unix socket, else podbag). Press ? for the keys.
     Tui {
+        /// Start on the Settings page
+        #[arg(long)]
+        settings: bool,
         /// Draw one screen as text, without a terminal, and exit
         #[arg(long, hide = true)]
         once: bool,

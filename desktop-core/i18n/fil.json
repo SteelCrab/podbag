@@ -531,6 +531,8 @@
   "tray.vmStopped": "VM: nakahinto",
   "tray.running": "Tumatakbo: {n}",
   "tray.runningUnknown": "Tumatakbo: –",
+  "tray.openTui": "Buksan ang terminal dashboard",
+  "tray.tuiSettings": "Mga setting ng terminal dashboard…",
   "tray.open": "Buksan ang podbag",
   "tray.startVm": "Simulan ang VM",
   "tray.stopVm": "Ihinto ang VM",

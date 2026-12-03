@@ -384,6 +384,15 @@ impl Desktop {
             "plain" => shell::open_terminal(None)
                 .then_some(())
                 .ok_or_else(String::new),
+            "tui" | "tui-settings" => {
+                let mut argv = vec![self.podbag.display().to_string(), "tui".into()];
+                if what == "tui-settings" {
+                    argv.push("--settings".into());
+                }
+                shell::open_terminal(Some(&argv))
+                    .then_some(())
+                    .ok_or_else(|| argv.join(" "))
+            }
             "upgrade" if !cfg!(windows) => {
                 let podbag = self.cli_to_upgrade().ok_or("no podbag to update")?;
                 let argv = [

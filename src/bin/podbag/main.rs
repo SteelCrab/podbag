@@ -746,7 +746,8 @@ fn dispatch(cmd: Cmd) -> i32 {
             once,
             engine,
             no_mouse,
-        } => tui::run(once, engine, !no_mouse),
+            settings,
+        } => tui::run(once, engine, !no_mouse, settings),
         Cmd::System { cmd } => image::system(cmd),
         Cmd::Cri { cmd } => cri(cmd),
         #[cfg(target_os = "linux")]
@@ -895,7 +896,8 @@ fn dispatch(cmd: Cmd) -> i32 {
             once,
             engine,
             no_mouse,
-        } => tui::run(once, engine, !no_mouse),
+            settings,
+        } => tui::run(once, engine, !no_mouse, settings),
         Cmd::Dashboard(cmd) => control::run(cmd),
         #[cfg(windows)]
         Cmd::Vm { args } => podbag::windows::vm_command(&args),

@@ -9,6 +9,7 @@ mod endpoint;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod fake;
+pub mod image_summary;
 pub mod migration;
 pub mod registries;
 mod registry_presets;
@@ -299,7 +300,7 @@ pub struct Features {
 /// The first 12 characters of an id, without `sha256:`.
 pub fn short_id(id: &str) -> &str {
     let id = id.strip_prefix("sha256:").unwrap_or(id);
-    &id[..id.len().min(12)]
+    id.get(..12).unwrap_or(id)
 }
 
 /// Percent-encode a path segment or query value.

@@ -53,6 +53,16 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
+impl Report {
+    pub fn severity_counts(&self) -> [u32; 5] {
+        let mut counts = [0; 5];
+        for finding in &self.findings {
+            counts[finding.severity as usize] += 1;
+        }
+        counts
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Package {

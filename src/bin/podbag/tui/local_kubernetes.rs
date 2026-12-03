@@ -2,25 +2,139 @@
 use super::dialog::{Error, Result, Screen};
 use podbag::dashboard::local_kubernetes::{self as local, LocalAction, LocalCluster, Runtime};
 
-pub fn open(ui: &mut Screen) -> Result<()> {
+use ratatui::{
+    crossterm::event,
+    widgets::{Block, Paragraph},
+};
+use std::{
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub struct Job {
+    worker: Option<JoinHandle<std::result::Result<Option<LocalCluster>, String>>>,
+    started: Option<Instant>,
+    progress: &'static str,
+    result: Option<std::result::Result<Option<LocalCluster>, String>>,
+    pub announced: bool,
+}
+impl Job {
+    pub fn active(&self) -> bool {
+        self.worker.is_some()
+    }
+    fn start(&mut self, action: LocalAction, progress: &'static str) {
+        if self.active() || self.result.is_some() {
+            return;
+        }
+        self.worker = Some(std::thread::spawn(move || local::change(action)));
+        self.started = Some(Instant::now());
+        self.progress = progress;
+        self.announced = false;
+    }
+    pub fn poll(&mut self) {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.result = self
+                .worker
+                .take()
+                .map(|w| w.join().unwrap_or_else(|_| Err("error.title".into())));
+        }
+    }
+    pub fn notice(&mut self, look: &super::preferences::Appearance) -> Option<(String, bool)> {
+        self.poll();
+        if self.announced {
+            return None;
+        }
+        let result = self.result.as_ref()?;
+        self.announced = true;
+        Some(match result {
+            Ok(Some(c)) => (
+                format!("{} · {}", look.text("kube.localProvisioned"), c.context),
+                false,
+            ),
+            Ok(None) => (look.text("kube.localRemoved"), false),
+            Err(e) => (look.text(e), true),
+        })
+    }
+}
+
+pub fn progress(ui: &mut Screen) -> Result<()> {
     loop {
+        ui.cluster.poll();
+        if let Some(result) = ui.cluster.result.take() {
+            let already = ui.cluster.announced;
+            let (title, body, error) = match result {
+                Ok(Some(c)) => (ui.t("kube.localProvisioned"), c.context, false),
+                Ok(None) => (ui.t("kube.localTitle"), ui.t("kube.localRemoved"), false),
+                Err(e) => (ui.t("error.title"), ui.t(&e), true),
+            };
+            if !already {
+                ui.notices
+                    .record(super::now(), &format!("{title} · {body}"), error);
+            }
+            return ui.message(&title, &body);
+        }
+        if !ui.cluster.active() {
+            return Ok(());
+        }
+        let elapsed = ui
+            .cluster
+            .started
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        let title = ui.t(ui.cluster.progress);
+        let hint = ui.t("terminal.background");
+        ui.terminal.draw(|f| {
+            f.render_widget(
+                Paragraph::new(format!("{title}   {}:{:02}", elapsed / 60, elapsed % 60)).block(
+                    Block::bordered()
+                        .style(ui.look.style())
+                        .title(title.as_str())
+                        .title_bottom(hint.as_str()),
+                ),
+                f.area(),
+            )
+        })?;
+        if event::poll(Duration::from_millis(100))? {
+            ui.next_event()?;
+        }
+    }
+}
+
+pub fn open(ui: &mut Screen) -> Result<()> {
+    local_page(ui, false)
+}
+
+pub fn local_page(ui: &mut Screen, direct: bool) -> Result<()> {
+    loop {
+        if ui.cluster.active() || ui.cluster.result.is_some() {
+            if !direct && ui.menu("nav.kubernetes", &[ui.cluster.progress, "kube.resources"])? == 1
+            {
+                return super::resources::cluster(ui, false);
+            }
+            progress(ui)?;
+            if direct {
+                return Ok(());
+            }
+            continue;
+        }
         let status = local::status();
         let local_key = if matches!(status, Ok(None)) {
             "kube.installTitle"
         } else {
             "kube.manageLocal"
         };
-        if ui.menu("nav.kubernetes", &[local_key, "kube.resources"])? == 1 {
+        if !direct && ui.menu("nav.kubernetes", &[local_key, "kube.resources"])? == 1 {
             return super::resources::cluster(ui, false);
         }
         let (action, progress) = match status? {
             None => (create_form(ui)?, "kube.localCreating"),
             Some(cluster) => manage(ui, &cluster)?,
         };
-        let cluster = ui.timed_work(&ui.t(progress), move || local::change(action))?;
-        match cluster {
-            Some(cluster) => ui.message(&ui.t("kube.localProvisioned"), &cluster.context)?,
-            None => ui.message(&ui.t("kube.localTitle"), &ui.t("kube.localRemoved"))?,
+        ui.cluster.start(action, progress);
+        self::progress(ui)?;
+        if direct {
+            return Ok(());
         }
     }
 }

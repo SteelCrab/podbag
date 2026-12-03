@@ -126,12 +126,16 @@ impl Paint<'_> {
     }
 
     pub fn horizontal_gradient(&mut self, rect: Rect, left: Color, right: Color) {
+        self.rounded_gradient(rect, 0., left, right);
+    }
+
+    pub fn rounded_gradient(&mut self, rect: Rect, radius: f32, left: Color, right: Color) {
         self.scene.layers[self.layer].quads.push(Quad {
             rect,
             clip: self.clip,
             color: left,
             gradient_end: Some(right),
-            radius: 0.,
+            radius,
             border: 0.,
             border_color: Color::TRANSPARENT,
             blur: 0.,

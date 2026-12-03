@@ -7,11 +7,14 @@ mod app;
 mod containers;
 mod dashboard;
 mod dialog;
+mod images;
 mod local_kubernetes;
 mod mouse;
+mod native;
 mod preferences;
 mod pull;
 mod resources;
+mod session;
 mod settings;
 mod tools;
 mod training;
@@ -51,7 +54,7 @@ const SEARCH_WAIT: Duration = Duration::from_millis(300);
 /// The most search results shown.
 const SEARCH_LIMIT: usize = 10;
 
-pub fn run(once: bool, engine: Option<Choice>, mouse: bool) -> i32 {
+pub fn run(once: bool, engine: Option<Choice>, mouse: bool, settings: bool) -> i32 {
     let exe = podbag_program();
     let target = match Target::find(engine.as_ref(), &exe) {
         Ok(t) => t,
@@ -60,7 +63,20 @@ pub fn run(once: bool, engine: Option<Choice>, mouse: bool) -> i32 {
             return 1;
         }
     };
-    let ready = target.ensure_running(&exe, true);
+    let vm_info =
+        (!once && cfg!(any(target_os = "macos", windows)) && target.choice == Choice::Podbag)
+            .then(|| podbag::dashboard::cli::vm_status(&exe).ok())
+            .flatten()
+            .filter(|v| v.is_object());
+    let asleep = vm_info
+        .as_ref()
+        .and_then(|v| v["state"].as_str())
+        .is_some_and(|state| matches!(state, "stopped" | "standby" | "not set up"));
+    let ready = if asleep {
+        Ok(())
+    } else {
+        target.ensure_running(&exe, true)
+    };
     if once {
         if let Err(e) = ready {
             eprintln!("podbag: {e}");
@@ -88,6 +104,14 @@ pub fn run(once: bool, engine: Option<Choice>, mouse: bool) -> i32 {
         Engines::real()
     };
     let mut runtime = Runtime::new(target, exe, engines);
+    runtime.app.vm_info = vm_info;
+    runtime.vm_stopped = asleep;
+    if asleep {
+        runtime.app.set_lists(Lists::default());
+    }
+    if settings {
+        runtime.next_action = Some(Effect::Page(dashboard::Page::Settings));
+    }
     runtime.app.appearance = preferences::Appearance::load();
     // Training mode: a practice session with a course attempt (`lab start <id> --tui`).
     #[cfg(unix)]
@@ -100,11 +124,14 @@ pub fn run(once: bool, engine: Option<Choice>, mouse: bool) -> i32 {
                 runtime.app.training = Some(panel);
                 runtime.training = Some(root);
             }
-            Err(e) => runtime.app.message = Some((format!("Cannot read the course: {e}"), true)),
+            Err(e) => runtime.app.say(
+                format!("{} · {e}", runtime.app.appearance.text("training.title")),
+                true,
+            ),
         }
     }
     if let Err(e) = ready {
-        runtime.app.message = Some((e, true));
+        runtime.app.say(e, true);
     }
     runtime.app.mouse = mouse;
     if !practice {
@@ -245,19 +272,36 @@ fn shell_command(
 }
 
 /// Act on one object; what to show.
-fn act(client: &Client, kind: Kind, id: &str, name: &str, verb: Verb) -> Msg {
+fn act(
+    look: &preferences::Appearance,
+    client: &Client,
+    kind: Kind,
+    id: &str,
+    name: &str,
+    verb: Verb,
+) -> Msg {
     let done = match verb {
         Verb::Remove { force } => client.remove(kind, id, force),
         v => client.container_action(id, v.action()),
     };
     match done {
-        Ok(()) => Msg::Done(format!("{} {name}", verb.done()), false),
-        Err(e) => Msg::Done(format!("Cannot {} {name}: {e}", verb.action()), true),
+        Ok(()) => Msg::Done(
+            look.text(&format!("done.{}", verb.action()))
+                .replace("{name}", name),
+            false,
+        ),
+        Err(e) => Msg::Done(look.failure(verb.action(), name, &e.to_string()), true),
     }
 }
 
-fn prune(client: &Client, kind: Kind) -> Msg {
+fn prune(look: &preferences::Appearance, client: &Client, kind: Kind) -> Msg {
     match client.prune(kind) {
+        Ok(p) if look.lang() != "en" => Msg::Done(
+            look.text("done.prune")
+                .replace("{n}", &p.count.to_string())
+                .replace("{size}", &podbag::image::human_size(p.bytes)),
+            false,
+        ),
         Ok(p) => Msg::Done(
             format!(
                 "Removed {} {}, {} freed",
@@ -267,7 +311,7 @@ fn prune(client: &Client, kind: Kind) -> Msg {
             ),
             false,
         ),
-        Err(e) => Msg::Done(format!("Cannot prune {}: {e}", kind.segment()), true),
+        Err(e) => Msg::Done(look.failure("prune", kind.segment(), &e.to_string()), true),
     }
 }
 
@@ -356,6 +400,10 @@ impl Tx {
 }
 
 struct Runtime {
+    cluster: local_kubernetes::Job,
+    next_action: Option<Effect>,
+    quit: bool,
+    reading_vm: bool,
     models: podbag::dashboard::model_runner::ModelRunner,
     lab: podbag::dashboard::lab::Lab,
     vm_stopped: bool,
@@ -401,6 +449,10 @@ impl Runtime {
         Runtime {
             lab: Default::default(),
             models: Default::default(),
+            cluster: Default::default(),
+            next_action: None,
+            quit: false,
+            reading_vm: false,
             vm_stopped: false,
             client: Client::new(target.endpoint.clone()),
             target,
@@ -421,9 +473,13 @@ impl Runtime {
             pending_search: None,
             training: None,
             report: Arc::new(|root, done| {
-                podbag::volume_lesson::course::ui_report(root, done)
-                    .map(drop)
-                    .map_err(|e| e.to_string())
+                podbag::volume_lesson::course::ui_report_with_browser(
+                    root,
+                    done,
+                    Some(crate::lesson::browser::open),
+                )
+                .map(drop)
+                .map_err(|e| e.to_string())
             }),
         }
     }
@@ -436,27 +492,56 @@ impl Runtime {
     }
 
     fn run(mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
-        self.watch_events();
+        if !self.vm_stopped {
+            self.watch_events();
+        }
         loop {
+            if self.quit {
+                self.close_logs();
+                self.close_events();
+                return Ok(());
+            }
+            if let Some((text, error)) = self.cluster.notice(&self.app.appearance) {
+                self.app.say(text, error);
+            }
             self.app.now = now();
             terminal.draw(|f| view::draw(f, &mut self.app))?;
-            if event::poll(Duration::from_millis(100))? {
-                let effect = match event::read()? {
-                    Event::Key(k) if k.kind != KeyEventKind::Release => self.app.on_key(k),
-                    Event::Paste(s) => self.app.paste(&s),
-                    Event::Mouse(m) => self.app.on_mouse(m, Instant::now()),
-                    _ => Effect::None,
+            if self.next_action.is_some() || event::poll(Duration::from_millis(100))? {
+                let effect = if let Some(next) = self.next_action.take() {
+                    next
+                } else {
+                    match event::read()? {
+                        Event::Key(k) if k.kind != KeyEventKind::Release => self.app.on_key(k),
+                        Event::Paste(s) => self.app.paste(&s),
+                        Event::Mouse(m) => self.app.on_mouse(m, Instant::now()),
+                        _ => Effect::None,
+                    }
                 };
                 match effect {
                     Effect::Quit => {
+                        if self.cluster.active() {
+                            self.app
+                                .say(self.app.appearance.text("terminal.clusterBusy"), true);
+                            continue;
+                        }
                         self.close_logs();
                         self.close_events();
                         return Ok(());
                     }
                     Effect::Shell { id, name } => self.shell(&id, &name, terminal)?,
                     Effect::TrainingShell => self.training_shell(terminal)?,
-                    Effect::Dashboard
+                    Effect::Browse(session::Route::Inspect(kind, id, name, running)) => {
+                        self.close_logs();
+                        self.inspect_readonly(kind, id, name, running);
+                    }
+                    Effect::Browse(session::Route::Logs(id, name)) => {
+                        self.apply_read(Effect::Logs { id, name }, false);
+                    }
+                    Effect::Browse(_)
+                    | Effect::Dashboard
                     | Effect::Page(_)
+                    | Effect::ContainerWindow(_)
+                    | Effect::Notices
                     | Effect::CreateVolume
                     | Effect::ChooseRegistry
                     | Effect::RegistryLogin(_) => self.open_dashboard(terminal, effect)?,
@@ -476,6 +561,20 @@ impl Runtime {
             if Instant::now() >= self.next_vm {
                 self.next_vm = Instant::now() + VM_EVERY;
                 self.app.vm = (self.engines.vm)(&self.target);
+                if cfg!(any(target_os = "macos", windows))
+                    && self.target.choice == Choice::Podbag
+                    && !self.reading_vm
+                {
+                    let (tx, exe) = (self.sender(), self.exe.clone());
+                    self.reading_vm = true;
+                    std::thread::spawn(move || {
+                        tx.send(Msg::VmInfo(
+                            podbag::dashboard::cli::vm_status(&exe)
+                                .ok()
+                                .filter(|v| v.is_object()),
+                        ));
+                    });
+                }
                 // A dashboard action such as creating a Kind cluster can start the VM.
                 if self.vm_stopped && self.app.vm == Some("running") {
                     self.vm_stopped = false;
@@ -499,6 +598,7 @@ impl Runtime {
         if self.app.busy.is_some() {
             return Ok(());
         }
+        self.reading_vm = false;
         // A watch retry can wake a stopped VM. Stop watching before VM controls open.
         self.generation += 1;
         self.current.store(self.generation, Ordering::SeqCst);
@@ -515,8 +615,35 @@ impl Runtime {
         let mut ui = dialog::Screen {
             terminal,
             look: &mut self.app.appearance,
+            history: &mut self.app.history,
+            notices: &mut self.app.notices,
+            cluster: &mut self.cluster,
         };
         let result = match effect {
+            Effect::Browse(session::Route::Page(page)) => {
+                dashboard::page(&mut ui, &self.target, &self.exe, &mut self.lab, page)
+            }
+            Effect::Browse(session::Route::Kube { context, all, kind }) => {
+                resources::browse(&mut ui, context, all, kind, false, &[]).map(|()| Change::None)
+            }
+            Effect::Browse(session::Route::Object {
+                context,
+                namespace,
+                kind,
+                name,
+            }) => {
+                resources::object(&mut ui, &context, &namespace, kind, &name).map(|()| Change::None)
+            }
+            Effect::Browse(session::Route::Training(id)) => {
+                tutorial::run(&mut ui, &mut self.lab, Some(&id))
+                    .map(|l| l.map_or(Change::None, Change::Training))
+            }
+            Effect::Notices => {
+                session::notifications(&mut ui, "notifications.history").map(|_| Change::None)
+            }
+            Effect::ContainerWindow(id) => {
+                native::container_shell(&mut ui, &self.target, &self.exe, &id).map(|_| Change::None)
+            }
             Effect::CreateVolume => resources::volume(&mut ui, &self.client).map(Change::Volume),
             Effect::RegistryLogin(place) => {
                 resources::login(&mut ui, &self.exe, &place).map(|_| Change::None)
@@ -539,7 +666,29 @@ impl Runtime {
                 selected_image.as_ref(),
             ),
         };
+        if matches!(
+            result,
+            Ok(_) | Err(dialog::Error::Back) | Err(dialog::Error::Failed(_))
+        ) {
+            self.app.history.visit(session::Route::List(self.app.tab));
+            if matches!(self.app.mode, app::Mode::Text { .. }) {
+                self.app.mode = app::Mode::List;
+            }
+        }
         match result {
+            Err(dialog::Error::Navigate(step)) => {
+                let next = self.app.navigate(step);
+                self.next_action = Some(next);
+            }
+            Ok(Change::Quit) => self.quit = true,
+            Ok(Change::Training(launch)) => {
+                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                cmd.args(["lab", "start", &launch.module, "--lang", &launch.lang]);
+                if launch.tui {
+                    cmd.arg("--tui");
+                }
+                self.run_shell(&mut cmd, &launch.module, terminal)?;
+            }
             Ok(Change::Engine(choice)) => {
                 if self.select_engine(choice) {
                     return Ok(());
@@ -554,9 +703,12 @@ impl Runtime {
                 self.app.vm = (self.engines.vm)(&self.target);
             }
             #[cfg(unix)]
-            Ok(Change::UpgradeTerminal) => {
+            Ok(Change::UpgradeTerminal { exe, version }) => {
                 let mut command = std::process::Command::new("sudo");
-                command.arg(&self.exe).arg("upgrade");
+                command.arg(exe).arg("upgrade");
+                if let Some(v) = version {
+                    command.arg("--version").arg(v);
+                }
                 self.run_shell(&mut command, "podbag upgrade", terminal)?;
             }
             Ok(Change::Terminal) => {
@@ -573,7 +725,7 @@ impl Runtime {
                 self.apply(login);
             }
             Ok(Change::Logs { id, name }) => self.apply(Effect::Logs { id, name }),
-            Ok(Change::Notice(text)) => self.app.message = Some((text, false)),
+            Ok(Change::Notice(text)) => self.app.say(text, false),
             Ok(Change::Volume(name)) => self.apply(Effect::Report {
                 action: "create-volume",
                 name,
@@ -588,6 +740,9 @@ impl Runtime {
                 let mut screen = dialog::Screen {
                     terminal,
                     look: &mut self.app.appearance,
+                    history: &mut self.app.history,
+                    notices: &mut self.app.notices,
+                    cluster: &mut self.cluster,
                 };
                 let title = screen.t("error.title");
                 let message = screen.t(if msg == "kubectl-missing" {
@@ -595,6 +750,7 @@ impl Runtime {
                 } else {
                     &msg
                 });
+                screen.notices.record(now(), &message, true);
                 if let Err(dialog::Error::Io(e)) = screen.message(&title, &message) {
                     return Err(e);
                 }
@@ -617,6 +773,14 @@ impl Runtime {
 
     fn on_msg(&mut self, msg: Msg) {
         match &msg {
+            Msg::VmInfo(info) => {
+                self.reading_vm = false;
+                if self.vm_stopped && info.as_ref().is_some_and(|v| v["state"] == "running") {
+                    self.vm_stopped = false;
+                    self.watch_events();
+                    self.soon(Duration::ZERO);
+                }
+            }
             Msg::Changed => self.soon(SETTLE),
             Msg::Live(_) => self.soon(Duration::ZERO),
             Msg::Lists(result) => {
@@ -784,19 +948,30 @@ impl Runtime {
     fn select_engine(&mut self, next: Choice) -> bool {
         // Training mode: steps are reported only for actions on the practice engine.
         if self.training.is_some() {
-            self.app.message = Some((
-                format!(
-                    "Cannot use {}: This terminal is connected to the practice store.",
-                    next.label()
-                ),
+            self.app.say(
+                self.app
+                    .appearance
+                    .text("terminal.engineFailure")
+                    .replace("{name}", &next.label())
+                    .replace(
+                        "{error}",
+                        &self.app.appearance.text("terminal.practiceStore"),
+                    ),
                 true,
-            ));
+            );
             return false;
         }
         let target = match (self.engines.find)(&next) {
             Ok(t) => t,
             Err(e) => {
-                self.app.message = Some((format!("Cannot use {}: {e}", next.label()), true));
+                self.app.say(
+                    self.app
+                        .appearance
+                        .text("terminal.engineFailure")
+                        .replace("{name}", &next.label())
+                        .replace("{error}", &e),
+                    true,
+                );
                 return false;
             }
         };
@@ -813,8 +988,15 @@ impl Runtime {
             shell.is_some(),
         );
         if let Err(e) = (self.engines.save)(&next) {
-            self.app.message = Some((format!("Cannot save the engine choice: {e}"), true));
+            self.app.say(
+                self.app
+                    .appearance
+                    .text("terminal.saveEngine")
+                    .replace("{error}", &e),
+                true,
+            );
         }
+        self.reading_vm = false;
         self.app.vm = (self.engines.vm)(&target);
         self.target = target;
         self.asked_features = false;
@@ -838,11 +1020,75 @@ impl Runtime {
         true
     }
 
+    fn inspect_readonly(&mut self, kind: Kind, id: String, name: String, running: bool) {
+        self.inspect(kind, id, name, running, None);
+    }
+    fn inspect(
+        &mut self,
+        kind: Kind,
+        id: String,
+        name: String,
+        running: bool,
+        step: Option<StepReport>,
+    ) {
+        let (client, tx) = (self.client.clone(), self.sender());
+        self.app.detail_serial = self.app.detail_serial.wrapping_add(1);
+        let serial = self.app.detail_serial;
+        let look = self.app.appearance.clone();
+        let label = if self.app.appearance.lang() == "en" {
+            "Inspect".into()
+        } else {
+            self.app.appearance.text("action.inspect")
+        };
+        let features = self.app.features;
+        std::thread::spawn(move || {
+            let msg = match client.inspect(kind, &id) {
+                Ok(v) => {
+                    let mut text = serde_json::to_string_pretty(&v).unwrap_or_default();
+                    if kind == Kind::Containers && running {
+                        for (on, what) in [(features.top, "top"), (features.stats, "stats")] {
+                            if let (true, Ok(v)) = (on, client.container_json(&id, what)) {
+                                text.push_str(&format!(
+                                    "\n\n{what}:\n{}",
+                                    serde_json::to_string_pretty(&v).unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                    // The step checks the details shown here, not a second read.
+                    let step = step.map(|mut s| {
+                        s.done.seen = Some(v);
+                        s
+                    });
+                    report(step, &tx);
+                    Msg::Inspector(
+                        serial,
+                        format!("{label}: {name}"),
+                        text.lines().map(str::to_string).collect(),
+                    )
+                }
+                Err(e) => Msg::Done(look.failure("inspect", &name, &e.to_string()), true),
+            };
+            tx.send(msg);
+        });
+    }
+
     /// Run an effect in a thread (the shell, which takes the terminal, is not here).
     fn apply(&mut self, effect: Effect) {
+        self.apply_read(effect, true);
+    }
+    fn apply_read(&mut self, effect: Effect, report_to_lesson: bool) {
         let (client, tx) = (self.client.clone(), self.sender());
         // Decided now, sent by the effect's thread once the effect has worked.
-        let step = match self.step_report(&effect) {
+        if let Some(route) = session::Route::from_effect(&effect) {
+            self.app.history.visit(route);
+        }
+        let look = self.app.appearance.clone();
+        let step = match if report_to_lesson {
+            self.step_report(&effect)
+        } else {
+            Ok(None)
+        } {
             Ok(step) => step,
             Err(refused) => {
                 // The pull form said "Pulling …" before this effect; no worker clears it.
@@ -855,6 +1101,9 @@ impl Runtime {
         };
         match effect {
             Effect::None
+            | Effect::Browse(_)
+            | Effect::Notices
+            | Effect::ContainerWindow(_)
             | Effect::Quit
             | Effect::Shell { .. }
             | Effect::TrainingShell
@@ -871,7 +1120,7 @@ impl Runtime {
                 ) {
                     Ok(saved) => self.app.appearance = saved,
                     Err(e) => {
-                        self.app.message = Some((e, true));
+                        self.app.say(e, true);
                     }
                 }
             }
@@ -891,9 +1140,23 @@ impl Runtime {
                 name,
                 verb,
             } => {
-                self.app.busy = Some(format!("{} {name}", verb.doing()));
+                self.app.busy = Some(if look.lang() == "en" {
+                    format!("{} {name}", verb.doing())
+                } else {
+                    format!(
+                        "{} · {name}",
+                        look.text(&format!(
+                            "action.{}",
+                            if verb == Verb::Unpause {
+                                "resume"
+                            } else {
+                                verb.action()
+                            }
+                        ))
+                    )
+                });
                 std::thread::spawn(move || {
-                    let msg = act(&client, kind, &id, &name, verb);
+                    let msg = act(&look, &client, kind, &id, &name, verb);
                     if matches!(msg, Msg::Done(_, false)) {
                         report(step, &tx);
                     }
@@ -906,39 +1169,10 @@ impl Runtime {
                 name,
                 running,
             } => {
-                let features = self.app.features;
-                std::thread::spawn(move || {
-                    let msg = match client.inspect(kind, &id) {
-                        Ok(v) => {
-                            let mut text = serde_json::to_string_pretty(&v).unwrap_or_default();
-                            if kind == Kind::Containers && running {
-                                for (on, what) in [(features.top, "top"), (features.stats, "stats")]
-                                {
-                                    if let (true, Ok(v)) = (on, client.container_json(&id, what)) {
-                                        text.push_str(&format!(
-                                            "\n\n{what}:\n{}",
-                                            serde_json::to_string_pretty(&v).unwrap_or_default()
-                                        ));
-                                    }
-                                }
-                            }
-                            // The step checks the details shown here, not a second read.
-                            let step = step.map(|mut s| {
-                                s.done.seen = Some(v);
-                                s
-                            });
-                            report(step, &tx);
-                            Msg::Text(
-                                format!("Inspect: {name}"),
-                                text.lines().map(str::to_string).collect(),
-                            )
-                        }
-                        Err(e) => Msg::Done(format!("Cannot inspect {name}: {e}"), true),
-                    };
-                    tx.send(msg);
-                });
+                self.inspect(kind, id, name, running, step);
             }
             Effect::Logs { id, name } => {
+                self.app.detail_serial = self.app.detail_serial.wrapping_add(1);
                 self.close_logs();
                 let generation = self.app.open_logs(&name);
                 match client.logs(&id, 1000, true) {
@@ -958,7 +1192,11 @@ impl Runtime {
                     Err(e) => {
                         self.app.on_msg(Msg::LogEnd(
                             generation,
-                            Some(format!("Cannot read the logs of {name}: {e}")),
+                            Some(if look.lang() == "en" {
+                                format!("Cannot read the logs of {name}: {e}")
+                            } else {
+                                look.failure("logs", &name, &e.to_string())
+                            }),
                         ));
                     }
                 }
@@ -985,7 +1223,7 @@ impl Runtime {
                 let Some(d) = self.engines.docker.clone() else {
                     return;
                 };
-                self.app.busy = Some("Switching the docker command".into());
+                self.app.busy = Some(look.text("docker.command"));
                 std::thread::spawn(move || {
                     let done = if to_podbag {
                         (d.use_podbag)().map(|()| "podbag".to_string())
@@ -994,8 +1232,22 @@ impl Runtime {
                     };
                     tx.send(Msg::DockerTarget((d.target)(), (d.previous)()));
                     tx.send(match done {
-                        Ok(to) => Msg::Done(format!("The docker command now goes to {to}"), false),
-                        Err(e) => Msg::Done(format!("Cannot switch the docker command: {e}"), true),
+                        Ok(to) => Msg::Done(
+                            if look.lang() == "en" {
+                                format!("The docker command now goes to {to}")
+                            } else {
+                                look.text("docker.nowOther").replace("{name}", &to)
+                            },
+                            false,
+                        ),
+                        Err(e) => Msg::Done(
+                            if look.lang() == "en" {
+                                format!("Cannot switch the docker command: {e}")
+                            } else {
+                                format!("{} · {e}", look.text("docker.command"))
+                            },
+                            true,
+                        ),
                     });
                 });
             }
@@ -1006,20 +1258,25 @@ impl Runtime {
                     // The login stays in this thread: it is sent to the engine only.
                     let login = if local { auth(&image) } else { None };
                     let done = client.pull_auth(&image, login.as_deref(), |line| {
-                        tx.send(Msg::Progress(format!("Pulling {image}: {line}")));
+                        tx.send(Msg::Progress(format!(
+                            "{}: {line}",
+                            look.text("pull.pulling").replace("{name}", &image)
+                        )));
                     });
                     if done.is_ok() {
                         report(step, &tx);
                     }
                     tx.send(match done {
-                        Ok(()) => Msg::Done(format!("Pulled {image}"), false),
-                        Err(e) => Msg::Done(format!("Cannot pull {image}: {e}"), true),
+                        Ok(()) => {
+                            Msg::Done(look.text("done.pull").replace("{name}", &image), false)
+                        }
+                        Err(e) => Msg::Done(look.failure("pull", &image, &e.to_string()), true),
                     });
                 });
             }
             Effect::Prune(kind) => {
                 std::thread::spawn(move || {
-                    let msg = prune(&client, kind);
+                    let msg = prune(&look, &client, kind);
                     if matches!(msg, Msg::Done(_, false)) {
                         report(step, &tx);
                     }
@@ -1032,8 +1289,8 @@ impl Runtime {
             Effect::Rename { id, to } => {
                 std::thread::spawn(move || {
                     tx.send(match client.rename(&id, &to) {
-                        Ok(()) => Msg::Done(format!("Renamed to {to}"), false),
-                        Err(e) => Msg::Done(format!("Cannot rename: {e}"), true),
+                        Ok(()) => Msg::Done(look.text("done.rename").replace("{name}", &to), false),
+                        Err(e) => Msg::Done(look.failure("rename", "", &e.to_string()), true),
                     });
                 });
             }
@@ -1053,7 +1310,8 @@ impl Runtime {
             self.engines.docker_cli.as_deref(),
             id,
         ) else {
-            self.app.message = Some(("No shell: the docker CLI is not installed".into(), true));
+            self.app
+                .say(self.app.appearance.text("terminal.noShell"), true);
             return Ok(());
         };
         self.run_shell(&mut command, name, terminal)
@@ -1072,7 +1330,19 @@ impl Runtime {
             Some(c) => format!("The shell in {name} ended with exit code {c}"),
             None => format!("Cannot open a shell in {name}"),
         };
-        self.app.message = Some((text, code != Some(0)));
+        let text = if self.app.appearance.lang() == "en" {
+            text
+        } else {
+            format!(
+                "{} · {name} · {}",
+                self.app.appearance.text("status.terminal"),
+                code.map_or_else(
+                    || self.app.appearance.text("error.title"),
+                    |c| format!("{} {c}", self.app.appearance.text("terminal.exitCode"))
+                )
+            )
+        };
+        self.app.say(text, code != Some(0));
         Ok(())
     }
 
@@ -1121,7 +1391,14 @@ impl Runtime {
             crate::lesson::training_shell(&root, "training $ ")
         })?;
         if let Err(e) = done {
-            self.app.message = Some((format!("Cannot open the training shell: {e}"), true));
+            self.app.say(
+                self.app.appearance.failure(
+                    "shell",
+                    &self.app.appearance.text("training.title"),
+                    &e.to_string(),
+                ),
+                true,
+            );
         }
         self.reload_training();
         self.soon(Duration::ZERO);
@@ -1130,7 +1407,13 @@ impl Runtime {
 
     #[cfg(not(unix))]
     fn training_shell(&mut self, _terminal: &mut DefaultTerminal) -> std::io::Result<()> {
-        self.app.message = Some(("The training shell runs on Linux and macOS.".into(), true));
+        self.app.say(
+            format!(
+                "{} · Linux / macOS",
+                self.app.appearance.text("action.shell")
+            ),
+            true,
+        );
         Ok(())
     }
 }
@@ -1178,11 +1461,15 @@ mod tests {
     fn actions_send_requests_and_report_back() {
         let engine = FakeEngine::start(small_engine);
         let c = &engine.client;
+        let english = preferences::Appearance {
+            language: "en".into(),
+            ..Default::default()
+        };
         let done = |m: Msg| match m {
             Msg::Done(text, error) => (text, error),
             other => panic!("{other:?}"),
         };
-        let web = |verb| done(act(c, Kind::Containers, "web", "web", verb));
+        let web = |verb| done(act(&english, c, Kind::Containers, "web", "web", verb));
         assert_eq!(web(Verb::Stop), ("Stopped web".into(), false));
         assert_eq!(
             web(Verb::Remove { force: true }),
@@ -1192,6 +1479,7 @@ mod tests {
         assert!(error && text.contains("not supported"), "{text}");
         assert_eq!(
             done(act(
+                &english,
                 c,
                 Kind::Images,
                 "sha256:22",
@@ -1200,7 +1488,7 @@ mod tests {
             )),
             ("Removed alpine".into(), false)
         );
-        let (text, error) = done(prune(c, Kind::Containers));
+        let (text, error) = done(prune(&english, c, Kind::Containers));
         assert!(!error && text.starts_with("Removed 1 containers"), "{text}");
         assert_eq!(
             engine.requests(),
@@ -1401,7 +1689,9 @@ mod tests {
             login: Arc::new(|l| (*l == Location::GitHub).then(|| "octo".to_string())),
             auth,
         };
-        Runtime::new(t, PathBuf::from("podbag"), engines)
+        let mut rt = Runtime::new(t, PathBuf::from("podbag"), engines);
+        rt.app.appearance.language = "en".into();
+        rt
     }
 
     fn wait_for(rt: &mut Runtime, done: impl Fn(&Msg) -> bool) -> Msg {
@@ -1734,9 +2024,9 @@ mod tests {
             name: "web".into(),
             running: false,
         });
-        let msg = wait_for(&mut rt, |m| matches!(m, Msg::Text(..) | Msg::Step(_)));
+        let msg = wait_for(&mut rt, |m| matches!(m, Msg::Inspector(..) | Msg::Step(_)));
         assert!(
-            matches!(msg, Msg::Text(ref title, _) if title == "Inspect: web"),
+            matches!(msg, Msg::Inspector(_, ref title, _) if title == "Inspect: web"),
             "{msg:?}"
         );
         assert!(rt.app.message.is_none(), "{:?}", rt.app.message);

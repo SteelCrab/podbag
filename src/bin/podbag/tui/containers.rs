@@ -183,12 +183,12 @@ pub fn create(ui: &mut Screen, target: &Target, selected: Option<&Row>) -> Resul
                         };
                         return Ok(Change::Logs { id, name });
                     }
-                    Err(Error::Failed(msg)) => ui.message(&ui.t("error.title"), &msg)?,
+                    Err(Error::Failed(msg)) => ui.outcome(&ui.t("error.title"), &msg, true)?,
                     Err(err) => return Err(err),
                 }
             }
             Ok(()) | Err(Error::Back) => {}
-            Err(Error::Failed(msg)) => ui.message(&ui.t("error.title"), &ui.t(&msg))?,
+            Err(Error::Failed(msg)) => ui.outcome(&ui.t("error.title"), &ui.t(&msg), true)?,
             Err(err) => return Err(err),
         }
     }
@@ -228,8 +228,15 @@ pub fn scan(ui: &mut Screen, target: &Target, selected: Option<&Row>) -> Result<
         ui.t("analysis.packages")
             .replace("{n}", &report.packages.len().to_string()),
     ];
+    let summary = image_analysis::Severity::ALL
+        .into_iter()
+        .zip(report.severity_counts())
+        .map(|(severity, n)| format!("{} {n}", ui.t(severity.key())))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let title = format!("{name}\n{summary}");
     loop {
-        let index = ui.pick(&name, &counts)?;
+        let index = ui.pick(&title, &counts)?;
         let rows: Vec<_> = if index == 0 {
             report
                 .findings

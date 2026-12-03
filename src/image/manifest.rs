@@ -206,7 +206,8 @@ pub enum Compression {
 
 pub fn layer_compression(media_type: &str) -> Result<Compression> {
     match media_type {
-        "application/vnd.oci.image.layer.v1.tar" => Ok(Compression::None),
+        "application/vnd.oci.image.layer.v1.tar"
+        | "application/vnd.docker.image.rootfs.diff.tar" => Ok(Compression::None),
         "application/vnd.oci.image.layer.v1.tar+gzip"
         | "application/vnd.docker.image.rootfs.diff.tar.gzip" => Ok(Compression::Gzip),
         "application/vnd.oci.image.layer.v1.tar+zstd" => Ok(Compression::Zstd),
@@ -531,6 +532,7 @@ mod tests {
             ("application/vnd.oci.image.layer.v1.tar+gzip", Gzip),
             ("application/vnd.oci.image.layer.v1.tar+zstd", Zstd),
             ("application/vnd.docker.image.rootfs.diff.tar.gzip", Gzip),
+            ("application/vnd.docker.image.rootfs.diff.tar", None),
         ] {
             assert_eq!(layer_compression(mt).unwrap(), want, "{mt}");
         }

@@ -55,13 +55,20 @@ pub fn config(ui: &mut Screen, exe: &Path) -> Result<()> {
         }) {
             Ok(_) if choice == 2 => return ui.message(&ui.t(key), &ui.t("engineConfig.saved")),
             Ok(_) => ui.message(&ui.t(key), &ui.t("engineConfig.valid"))?,
-            Err(Error::Failed(e)) => ui.message(&ui.t("error.title"), &e)?,
+            Err(Error::Failed(e)) => ui.outcome(&ui.t("error.title"), &e, true)?,
             Err(e) => return Err(e),
         }
     }
 }
 
-pub fn network(ui: &mut Screen, exe: &Path) -> Result<()> {
+pub const NETWORK_FIELDS: [&str; 5] = [
+    "networkSettings.ipv4Subnet",
+    "networkSettings.dualStack",
+    "networkSettings.ipv6Subnet",
+    "networkSettings.embeddedDns",
+    "networkSettings.dnsFilter",
+];
+pub fn network(ui: &mut Screen, exe: &Path, mut focus: Option<&str>) -> Result<()> {
     let key = "settings.network";
     let read = || cli::network_settings(exe, None, None);
     let mut state = ui.work(&ui.t(key), |_| read())?;
@@ -76,15 +83,20 @@ pub fn network(ui: &mut Screen, exe: &Path) -> Result<()> {
         let overrides = state["overrides"].as_array();
         let editable =
             |name: &str| !overrides.is_some_and(|v| v.iter().any(|s| s.as_str() == Some(name)));
-        match ui.menu(
-            key,
-            &[
-                "action.inspect",
-                "engineConfig.edit",
-                "settings.apply",
-                "networkSettings.reloadSaved",
-            ],
-        )? {
+        let field = focus.take();
+        match if field.is_some() {
+            1
+        } else {
+            ui.menu(
+                key,
+                &[
+                    "action.inspect",
+                    "engineConfig.edit",
+                    "settings.apply",
+                    "networkSettings.reloadSaved",
+                ],
+            )?
+        } {
             0 => {
                 ui.json(key, &state)?;
                 continue;
@@ -98,7 +110,7 @@ pub fn network(ui: &mut Screen, exe: &Path) -> Result<()> {
                     cli::network_settings(exe, Some(values.clone()), Some(revision))
                 }) {
                     Ok(saved) => return ui.json("networkSettings.saved", &saved),
-                    Err(Error::Failed(e)) => ui.message(&ui.t("error.title"), &e)?,
+                    Err(Error::Failed(e)) => ui.outcome(&ui.t("error.title"), &e, true)?,
                     Err(e) => return Err(e),
                 }
                 continue;
@@ -110,15 +122,21 @@ pub fn network(ui: &mut Screen, exe: &Path) -> Result<()> {
             }
             _ => {}
         }
-        if editable("PODBAG_DEFAULT_SUBNET") {
+        if field.is_none_or(|k| k == NETWORK_FIELDS[0]) && editable("PODBAG_DEFAULT_SUBNET") {
             values.default_subnet =
                 ui.field("networkSettings.ipv4Subnet", &values.default_subnet)?;
         }
-        if editable("PODBAG_DEFAULT_IPV6_SUBNET") {
-            let dual = ui.yes_no(
-                "networkSettings.dualStack",
-                values.default_ipv6_subnet.is_some(),
-            )?;
+        if field.is_none_or(|k| k == NETWORK_FIELDS[1] || k == NETWORK_FIELDS[2])
+            && editable("PODBAG_DEFAULT_IPV6_SUBNET")
+        {
+            let dual = if field == Some(NETWORK_FIELDS[2]) {
+                true
+            } else {
+                ui.yes_no(
+                    "networkSettings.dualStack",
+                    values.default_ipv6_subnet.is_some(),
+                )?
+            };
             values.default_ipv6_subnet = if dual {
                 Some(
                     ui.field(
@@ -133,10 +151,13 @@ pub fn network(ui: &mut Screen, exe: &Path) -> Result<()> {
                 None
             };
         }
-        if editable("PODBAG_EMBEDDED_DNS") {
+        if field.is_none_or(|k| k == NETWORK_FIELDS[3]) && editable("PODBAG_EMBEDDED_DNS") {
             values.embedded_dns = ui.yes_no("networkSettings.embeddedDns", values.embedded_dns)?;
         }
-        if values.embedded_dns && editable("PODBAG_DNS_FILTER") {
+        if field.is_none_or(|k| k == NETWORK_FIELDS[4])
+            && values.embedded_dns
+            && editable("PODBAG_DNS_FILTER")
+        {
             let options = [DnsFilter::None, DnsFilter::Ipv4, DnsFilter::Ipv6];
             let rows = [
                 "networkSettings.filterNone",

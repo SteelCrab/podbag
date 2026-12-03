@@ -60,6 +60,7 @@ pub enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Sparkle,
 }
 
 impl Icon {
@@ -240,6 +241,11 @@ pub fn install() {
         s("M5 16h14"),
         s("M5.5 5.5h13v13h-13z"),
         s("M8.5 8.5V5h11v11H16M4.5 8.5H16V20H4.5z"),
+        IconDef {
+            stroke: "",
+            fill: "M12 1Q13 11 23 12Q13 13 12 23Q11 13 1 12Q11 11 12 1Z",
+            width: 0.,
+        },
     ];
     register(icons);
 }

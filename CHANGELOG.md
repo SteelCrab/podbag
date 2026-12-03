@@ -69,11 +69,17 @@
   that a writable runtime directory has incorrect permissions.
 - Training practice pages show the name of each step's action button.
 - Migration resolves short names for local Podman images and containers that use them.
+- On macOS, the VM's console log shows what the kernel recorded when a signal ended the
+  VM's agent: the fault's address, instruction and file.
 - Desktop Settings scrolls to the selected search result.
+- On macOS, Service addresses and cluster DNS work in a local Kubernetes cluster in the
+  Podbag VM. The VM's kernel now has what kube-proxy needs to write its rules.
 - On macOS, registry login can use the account's Keychain from an isolated configuration.
   Custom registry accounts are matched by host.
 - On macOS, the Edit menu and its shortcuts cut, copy, paste and select all in Desktop
   text fields.
+- `podbag load` and `podbag pull` read images whose layers are uncompressed Docker
+  layers, such as the images that containerd exports from a Kind node.
 
 ## v0.4.0 (2026-11-28)
 

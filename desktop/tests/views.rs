@@ -459,7 +459,7 @@ fn the_star_prompt_then_the_terminal_notice_until_not_now() {
         first_launch: true,
         ..MockOptions::default()
     });
-    assert!(matches!(app(&h).dialog, Some(dialogs::Dialog::Star)));
+    assert!(matches!(app(&h).dialog, Some(dialogs::Dialog::Star { .. })));
     assert_eq!(h.focused(), Some(dialogs::CANCEL), "Skip has the focus");
     h.click_id(dialogs::CANCEL);
     wake(&mut h);
@@ -475,4 +475,58 @@ fn the_star_prompt_then_the_terminal_notice_until_not_now() {
     assert!(app(&h).notices.cli_notice.is_none());
     assert!(app(&h).settings.cli_notice_dismissed);
     assert!(app(&h).api.settings().cli_notice_dismissed, "saved");
+}
+
+#[test]
+fn the_star_prompt_rises_with_its_buttons_and_dismisses_during_entry() {
+    use std::time::{Duration, Instant};
+
+    let mut h = window();
+    let card = dialogs::ID.with("card");
+    // Freeze the opening pose, even on a slow test machine.
+    let start = Instant::now() + Duration::from_secs(60);
+    h.view_mut().app.open_dialog(dialogs::Dialog::Star {
+        first_frame: Some(start),
+        playback: Default::default(),
+    });
+    h.repaint();
+    let opening = h.hitbox(card).unwrap();
+    let button = h.hitbox(dialogs::YES).unwrap();
+    let backdrop = |h: &H| h.scene().layers[podbag_ui::layer::MODAL].quads[0].color.a;
+    let untinted = |h: &H| {
+        h.scene().layers[podbag_ui::layer::MODAL]
+            .images
+            .iter()
+            .filter(|draw| draw.tint.is_none())
+            .map(|draw| (draw.image, draw.rect))
+            .collect::<Vec<_>>()
+    };
+    let logo = podbag_desktop::images::logo();
+    let far = untinted(&h);
+    assert_eq!(far.len(), 2);
+    assert_eq!(far[1].0, logo, "the logo covers the far star");
+    assert_eq!(backdrop(&h), 0.);
+    assert_eq!(h.focused(), Some(dialogs::CANCEL));
+
+    h.view_mut().app.open_dialog(dialogs::Dialog::Star {
+        first_frame: Some(Instant::now() - Duration::from_secs(2)),
+        playback: Default::default(),
+    });
+    h.repaint();
+    assert_eq!(opening.y - h.hitbox(card).unwrap().y, 8.);
+    assert_eq!(button.y - h.hitbox(dialogs::YES).unwrap().y, 8.);
+    assert!(backdrop(&h) > 0.);
+    let near = untinted(&h);
+    assert_eq!(near[0].0, logo, "the near star covers the logo");
+    assert_eq!(near[1].0, far[0].0);
+    assert!(near[1].1.x < far[0].1.x && near[1].1.w > far[0].1.w);
+    h.click_id(dialogs::STAR_PLAYBACK);
+    let paused = untinted(&h);
+    h.repaint();
+    assert_eq!(untinted(&h), paused);
+
+    h.view_mut().app.command("star");
+    h.repaint();
+    h.press_key(KeyPress::named(NamedKey::Escape));
+    assert!(app(&h).dialog.is_none());
 }
