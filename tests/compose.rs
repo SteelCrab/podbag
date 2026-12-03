@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-//! Docker Compose against `podbag system service`: the real `docker compose`.
+//! The public `podbag compose` command with the real Docker Compose plugin.
 //! Skipped with a message when the docker CLI has no compose plugin.
 
 mod common;
@@ -12,12 +12,11 @@ use std::time::{Duration, Instant};
 const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 struct Project {
+    service: Service,
+    sb: Sandbox,
+    file: std::path::PathBuf,
     _reg: FakeRegistry,
     _turn: Option<std::fs::File>,
-    sb: Sandbox,
-    service: Service,
-    image: String,
-    file: std::path::PathBuf,
 }
 
 fn have_compose() -> bool {
@@ -44,19 +43,31 @@ fn project(compose: &str) -> Project {
         },
     );
     let image = format!("{}/img:v1", reg.host);
-    let sb = Sandbox::new();
-    let service = Service::start(&sb, &["--timeout", "0"]);
+    let mut sb = Sandbox::new();
+    let config = sb.tmp.path().join("docker-config");
+    std::fs::create_dir_all(&config).unwrap();
+    sb.env.extend([
+        ("DOCKER_CONFIG".into(), config.display().to_string()),
+        ("DOCKER_CONTEXT".into(), "other-engine".into()),
+        ("DOCKER_HOST".into(), "tcp://127.0.0.1:1".into()),
+        ("DOCKER_TLS_VERIFY".into(), "1".into()),
+        (
+            "DOCKER_CERT_PATH".into(),
+            config.join("missing-certs").display().to_string(),
+        ),
+    ]);
+    let socket = sb.runtime().join("docker.sock");
+    let service = Service::start_on_socket(&sb, BIN, socket, &["--timeout", "0"]);
     let dir = sb.tmp.path().join("project");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("compose.yaml");
     std::fs::write(&file, compose.replace("IMAGE", &image)).unwrap();
     Project {
+        service,
+        sb,
+        file,
         _reg: reg,
         _turn: turn,
-        sb,
-        service,
-        image,
-        file,
     }
 }
 
@@ -78,10 +89,14 @@ impl Project {
     }
 
     fn compose(&self, args: &[&str]) -> Output {
-        let file = self.file.display().to_string();
-        let mut all = vec!["compose", "-f", &file, "-p", "p"];
-        all.extend_from_slice(args);
-        self.docker(&all)
+        self.sb
+            .podbag()
+            .args(["compose", "-f"])
+            .arg(&self.file)
+            .args(["-p", "p"])
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     fn compose_ok(&self, args: &[&str]) -> String {
@@ -258,11 +273,14 @@ fn run_exec_logs_and_ps() {
     command: [sh, -c, 'echo hello from web; sleep 300']
 ",
     );
+    assert_eq!(p.compose_ok(&["config", "--services"]).trim(), "web");
     p.compose_ok(&["up", "-d"]);
     let ran = p.compose_ok(&["run", "--rm", "web", "echo", "one-off"]);
     assert!(ran.contains("one-off"), "{ran}");
-    let exec = p.compose_ok(&["exec", "web", "echo", "inside"]);
+    let exec = p.compose_ok(&["exec", "-T", "web", "echo", "inside"]);
     assert!(exec.contains("inside"), "{exec}");
+    let failed = p.compose(&["exec", "-T", "web", "sh", "-c", "exit 23"]);
+    assert_eq!(failed.status.code(), Some(23), "{}", stderr(&failed));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let logs = p.compose_ok(&["logs", "web"]);
@@ -276,7 +294,6 @@ fn run_exec_logs_and_ps() {
     assert!(ps.lines().any(|l| l == "web running"), "{ps}");
     // The one-off container is gone.
     assert_eq!(p.ids().len(), 1);
-    let _ = &p.image;
 }
 
 #[test]

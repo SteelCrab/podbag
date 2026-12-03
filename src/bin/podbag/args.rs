@@ -23,6 +23,16 @@ pub enum Cmd {
     },
     /// Run a command in a new container
     Run(RunArgs),
+    /// Run Docker Compose against Podbag
+    ///
+    /// Requires the Docker CLI with the Compose plugin. Run `podbag compose --help`
+    /// for Compose options.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(disable_help_flag = true)]
+    Compose {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Create a container without starting it
     Create(RunArgs),
     /// Start created or stopped containers

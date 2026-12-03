@@ -6,6 +6,8 @@ mod buildargs;
 mod buildkit;
 mod check;
 mod completions;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod compose;
 #[cfg(unix)]
 mod container;
 mod control;
@@ -113,7 +115,7 @@ fn main() {
         std::process::exit(lesson::scoped(root, Cli::parse().cmd));
     }
     #[cfg(target_os = "macos")]
-    if let Some(code) = macos_front(std::env::args().skip(1).collect()) {
+    if let Some(code) = macos_front() {
         std::process::exit(code);
     }
     #[cfg(windows)]
@@ -394,10 +396,17 @@ fn rewrite(
     Ok(())
 }
 
-/// On macOS, commands run in podbag's Linux VM; only `vm …`, help and the version stay
-/// here.
+/// Decide whether to run a command on the Mac or forward it to Podbag's Linux VM.
 #[cfg(target_os = "macos")]
-fn macos_front(args: Vec<String>) -> Option<i32> {
+fn macos_front() -> Option<i32> {
+    // Compose runs on the Mac and can take paths that are not UTF-8.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "compose")
+    {
+        return None;
+    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("__vm-host") => Some(podbag::macos::host::host_main()),
         Some("__vm-standby") => Some(podbag::macos::standby::standby_main()),
@@ -828,6 +837,8 @@ fn dispatch(cmd: Cmd) -> i32 {
         Cmd::System {
             cmd: args::SystemCmd::DialStdio { socket },
         } => service::dial_stdio(socket),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Cmd::Compose { args } => compose::run(args),
         Cmd::Tui {
             once,
             engine,

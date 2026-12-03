@@ -17,7 +17,7 @@ pub fn run(cmd: DockerCmd) -> i32 {
 }
 
 /// podbag's API socket on this system.
-fn podbag_socket() -> Result<PathBuf, String> {
+pub(super) fn podbag_socket() -> Result<PathBuf, String> {
     match Endpoint::podbag_default(&podbag_program())? {
         Endpoint::Socket { path, .. } => Ok(path),
         Endpoint::Command(_) => Err(

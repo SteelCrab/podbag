@@ -1062,14 +1062,30 @@ podbag system docker restore    # back to the context you had (Docker Desktop, â
 
 ### Docker Compose
 
-- Works through the same socket: `up`, `down` (`-v`), `ps`, `logs`, `exec`, `run`.
+On Linux and macOS, `podbag compose` runs the Docker CLI with its Compose plugin.
+It sends requests to Podbag's default Docker API socket and leaves the current Docker
+context unchanged. Install the Docker CLI and Compose plugin first. On Linux, run
+`podbag system service --timeout 0` in another terminal or enable the systemd socket.
+On macOS, the Podbag VM or its standby provides the socket. Use `podbag vm start` if
+neither is running.
+
+```sh
+podbag compose version
+podbag compose -f compose.yaml up -d
+podbag compose -f compose.yaml ps
+podbag compose -f compose.yaml down -v
+```
+
+- Use `podbag compose --help` for Compose options. File discovery, project options and
+  environment files follow Docker Compose.
+- `up`, `down` (`-v`), `ps`, `logs`, `exec` and `run` work through the Docker API.
 - Supports the project's networks and volumes, several networks per service, service and
   container names, `depends_on` with `condition: service_healthy`, restart policies and
   health checks.
 - By default, names live in each container's `/etc/hosts`. When replicas share a name,
   the first one answers. The optional embedded DNS resolver returns every matching
   address for direct DNS queries.
-- `docker compose build` works with the classic builder (see below), or with a buildx
+- `podbag compose build` works with the classic builder (see below), or with a buildx
   builder (`--builder`).
 
 - Compose's `stop_grace_period` is saved in `Config.StopTimeout`. Stop and restart

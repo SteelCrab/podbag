@@ -19,6 +19,10 @@ impl Service {
     /// The service of another copy of podbag.
     pub fn start_bin(sb: &Sandbox, bin: &str, extra: &[&str]) -> Service {
         let socket = sb.tmp.path().join("docker.sock");
+        Self::start_on_socket(sb, bin, socket, extra)
+    }
+
+    pub fn start_on_socket(sb: &Sandbox, bin: &str, socket: PathBuf, extra: &[&str]) -> Service {
         let child = sb
             .podbag_bin(bin)
             .args(["system", "service", "--socket"])

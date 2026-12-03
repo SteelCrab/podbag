@@ -48,6 +48,21 @@ fn version_prints_package_version() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn help_lists_compose_and_its_dependency() {
+    let out = Command::new(BIN).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Run Docker Compose against Podbag"));
+
+    let out = Command::new(BIN)
+        .args(["help", "compose"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Docker CLI with the Compose plugin"));
+}
+
 #[test]
 fn info_help_lists_the_json_option() {
     let out = Command::new(BIN).args(["info", "--help"]).output().unwrap();
