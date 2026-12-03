@@ -4,6 +4,7 @@
 //! is kept in [`App::areas`], for the mouse.
 
 use super::app::{App, Mode, Tone};
+use super::icons;
 use super::mouse::{Areas, hint_key};
 use super::pull::PullForm;
 use super::theme::Theme;
@@ -23,7 +24,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let wide = area.width >= 96 && area.height >= 24;
     let gutter = u16::from(wide);
     let [header, workspace, keys] = Layout::vertical([
-        Constraint::Length(if wide { 3 } else { 1 }),
+        Constraint::Length(if wide && area.height >= 34 { 3 } else { 1 }),
         Constraint::Fill(1),
         Constraint::Length(1),
     ])
@@ -31,7 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_header(f, app, header);
     let workspace = workspace.inner(Margin::new(gutter, 0));
     let [tabs, body, pages, message] = Layout::vertical([
-        Constraint::Length(if wide { 4 } else { 1 }),
+        Constraint::Length(if wide { icons::RESOURCE_HEIGHT + 2 } else { 1 }),
         Constraint::Fill(1),
         Constraint::Length(u16::from(wide && !app.appearance.sidebar)),
         Constraint::Length(1),
@@ -240,9 +241,9 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     .areas(line);
     let dim = Style::new().fg(Color::Rgb(203, 193, 220));
     let brand = if area.width >= 96 {
-        concat!(" ◈ podbag ", env!("CARGO_PKG_VERSION"), " ")
+        concat!(" podbag ", env!("CARGO_PKG_VERSION"), " ")
     } else {
-        " ◈ podbag "
+        " podbag "
     };
     let mut spans = vec![
         Span::styled(brand, theme.bar.add_modifier(Modifier::BOLD)),
@@ -312,13 +313,6 @@ fn draw_cards(f: &mut Frame, app: &mut App, area: Rect) {
     let cards = Layout::horizontal([Constraint::Fill(1); 4])
         .spacing(1)
         .split(area);
-    // Two-line terminal pictograms for a container, image layers, volume and network.
-    let icons = [
-        ["┏━┯━┓", "┗━┷━┛"],
-        [" ◢██◣", "◢███◤"],
-        ["╭───╮", "╰═══╯"],
-        ["  ◇  ", "◇─┴─◇"],
-    ];
     for (i, k) in Kind::ALL.into_iter().enumerate() {
         let card = cards[i];
         let active = k == app.tab;
@@ -333,23 +327,41 @@ fn draw_cards(f: &mut Frame, app: &mut App, area: Rect) {
                 .border_style(Style::new().fg(theme.accent))
                 .title_style(theme.selected);
         }
-        let inner = block.inner(card).inner(Margin::new(1, 0));
+        let inner = block.inner(card);
         f.render_widget(block, card);
-        let [icon, content] =
-            Layout::horizontal([Constraint::Length(7), Constraint::Fill(1)]).areas(inner);
-        let ink = if active {
-            Style::new().fg(Color::White)
+        let name = resource_name(app, k);
+        let style = if active {
+            theme.selected
         } else {
-            theme.title()
+            theme.surface.fg(theme.accent)
         };
-        f.render_widget(
-            Paragraph::new(vec![Line::from(icons[i][0]), Line::from(icons[i][1])]).style(ink),
-            icon,
-        );
+        let paper = style.bg.unwrap_or(Color::Reset);
+        let ink = style.fg.unwrap_or(theme.accent);
+        let inner = inner.inner(Margin::new(u16::from(inner.width >= 24), 0));
+        let name_width = Span::raw(&name).width() as u16;
+        let content = if inner.width > icons::RESOURCE_WIDTH + name_width {
+            let [art, text] = Layout::horizontal([
+                Constraint::Length(icons::RESOURCE_WIDTH),
+                Constraint::Fill(1),
+            ])
+            .spacing(1)
+            .areas(inner);
+            icons::resource(f, app, art, k, ink, paper);
+            text
+        } else {
+            inner
+        };
+        let content = Rect::new(
+            content.x,
+            content.y + (content.height.saturating_sub(2)) / 2,
+            content.width,
+            2,
+        )
+        .intersection(content);
         f.render_widget(
             Paragraph::new(vec![
-                Line::styled(number, ink.add_modifier(Modifier::BOLD)),
-                Line::from(resource_name(app, k)),
+                Line::styled(number, Style::new().fg(ink).add_modifier(Modifier::BOLD)),
+                Line::from(name),
             ]),
             content,
         );
@@ -556,26 +568,31 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(list_area);
     f.render_widget(block, list_area);
     if rows.is_empty() {
-        let mut lines = empty_text(app);
+        let lines = empty_text(app);
         let asleep = app.vm_asleep();
-        if asleep && inner.height >= 13 && inner.width >= 42 {
-            // The podbag mark in terminal cells.
-            let logo = [
-                "   ⢀⡠⠢⣀⡀  ⢀ ",
-                " ⣦⣈⣀⡀ ⢀⢤⢈⣉⣵⡀",
-                "⢰⡿⠛⣿⡿⠻⣿⢹⣿⣿⣿⡇",
-                "⢸⣧⣤⣿⣧⣠⣿⢸⣿⣿⣿⡇",
-                "⠈⣿⣿⣿⣿⣿⣿⢸⣿⣿⣿⠁",
-                " ⠈⠉⠛⠛⠻⠿⠸⠛⠋⠁ ",
-                "",
-            ];
-            lines.splice(0..0, logo.map(|line| Line::styled(line, theme.title())));
-        }
         let link_width = lines.last().map_or(0, Line::width) as u16;
         let text = Paragraph::new(lines).wrap(Wrap { trim: false });
         let height = text.line_count(inner.width.max(1)).min(u16::MAX as usize) as u16;
-        let inset = inner.height.saturating_sub(height) / 2;
-        let rect = Rect::new(inner.x, inner.y + inset, inner.width, inner.height - inset);
+        let has_logo = asleep
+            && inner.width >= icons::BAG_WIDTH
+            && inner.height >= height.saturating_add(icons::BAG_HEIGHT + 3);
+        let art_height = if has_logo { icons::BAG_HEIGHT + 1 } else { 0 };
+        let inset = inner
+            .height
+            .saturating_sub(height.saturating_add(art_height))
+            / 2;
+        if has_logo {
+            let art = Rect::new(inner.x, inner.y + inset, inner.width, icons::BAG_HEIGHT);
+            icons::bag(
+                f,
+                app,
+                art,
+                theme.accent,
+                theme.surface.bg.unwrap_or(Color::Reset),
+            );
+        }
+        let start = inset + art_height;
+        let rect = Rect::new(inner.x, inner.y + start, inner.width, inner.height - start);
         f.render_widget(text.alignment(Alignment::Center), rect);
         if asleep && height <= rect.height && link_width <= rect.width {
             let button = Rect::new(

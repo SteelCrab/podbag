@@ -54,7 +54,7 @@ pub(super) fn dialog_area(f: &mut ratatui::Frame, theme: super::theme::Theme) ->
         Constraint::Fill(1),
     ])
     .areas(area);
-    f.render_widget(Paragraph::new(" ◈ podbag ").style(theme.bar), header);
+    f.render_widget(Paragraph::new(" podbag ").style(theme.bar), header);
     let body = body.inner(Margin::new(
         u16::from(area.width >= 80),
         u16::from(area.height >= 20),

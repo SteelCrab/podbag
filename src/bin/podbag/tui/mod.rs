@@ -7,6 +7,7 @@ mod app;
 mod containers;
 mod dashboard;
 mod dialog;
+mod icons;
 mod images;
 mod local_kubernetes;
 mod mouse;
@@ -145,6 +146,7 @@ pub fn run(once: bool, engine: Option<Choice>, mouse: bool, settings: bool) -> i
         });
     }
     let mut terminal = ratatui::init();
+    runtime.app.graphics = icons::Graphics::detect();
     // ratatui's hook restores the terminal on a panic; the mouse must go back too.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

@@ -210,6 +210,7 @@ pub enum Mode {
 const MAX_LOG_LINES: usize = 5000;
 
 pub struct App {
+    pub(super) graphics: Option<super::icons::Graphics>,
     pub appearance: super::preferences::Appearance,
     pub tab: Kind,
     pub lists: Lists,
@@ -298,6 +299,7 @@ pub fn size(bytes: i64) -> String {
 impl App {
     pub fn new(engine: String, endpoint: String) -> App {
         App {
+            graphics: None,
             appearance: super::preferences::Appearance::default(),
             tab: Kind::Containers,
             lists: Lists::default(),
