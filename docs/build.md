@@ -118,6 +118,8 @@ adb shell /data/local/tmp/podbag --version
    ```
 
    - The first build compiles a Linux kernel. It takes a while.
+   - The guest contains the SwarmKit node, a Go program. `dev/vm.sh up` installs the Go
+     version that `swarmkit/go.mod` names.
    - `target/vm/arch` names the guest's CPU.
    - For an Intel Mac on Apple silicon, run `dev/macos/build-guest.sh` on x86_64 Linux.
      Or download the `podbag-vm-guest-x86_64` artifact from a

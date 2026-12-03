@@ -23,6 +23,19 @@ fi
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl" >/dev/null
 
+# Go for the SwarmKit node (swarmkit/), which dev/macos/build-guest.sh builds into the
+# Linux guest. The version is the one swarmkit/go.mod names.
+go_version="$(sed -n 's/^go //p' "$repo/swarmkit/go.mod")"
+if [ "$(/usr/local/go/bin/go env GOVERSION 2>/dev/null || true)" != "go$go_version" ]; then
+  case "$(uname -m)" in aarch64) go_arch=arm64 ;; *) go_arch=amd64 ;; esac
+  go_archive="$(mktemp)"
+  curl -fsSL -o "$go_archive" "https://go.dev/dl/go$go_version.linux-$go_arch.tar.gz"
+  sudo rm -rf /usr/local/go
+  sudo tar -C /usr/local -xzf "$go_archive"
+  rm -f "$go_archive"
+  sudo ln -sf /usr/local/go/bin/go /usr/local/bin/go
+fi
+
 if [ ! -x "$HOME/podbag-fixtures/alpine/bin/busybox" ]; then
   "$repo/dev/fetch-rootfs.sh" "$HOME/podbag-fixtures/alpine"
 fi
