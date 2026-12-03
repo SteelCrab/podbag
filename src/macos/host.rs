@@ -4,11 +4,13 @@
 //! proxies them: `vm.sock` takes a first line `PORT <n>` (answered `OK` once the guest's
 //! port n is connected, then bytes both ways) or `STOP` (the VM is powered off, then the
 //! connection closes); `docker.sock` goes straight to the Docker API. One host runs per
-//! user (a lock file). When no connection has been open for the idle time (`podbag vm set`,
-//! or `PODBAG_VM_IDLE`; 60 s; 0: never) and the VM has no work, it powers the VM off and
-//! starts the standby (see [`super::standby`]) and ends: the sockets stay, and the next
-//! connection starts a VM again. When asked (`podbag vm stop`: SIGTERM, or `STOP`), and
-//! on SIGTERM, SIGINT or SIGHUP (a logout), it powers the VM off and ends.
+//! user (a lock file). When no connection has opened or closed and no client has sent
+//! anything for the idle time (`podbag vm set`, or `PODBAG_VM_IDLE`; 60 s; 0: never), and
+//! the VM has no work (no container, command or request; an events stream is not work), it
+//! powers the VM off, starts the standby (see [`super::standby`]) and ends: the sockets
+//! stay, the docker.sock clients stay connected, and the next connection or request starts
+//! a VM again. When asked (`podbag vm stop`: SIGTERM, or `STOP`), and on SIGTERM, SIGINT or
+//! SIGHUP (a logout), it powers the VM off and ends.
 
 use super::vm::{Vm, VmSpec};
 use super::{disk, network, settings, vmnet};
@@ -154,14 +156,37 @@ fn note(what: &str) {
     eprintln!("vm [{at}]: {what}");
 }
 
-/// The connections, and whether the host is stopping (then it takes none).
+/// What the clients did, and whether the host is stopping (then it takes no connection).
 #[derive(Default)]
 struct Activity {
-    open: usize,
+    /// When a connection last opened or closed, or a client last sent something.
     changed: Option<Instant>,
-    /// Counts every connection that opened or closed.
+    /// Counts each of those.
     generation: u64,
     stopping: bool,
+    /// An idle stop: the docker.sock clients stay connected, for the standby to hold.
+    parking: bool,
+    /// A copy of each docker.sock client's socket, by connection number: what an idle stop
+    /// parks.
+    clients: std::collections::HashMap<u64, OwnedFd>,
+    next: u64,
+}
+
+impl Activity {
+    fn changed_now(&mut self) {
+        self.generation += 1;
+        self.changed = Some(Instant::now());
+    }
+
+    /// A new connection, and its number. `parkable`: a docker.sock client's socket.
+    fn accepted(&mut self, parkable: Option<OwnedFd>) -> u64 {
+        self.changed_now();
+        self.next += 1;
+        if let Some(fd) = parkable {
+            self.clients.insert(self.next, fd);
+        }
+        self.next
+    }
 }
 
 #[derive(Default)]
@@ -172,29 +197,27 @@ impl State {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn close(&self) {
+    fn close(&self, connection: u64) {
         let mut a = self.lock();
-        a.open = a.open.saturating_sub(1);
-        a.generation += 1;
-        a.changed = Some(Instant::now());
+        a.clients.remove(&connection);
+        a.changed_now();
     }
 
-    /// How long no connection has been open (zero while one is), and the generation.
+    /// How long no connection has opened or closed and no client has sent anything, and
+    /// the generation. A connection that stays open and quiet (an app that watches the
+    /// events) does not count: what the VM does is the guest's to say ([`busy`]).
     fn idle(&self, started: Instant) -> (Duration, u64) {
         let a = self.lock();
-        let idle = if a.open > 0 {
-            Duration::ZERO
-        } else {
-            a.changed.unwrap_or(started).elapsed()
-        };
-        (idle, a.generation)
+        (a.changed.unwrap_or(started).elapsed(), a.generation)
     }
 
-    /// Stop, unless a connection came or went since `generation` was read.
+    /// Stop for idleness, unless a client came, went or sent something since `generation`
+    /// was read. The docker.sock clients then stay connected (see [`State::parked`]).
     fn stop_if_unchanged(&self, generation: u64) -> bool {
         let mut a = self.lock();
-        if a.open == 0 && a.generation == generation {
+        if a.generation == generation {
             a.stopping = true;
+            a.parking = true;
         }
         a.stopping
     }
@@ -202,40 +225,71 @@ impl State {
     fn stop(&self) {
         self.lock().stopping = true;
     }
+
+    /// The docker.sock clients an idle stop keeps connected, for the standby: an app that
+    /// watches the events waits there for the next VM instead of starting one again.
+    fn parked(&self) -> Vec<OwnedFd> {
+        let mut a = self.lock();
+        if !a.parking {
+            return Vec::new();
+        }
+        a.clients.drain().map(|(_, fd)| fd).collect()
+    }
+
+    fn parking(&self) -> bool {
+        self.lock().parking
+    }
 }
 
-/// What the host hands its standby and gets back (through exec): the lock and the two
-/// listening sockets, named by `PODBAG_VM_FDS=<lock>,<docker>,<vm>`.
+/// What the host hands its standby and gets back (through exec): the lock, the two
+/// listening sockets and the parked docker.sock clients, named by
+/// `PODBAG_VM_FDS=<lock>,<docker>,<vm>[,<parked>…]`.
 pub struct Inherited {
     pub lock: RawFd,
     pub docker: RawFd,
     pub vm: RawFd,
+    /// docker.sock clients that stayed connected through an idle stop.
+    pub parked: Vec<RawFd>,
 }
 
 impl Inherited {
     pub fn from_env() -> Option<Inherited> {
-        let fds: Vec<RawFd> = std::env::var("PODBAG_VM_FDS")
-            .ok()?
+        Inherited::parse(&std::env::var("PODBAG_VM_FDS").ok()?)
+    }
+
+    fn parse(text: &str) -> Option<Inherited> {
+        let fds = text
             .split(',')
-            .filter_map(|n| n.parse().ok())
-            .collect();
-        let [lock, docker, vm] = fds[..] else {
+            .map(|n| n.parse().ok())
+            .collect::<Option<Vec<RawFd>>>()?;
+        let [lock, docker, vm, ref parked @ ..] = fds[..] else {
             return None;
         };
-        Some(Inherited { lock, docker, vm })
+        Some(Inherited {
+            lock,
+            docker,
+            vm,
+            parked: parked.to_vec(),
+        })
+    }
+
+    fn text(&self) -> String {
+        [self.lock, self.docker, self.vm]
+            .iter()
+            .chain(&self.parked)
+            .map(RawFd::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// `podbag <what>` with these descriptors open in it.
     fn command(&self, what: &str) -> std::io::Result<std::process::Command> {
-        for fd in [self.lock, self.docker, self.vm] {
+        for &fd in [self.lock, self.docker, self.vm].iter().chain(&self.parked) {
             // SAFETY: clears close-on-exec on descriptors this process owns.
             unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
         }
         let mut cmd = std::process::Command::new(std::env::current_exe()?);
-        cmd.arg(what).env(
-            "PODBAG_VM_FDS",
-            format!("{},{},{}", self.lock, self.docker, self.vm),
-        );
+        cmd.arg(what).env("PODBAG_VM_FDS", self.text());
         Ok(cmd)
     }
 
@@ -300,7 +354,15 @@ fn run() -> Result<(), String> {
     let _ = std::env::set_current_dir("/");
     make_run_dir(&p)?;
     // From the standby: the lock is held and the sockets listen already.
-    let inherited = Inherited::from_env();
+    let mut inherited = Inherited::from_env();
+    let parked = inherited
+        .as_mut()
+        .map(|fds| std::mem::take(&mut fds.parked))
+        .unwrap_or_default()
+        .into_iter()
+        // SAFETY: client sockets the standby handed over, which nothing else owns.
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        .collect();
     let lock = match &inherited {
         // SAFETY: the standby handed over these descriptors, which nothing else owns.
         Some(fds) => unsafe { std::fs::File::from_raw_fd(fds.lock) },
@@ -314,11 +376,11 @@ fn run() -> Result<(), String> {
             lock
         }
     };
-    let result = serve_vm(&p, &lock, inherited.as_ref());
+    let result = serve_vm(&p, &lock, inherited.as_ref(), parked);
     if let Err(e) = &result {
         match &inherited {
             // Woken by clients: they get the error, and the standby waits again (the
-            // next client tries again).
+            // next client tries again). Parked clients were closed with the error.
             Some(fds) => {
                 answer_queued(fds, e);
                 if fds.spawn("__vm-standby").is_err() {
@@ -372,7 +434,12 @@ fn answer_queued(fds: &Inherited, error: &str) {
 }
 
 /// Start a VM and serve it until it stops; then become the standby, or end.
-fn serve_vm(p: &Paths, lock: &std::fs::File, inherited: Option<&Inherited>) -> Result<(), String> {
+fn serve_vm(
+    p: &Paths,
+    lock: &std::fs::File,
+    inherited: Option<&Inherited>,
+    parked: Vec<OwnedFd>,
+) -> Result<(), String> {
     // A logout ends the host with SIGTERM: the VM is powered off properly first.
     let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
     crate::signals::block(&signals);
@@ -499,6 +566,7 @@ fn serve_vm(p: &Paths, lock: &std::fs::File, inherited: Option<&Inherited>) -> R
         let clock = docker.then(|| clock.clone());
         std::thread::spawn(move || serve(&listener, &vm, &state, &wake, clock.as_ref(), &refresh));
     }
+    take_back(parked, &vm, &state, &wake, &clock);
     {
         let (vm, monitor) = (vm.clone(), monitor.clone());
         std::thread::spawn(move || watch_ports(&vm, &refreshed, &monitor));
@@ -557,8 +625,13 @@ fn serve_vm(p: &Paths, lock: &std::fs::File, inherited: Option<&Inherited>) -> R
     // No connection is taken from here on: for a standby, new ones wait in the sockets'
     // queues for the next VM; otherwise the sockets go at once.
     state.stop();
+    // Taken before the VM goes, while their copies here still hold them open.
+    let parked = state.parked();
     if standby {
-        note("stopping (idle)");
+        note(&match parked.len() {
+            0 => "stopping (idle)".to_string(),
+            n => format!("stopping (idle); {n} docker client(s) stay connected"),
+        });
     } else {
         remove_sockets(p);
         note("stopping (asked)");
@@ -572,15 +645,17 @@ fn serve_vm(p: &Paths, lock: &std::fs::File, inherited: Option<&Inherited>) -> R
         remove_files(p);
         return Ok(());
     }
-    // The standby takes the lock and the sockets over; this process ends.
+    // The standby takes the lock, the sockets and the parked clients over; this process ends.
     let fds = Inherited {
         lock: lock.as_raw_fd(),
         docker: api.as_raw_fd(),
         vm: proxy.as_raw_fd(),
+        parked: parked.iter().map(AsRawFd::as_raw_fd).collect(),
     };
     let mut standby = fds
         .spawn("__vm-standby")
         .map_err(|e| format!("cannot start the standby: {e}"))?;
+    drop(parked);
     // Written here too, before the last look at a stop: a `vm stop` from now on finds
     // the standby (and signals it), never this ending process. The state first: a pid is
     // never seen with an older state (`vm stop` reads the pid, then the state).
@@ -906,42 +981,87 @@ fn serve(
         if a.stopping {
             return;
         }
-        let Ok((mut stream, _)) = listener.accept() else {
+        let Ok((stream, _)) = listener.accept() else {
             continue;
         };
-        a.open += 1;
-        a.generation += 1;
-        a.changed = Some(Instant::now());
-        drop(a);
         // macOS hands the listener's non-blocking mode to what it accepts.
         let _ = stream.set_nonblocking(false);
+        let parkable = clock
+            .and_then(|_| stream.try_clone().ok())
+            .map(OwnedFd::from);
+        let connection = a.accepted(parkable);
+        drop(a);
         let (vm, state, wake, refresh) = (vm.clone(), state.clone(), wake.clone(), refresh.clone());
         let clock = clock.cloned();
         std::thread::spawn(move || {
-            if let Some(clock) = clock {
-                set_clock_if_due(&vm, &clock);
-                if let Ok(fd) = vm.connect(API_PORT) {
-                    splice(stream, fd);
-                }
-            } else {
-                match read_first(&mut stream) {
-                    Ok(First::Port(n)) => {
-                        if let Ok(fd) = vm.connect(n) {
-                            if stream.write_all(b"OK\n").is_ok() {
-                                splice(stream, fd);
-                            }
-                        }
-                    }
-                    Ok(First::Stop) => {
-                        let _ = wake.send(Wake::Asked(stream));
-                    }
-                    Err(_) => {}
-                }
-            }
-            state.close();
+            answer(stream, &vm, &state, &wake, clock.as_ref());
+            state.close(connection);
             // A command that ended may have published a port.
             let _ = refresh.send(());
         });
+    }
+}
+
+/// Serve one client: a docker.sock one (with `clock`) through the guest's Docker API, a
+/// vm.sock one by its first line.
+fn answer(
+    mut stream: UnixStream,
+    vm: &Arc<Vm>,
+    state: &State,
+    wake: &mpsc::Sender<Wake>,
+    clock: Option<&Arc<Mutex<(std::time::SystemTime, Instant)>>>,
+) {
+    if let Some(clock) = clock {
+        set_clock_if_due(vm, clock);
+        if let Ok(fd) = vm.connect(API_PORT) {
+            splice(stream, fd, state, true);
+        }
+        return;
+    }
+    match read_first(&mut stream) {
+        Ok(First::Port(n)) => {
+            if let Ok(fd) = vm.connect(n) {
+                if stream.write_all(b"OK\n").is_ok() {
+                    splice(stream, fd, state, false);
+                }
+            }
+        }
+        Ok(First::Stop) => {
+            let _ = wake.send(Wake::Asked(stream));
+        }
+        Err(_) => {}
+    }
+}
+
+/// The docker.sock clients that an idle stop kept connected, now that a VM runs again: one
+/// that sent a request meanwhile is answered by it; the others (apps that only watched the
+/// events) are closed, and connect again to watch this VM.
+fn take_back(
+    parked: Vec<OwnedFd>,
+    vm: &Arc<Vm>,
+    state: &Arc<State>,
+    wake: &mpsc::Sender<Wake>,
+    clock: &Arc<Mutex<(std::time::SystemTime, Instant)>>,
+) {
+    let mut answered = 0;
+    for fd in parked {
+        if super::standby::parked(fd.as_raw_fd()) != super::standby::Parked::Sent {
+            continue;
+        }
+        let Ok(copy) = fd.try_clone() else { continue };
+        let connection = state.lock().accepted(Some(copy));
+        let stream = UnixStream::from(fd);
+        let (vm, state, wake, clock) = (vm.clone(), state.clone(), wake.clone(), clock.clone());
+        std::thread::spawn(move || {
+            answer(stream, &vm, &state, &wake, Some(&clock));
+            state.close(connection);
+        });
+        answered += 1;
+    }
+    if answered > 0 {
+        note(&format!(
+            "answering {answered} client(s) that waited for the VM"
+        ));
     }
 }
 
@@ -1300,19 +1420,63 @@ fn clock_due(
 }
 
 /// Carry bytes both ways until both directions end.
-fn splice(client: UnixStream, guest: OwnedFd) {
+fn splice(client: UnixStream, guest: OwnedFd, state: &State, parkable: bool) {
     let guest = UnixStream::from(guest);
-    let (Ok(mut client_r), Ok(mut guest_w)) = (client.try_clone(), guest.try_clone()) else {
+    let Ok(mut guest_w) = guest.try_clone() else {
         return;
     };
-    let up = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut client_r, &mut guest_w);
-        let _ = guest_w.shutdown(std::net::Shutdown::Write);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            carry_up(&client, &mut guest_w, state, parkable);
+            let _ = guest_w.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = std::io::copy(&mut &guest, &mut &client);
+        // A parked client stays connected: the standby holds it once the VM is off.
+        if !(parkable && state.parking()) {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        }
     });
-    let (mut guest_r, mut client_w) = (guest, client);
-    let _ = std::io::copy(&mut guest_r, &mut client_w);
-    let _ = client_w.shutdown(std::net::Shutdown::Write);
-    let _ = up.join();
+}
+
+/// Carry what the client sends to the guest. Each read counts as activity, and happens
+/// under the lock an idle stop is decided under: the stop knows of every byte read, and
+/// from it on a `parkable` client's bytes are left in its socket for the next VM.
+fn carry_up(client: &UnixStream, guest: &mut UnixStream, state: &State, parkable: bool) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut ready = libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd on the stack; woken regularly to see an idle stop.
+        unsafe { libc::poll(&mut ready, 1, 250) };
+        let read = {
+            let mut a = state.lock();
+            if parkable && a.parking {
+                return;
+            }
+            if ready.revents == 0 {
+                continue;
+            }
+            // Ready: the read does not wait.
+            let read = (&mut &*client).read(&mut buf);
+            if matches!(read, Ok(n) if n > 0) {
+                a.changed_now();
+            }
+            read
+        };
+        match read {
+            Ok(0) => return,
+            Ok(n) => {
+                if guest.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// Ask the guest to power off; stop it outright if it has not within 30 seconds.
@@ -1411,5 +1575,145 @@ mod wake_tests {
         assert!(!slept((wall, mono), at(3, 1)));
         // Asleep for an hour: the monotonic clock stood still.
         assert!(slept((wall, mono), at(3601, 1)));
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn the_handed_descriptors_round_trip() {
+        let fds = Inherited::parse("3,4,5").unwrap();
+        assert_eq!((fds.lock, fds.docker, fds.vm), (3, 4, 5));
+        assert!(fds.parked.is_empty());
+        let fds = Inherited::parse("3,4,5,8,9").unwrap();
+        assert_eq!(fds.parked, [8, 9]);
+        assert_eq!(fds.text(), "3,4,5,8,9");
+        assert!(Inherited::parse("3,4").is_none());
+        assert!(Inherited::parse("3,x,5").is_none());
+    }
+
+    /// A docker client connected through a splice, as `serve` connects one: the app's end,
+    /// the guest's end, and the splice's thread.
+    struct Spliced {
+        app: UnixStream,
+        guest: UnixStream,
+        splice: std::thread::JoinHandle<()>,
+        connection: u64,
+    }
+
+    fn spliced(state: &Arc<State>, parkable: bool) -> Spliced {
+        let (app, host_end) = UnixStream::pair().unwrap();
+        let (guest, vm_end) = UnixStream::pair().unwrap();
+        let copy = parkable.then(|| OwnedFd::from(host_end.try_clone().unwrap()));
+        let connection = state.lock().accepted(copy);
+        let state = state.clone();
+        let splice = std::thread::spawn(move || {
+            splice(host_end, OwnedFd::from(vm_end), &state, parkable);
+            state.close(connection);
+        });
+        Spliced {
+            app,
+            guest,
+            splice,
+            connection,
+        }
+    }
+
+    fn quiet_for(state: &State, secs: u64) {
+        state.lock().changed = Some(Instant::now() - Duration::from_secs(secs));
+    }
+
+    #[test]
+    fn an_open_quiet_connection_lets_the_vm_sleep() {
+        let state = Arc::new(State::default());
+        let watcher = spliced(&state, true);
+        quiet_for(&state, 5);
+        let (quiet, generation) = state.idle(Instant::now());
+        assert!(quiet >= Duration::from_secs(5), "{quiet:?}");
+        assert!(state.stop_if_unchanged(generation));
+        assert_eq!(state.parked().len(), 1);
+        drop(watcher.guest);
+        watcher.splice.join().unwrap();
+        let _ = watcher.connection;
+    }
+
+    #[test]
+    fn what_a_client_sends_holds_off_the_stop() {
+        let state = Arc::new(State::default());
+        let mut client = spliced(&state, true);
+        quiet_for(&state, 5);
+        let (_, generation) = state.idle(Instant::now());
+        client
+            .app
+            .write_all(b"GET /_ping HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut got = [0u8; 23];
+        client.guest.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"GET /_ping HTTP/1.1\r\n\r\n");
+        assert!(state.idle(Instant::now()).0 < Duration::from_secs(1));
+        assert!(!state.stop_if_unchanged(generation));
+        drop(client.app);
+        drop(client.guest);
+        client.splice.join().unwrap();
+    }
+
+    #[test]
+    fn a_parked_docker_client_stays_connected_and_keeps_its_request() {
+        let state = Arc::new(State::default());
+        let mut watcher = spliced(&state, true);
+        quiet_for(&state, 5);
+        let (_, generation) = state.idle(Instant::now());
+        assert!(state.stop_if_unchanged(generation));
+        let parked = state.parked();
+        // The VM goes: its end closes.
+        drop(watcher.guest);
+        watcher.splice.join().unwrap();
+        watcher
+            .app
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let read = watcher.app.read(&mut byte);
+        assert!(
+            matches!(&read, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "the app sees no end: {read:?}"
+        );
+        // What it sends next waits for the next VM.
+        watcher.app.write_all(b"GET /_ping").unwrap();
+        assert_eq!(
+            super::super::standby::parked(parked[0].as_raw_fd()),
+            super::super::standby::Parked::Sent
+        );
+    }
+
+    #[test]
+    fn other_clients_are_closed_when_the_vm_goes() {
+        // A vm.sock client at an idle stop, and a docker client when the VM stopped by
+        // itself: both see the end.
+        for (parkable, idle) in [(false, true), (true, false)] {
+            let state = Arc::new(State::default());
+            let mut client = spliced(&state, parkable);
+            if idle {
+                quiet_for(&state, 5);
+                let (_, generation) = state.idle(Instant::now());
+                assert!(state.stop_if_unchanged(generation));
+            } else {
+                state.stop();
+            }
+            assert!(state.parked().is_empty());
+            drop(client.guest);
+            let mut rest = Vec::new();
+            client
+                .app
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(client.app.read_to_end(&mut rest).unwrap(), 0);
+            // The app closes on the end, and the splice ends with it.
+            drop(client.app);
+            client.splice.join().unwrap();
+        }
     }
 }

@@ -30,11 +30,46 @@ use std::io::{BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A keep-alive connection that sends no request for this long is closed.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+
+/// The requests being answered now, without the event streams. The macOS VM sleeps only
+/// when there are none (see `vm::agent`): an app that only watches the events is not work.
+static WORKING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many requests are being answered now, without the event streams.
+pub fn working() -> usize {
+    WORKING.load(Ordering::SeqCst)
+}
+
+/// One request being answered, counted in a counter while it lives.
+struct Working(&'static AtomicUsize);
+
+impl Working {
+    /// Counted, unless the request only watches.
+    fn start(req: &http::Request, counter: &'static AtomicUsize) -> Option<Working> {
+        if watches_only(req) {
+            return None;
+        }
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some(Working(counter))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `GET /events`: a stream that a client holds open while it waits for what happens.
+fn watches_only(req: &http::Request) -> bool {
+    req.method == "GET" && router::strip_version(&req.path) == "/events"
+}
 
 pub struct ServeOptions {
     pub socket: PathBuf,
@@ -427,6 +462,8 @@ pub(crate) fn handle_connection(stream: UnixStream, ctx: &Ctx) {
             }
         };
         let head_only = req.method == "HEAD";
+        // Until the reply is done (a stream, or a hijacked connection, ends with it).
+        let _working = Working::start(&req, &WORKING);
         // Drop any extracted context in the reply before allowing shutdown to finish.
         #[cfg(target_os = "linux")]
         let _build;
@@ -594,5 +631,42 @@ mod tests {
         assert!(head.contains("Api-Version: 1.47"), "{out}");
         assert!(!head.ends_with("OK\r\n\r\nOK"), "HEAD has no body: {out}");
         assert!(out[second..].ends_with("\r\n\r\nOK"), "{out}");
+    }
+
+    fn request(head: &str) -> http::Request {
+        http::read_request(&mut BufReader::new(head.as_bytes()))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_request_is_work_until_answered_and_the_event_stream_is_not() {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        for head in [
+            "GET /events HTTP/1.1\r\nHost: d\r\n\r\n",
+            "GET /v1.47/events?filters=%7B%7D HTTP/1.1\r\nHost: d\r\n\r\n",
+        ] {
+            assert!(Working::start(&request(head), &COUNTER).is_none(), "{head}");
+        }
+        let build = Working::start(
+            &request("POST /build HTTP/1.1\r\nHost: d\r\n\r\n"),
+            &COUNTER,
+        );
+        let ping = Working::start(
+            &request("GET /v1.47/_ping HTTP/1.1\r\nHost: d\r\n\r\n"),
+            &COUNTER,
+        );
+        assert_eq!(COUNTER.load(Ordering::SeqCst), 2);
+        drop(ping);
+        assert_eq!(COUNTER.load(Ordering::SeqCst), 1);
+        drop(build);
+        assert_eq!(COUNTER.load(Ordering::SeqCst), 0);
+        // Not the events of something else, nor another method.
+        assert!(!watches_only(&request(
+            "GET /containers/x/events HTTP/1.1\r\nHost: d\r\n\r\n"
+        )));
+        assert!(!watches_only(&request(
+            "POST /events HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n"
+        )));
     }
 }

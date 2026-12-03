@@ -48,6 +48,10 @@
 - Root containers on the host's network or on a pod's network mount a `/sys` of their
   own, as runc does, instead of the host's `/sys` with all its mounts. This applies to
   the Docker API too.
+- On macOS, an app that holds a Docker API connection open no longer keeps the VM on.
+  The VM powers off when no container, command or request runs, also while an app such as
+  Docker Desktop watches the events. That app stays connected while the VM sleeps, and
+  does not start it again. A request on that connection starts the VM and gets its answer.
 
 ### Desktop
 

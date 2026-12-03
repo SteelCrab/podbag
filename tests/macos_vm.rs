@@ -219,6 +219,14 @@ impl Mac {
         }
     }
 
+    /// How many times the host has stopped the VM for being idle.
+    fn idle_stops(&self) -> usize {
+        std::fs::read_to_string(self.home.path().join("run/host.log"))
+            .unwrap_or_default()
+            .matches("stopping (idle)")
+            .count()
+    }
+
     /// The process that holds this home's lock (the VM host, or its standby).
     fn host_pid(&self) -> Option<i32> {
         let lsof = Command::new("lsof")
@@ -1597,6 +1605,161 @@ fn standby_uses_little_memory() {
     let kib: u64 = String::from_utf8_lossy(&rss.stdout).trim().parse().unwrap();
     eprintln!("standby RSS: {kib} KiB");
     assert!(kib < 20 * 1024, "standby RSS {kib} KiB");
+}
+
+/// The response head of a request on `stream`.
+fn response_head(stream: &mut std::os::unix::net::UnixStream) -> String {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).unwrap(), 1, "the head ended early");
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+#[test]
+fn an_app_that_watches_the_events_lets_the_vm_sleep() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+    if !enabled() {
+        return;
+    }
+    let mac = Mac::bare(2);
+    mac.ok(&["ps"]);
+    // An app (Docker Desktop, an editor) that holds the events stream open.
+    let mut events = UnixStream::connect(mac.docker_sock()).unwrap();
+    events
+        .write_all(b"GET /v1.47/events HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .unwrap();
+    let head = response_head(&mut events);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    // Idle for 2 seconds with the stream open: the VM still sleeps.
+    mac.wait_until_stopped();
+    let log = std::fs::read_to_string(mac.home.path().join("run/host.log")).unwrap();
+    assert!(log.contains("1 docker client(s) stay connected"), "{log}");
+    // The stream stays open, and waits without waking the VM.
+    events
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    match events.read(&mut buf) {
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+        other => panic!("the stream ended or spoke while the VM slept: {other:?}"),
+    }
+    assert_eq!(mac.ok(&["vm", "status"]), "stopped");
+    // The next command wakes the VM; the stream then ends, for the app to watch it anew.
+    events
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    mac.ok(&["ps"]);
+    let mut rest = Vec::new();
+    events.read_to_end(&mut rest).unwrap();
+    // A request sent on a parked keep-alive connection is answered by the next VM.
+    let mut keep = UnixStream::connect(mac.docker_sock()).unwrap();
+    keep.set_read_timeout(Some(Duration::from_secs(180)))
+        .unwrap();
+    keep.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .unwrap();
+    assert!(response_head(&mut keep).starts_with("HTTP/1.1 200"));
+    let mut ok = [0u8; 2];
+    keep.read_exact(&mut ok).unwrap();
+    mac.wait_until_stopped();
+    keep.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    keep.read_to_string(&mut answer).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 200") && answer.ends_with("OK"),
+        "{answer}"
+    );
+    assert_eq!(mac.ok(&["vm", "status"]), "running");
+}
+
+#[test]
+fn a_quiet_build_keeps_the_vm() {
+    if !enabled() {
+        return;
+    }
+    let mac = Mac::new(2);
+    let context = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+    // A step that says nothing for well past the idle time.
+    std::fs::write(
+        context.path().join("Dockerfile"),
+        "FROM alpine:3.22\nRUN sleep 8\n",
+    )
+    .unwrap();
+    // A command from the Mac.
+    let built = mac
+        .cmd(&["build", "-q", "-t", "quiet:cli", "."])
+        .current_dir(context.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    assert_eq!(mac.idle_stops(), 0);
+    mac.wait_until_stopped();
+    // A Docker API request.
+    let tar = Command::new("tar")
+        .args(["-c", "-C"])
+        .arg(context.path())
+        .arg("Dockerfile")
+        .output()
+        .unwrap();
+    let mut curl = Command::new("curl")
+        .args(["-s", "-f", "-m", "300", "--unix-socket"])
+        .arg(mac.docker_sock())
+        .args([
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-tar",
+            "--data-binary",
+            "@-",
+            "http://localhost/build?t=quiet:api",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        curl.stdin.take().unwrap().write_all(&tar.stdout).unwrap();
+    }
+    let answer = curl.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&answer.stdout);
+    assert!(
+        answer.status.success() && !text.contains("errorDetail"),
+        "{text}"
+    );
+    assert_eq!(mac.idle_stops(), 1, "only the stop between the two builds");
+    assert!(mac.ok(&["images"]).contains("quiet"));
+}
+
+#[test]
+fn a_long_pull_keeps_the_vm() {
+    if !enabled() {
+        return;
+    }
+    // Each pull takes longer than the idle time, and its client sends nothing meanwhile.
+    let mac = Mac::bare(2);
+    // A command from the Mac.
+    mac.ok(&["pull", "mirror.gcr.io/library/python:3.13-slim"]);
+    assert_eq!(mac.idle_stops(), 0);
+    // A Docker API request.
+    let pulled = Command::new("curl")
+        .args(["-s", "-f", "-m", "300", "-X", "POST", "--unix-socket"])
+        .arg(mac.docker_sock())
+        .arg("http://localhost/images/create?fromImage=mirror.gcr.io/library/node&tag=22-slim")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&pulled.stdout);
+    assert!(
+        pulled.status.success() && text.contains("Downloaded newer image"),
+        "{text}"
+    );
+    assert_eq!(mac.idle_stops(), 0);
 }
 
 #[test]

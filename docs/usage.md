@@ -2583,6 +2583,11 @@ spec:
 - The first command starts the VM in about half a second.
 - The VM powers off 60 seconds after the last container. `podbag vm set --idle` changes
   this.
+  - A command, a build or another Docker API request keeps it on while it runs.
+  - An app that only watches the events (Docker Desktop, an editor) does not keep it on.
+    Its connection stays open while the VM sleeps, and gets no events. When the VM starts
+    again, the connection closes, so the app connects again and watches the new VM.
+  - A request on a connection that stayed open starts the VM, and gets its answer.
 - With no container, only a small standby process runs (under 2 MiB).
 - This is the VM's sleep mode. The VM is powered off, not suspended: it keeps no memory,
   and the next container command starts it again. Podbag Desktop and the terminal
