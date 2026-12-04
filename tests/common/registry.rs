@@ -8,8 +8,10 @@
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -71,6 +73,7 @@ struct State {
     blobs: HashMap<String, Vec<u8>>,
     corrupt: HashSet<String>,
     stalled: HashSet<String>,
+    delays: HashMap<String, Duration>,
     padded: HashMap<String, usize>,
     requests: Vec<String>,
     auth: Auth,
@@ -86,6 +89,20 @@ pub struct FakeRegistry {
     /// "127.0.0.1:<port>"
     pub host: String,
     state: Arc<Mutex<State>>,
+    _vm_listener: Option<VmListener>,
+}
+
+struct VmListener {
+    address: SocketAddr,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for VmListener {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        // Wake the accept loop so it releases the listening port.
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+    }
 }
 
 impl FakeRegistry {
@@ -98,20 +115,68 @@ impl FakeRegistry {
     }
 
     pub fn start_with(auth: Auth) -> FakeRegistry {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = listener.local_addr().unwrap().to_string();
+        Self::listen(Ipv4Addr::LOCALHOST, auth, false).0
+    }
+
+    /// The guest uses this listener as an HTTP CONNECT proxy for one loopback
+    /// registry. It serves the requests itself and never forwards connections.
+    pub fn for_vm(gateway: Ipv4Addr) -> (Self, SocketAddr) {
+        Self::listen(gateway, Auth::Open, true)
+    }
+
+    fn listen(ip: Ipv4Addr, auth: Auth, proxy: bool) -> (Self, SocketAddr) {
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", address.port());
         let state = Arc::new(Mutex::new(State {
             auth,
             ..State::default()
         }));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
         let (server_state, server_host) = (state.clone(), host.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let (s, h) = (server_state.clone(), server_host.clone());
-                std::thread::spawn(move || serve(stream, &s, &h));
+                std::thread::spawn(move || {
+                    if proxy {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(15)))
+                            .unwrap();
+                        let Some(request) = read_request(&stream) else {
+                            return;
+                        };
+                        if request.method != "CONNECT" || request.path != h {
+                            return;
+                        }
+                        if (&stream)
+                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    serve(stream, &s, &h);
+                });
             }
         });
-        FakeRegistry { host, state }
+        let registry = Self {
+            host,
+            state,
+            _vm_listener: proxy.then(|| VmListener { address, stopped }),
+        };
+        (registry, address)
+    }
+
+    pub fn delay_blob(&self, digest: &str, duration: Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .delays
+            .insert(digest.into(), duration);
     }
 
     /// Push an image under `repo:tag` with gzip layers. Returns the manifest digest.
@@ -654,6 +719,12 @@ fn serve(stream: TcpStream, state: &Mutex<State>, host: &str) {
             }
         }
         ("GET", "blobs") => {
+            if let Some(&delay) = st.delays.get(&reference) {
+                let body = st.blobs[&reference].clone();
+                drop(st);
+                std::thread::sleep(delay);
+                return respond("200 OK", &[], &body);
+            }
             if st.stalled.contains(&reference) {
                 drop(st);
                 std::thread::sleep(std::time::Duration::from_secs(600));

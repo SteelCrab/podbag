@@ -651,7 +651,7 @@ jobs:
     name: macOS Intel Kubernetes VM (${{ matrix.runtime }})
     needs: macos-guest
     runs-on: macos-15-intel
-    timeout-minutes: 50
+    timeout-minutes: 60
     # The local cluster with each pod runtime of its nodes.
     strategy: { fail-fast: false, matrix: { runtime: [containerd, podbag] } }
     steps:
@@ -663,12 +663,14 @@ jobs:
           path: target/vm
       - name: Build podbag with its guest
         run: *build-macos-intel-cli
+      - name: Prepare the Kubernetes tools and build the lifecycle test
+        run: dev/ci/prepare-macos-local-kubernetes.sh "$RUNNER_TEMP/podbag-kind-test"
       - name: Run the Desktop Kubernetes lifecycle in a private VM
         timeout-minutes: 35
         env:
           PODBAG_VM_CPUS: 3
           PODBAG_TEST_KIND_RUNTIME: ${{ matrix.runtime }}
-        run: dev/ci/macos-local-kubernetes.sh target/release/podbag
+        run: dev/ci/macos-local-kubernetes.sh target/release/podbag "$RUNNER_TEMP/podbag-kind-test"
 
   # The Apple silicon release files: the CLI with its guest, and the desktop app. GitHub's
   # Apple silicon runners cannot start VMs, so the VM tests run on Intel only.

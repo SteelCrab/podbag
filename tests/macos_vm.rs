@@ -3,6 +3,8 @@
 //! guest (`dev/vm.sh run dev/macos/build-guest.sh`) and runs only with
 //! PODBAG_TEST_MACOS_VM=1 (it boots a VM). Each test has a home of its own, so its own VM.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -202,6 +204,19 @@ impl Mac {
         String::from_utf8_lossy(&out.stdout).trim_end().to_string()
     }
 
+    fn input(&self, args: &[&str], data: &[u8]) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .cmd(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn sock(&self) -> PathBuf {
         self.home.path().join("run/vm.sock")
     }
@@ -256,22 +271,10 @@ impl Drop for Mac {
 #[test]
 fn desktop_settings_round_trip_through_the_guest() {
     use serde_json::{Value, json};
-    use std::io::Write;
     if !enabled() {
         return;
     }
     let mac = Mac::bare(0);
-    let input = |args: &[&str], data: &[u8]| {
-        let mut child = mac
-            .cmd(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(data).unwrap();
-        child.wait_with_output().unwrap()
-    };
     let network = ["system", "network-settings"];
     let initial: Value = serde_json::from_str(&mac.ok(&network)).unwrap();
     let mut prefs = initial["preferences"].clone();
@@ -297,21 +300,21 @@ fn desktop_settings_round_trip_through_the_guest() {
         original["text"].as_str().unwrap_or_default()
     );
     assert!(
-        input(&["system", "config", "check"], text.as_bytes())
+        mac.input(&["system", "config", "check"], text.as_bytes())
             .status
             .success()
     );
     let edit = json!({"original": original["text"], "text": text}).to_string();
     let apply = ["system", "config", "apply"];
-    let written = input(&apply, edit.as_bytes());
+    let written = mac.input(&apply, edit.as_bytes());
     assert!(
         written.status.success(),
         "{}",
         String::from_utf8_lossy(&written.stderr)
     );
-    assert!(!input(&apply, edit.as_bytes()).status.success());
+    assert!(!mac.input(&apply, edit.as_bytes()).status.success());
     assert!(
-        !input(&["system", "config", "check"], b"broken line")
+        !mac.input(&["system", "config", "check"], b"broken line")
             .status
             .success()
     );
@@ -320,7 +323,7 @@ fn desktop_settings_round_trip_through_the_guest() {
 
     let manual =
         json!({"mode":"manual","url":"http://proxy.example.com:3128","bypass":"localhost"});
-    let written = input(
+    let written = mac.input(
         &["system", "registry-proxy", "--set"],
         manual.to_string().as_bytes(),
     );
@@ -1742,16 +1745,57 @@ fn a_long_pull_keeps_the_vm() {
     if !enabled() {
         return;
     }
-    // Each pull takes longer than the idle time, and its client sends nothing meanwhile.
+    use common::registry::{FakeRegistry, TarEntry, TestImage, layer};
+    use std::net::Ipv4Addr;
+
     let mac = Mac::bare(2);
-    // A command from the Mac.
-    mac.ok(&["pull", "mirror.gcr.io/library/python:3.13-slim"]);
-    assert_eq!(mac.idle_stops(), 0);
-    // A Docker API request.
+    mac.ok(&["vm", "start"]);
+    let status: serde_json::Value =
+        serde_json::from_str(&mac.ok(&["vm", "status", "--json"])).unwrap();
+    let (subnet, _) = status["network"].as_str().unwrap().split_once('/').unwrap();
+    // macOS assigns the first host address of the VM subnet to the Mac.
+    let gateway = Ipv4Addr::from(u32::from(subnet.parse::<Ipv4Addr>().unwrap()) + 1);
+    let (registry, address) = FakeRegistry::for_vm(gateway);
+    let delay = Duration::from_secs(6);
+    for tag in ["cli", "api"] {
+        let image = TestImage {
+            layers: vec![layer(&[TarEntry::file("source", tag.as_bytes())])],
+            config: serde_json::json!({}),
+        };
+        registry.push("idle", tag, &image);
+        registry.delay_blob(&FakeRegistry::layer_digests(&image)[0], delay);
+    }
+    let proxy = serde_json::json!({
+        "mode": "manual", "url": format!("http://{address}"), "bypass": ""
+    });
+    let saved = mac.input(
+        &["system", "registry-proxy", "--set"],
+        proxy.to_string().as_bytes(),
+    );
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+
+    // The fixture runs on the Mac. Only the pull itself keeps the VM awake.
+    let stops = mac.idle_stops();
+    let cli_image = format!("{}/idle:cli", registry.host);
+    let start = Instant::now();
+    mac.ok(&["pull", &cli_image]);
+    assert!(
+        start.elapsed() >= delay,
+        "CLI pull missed the delayed layer"
+    );
+    assert_eq!(mac.idle_stops(), stops);
+    let start = Instant::now();
     let pulled = Command::new("curl")
-        .args(["-s", "-f", "-m", "300", "-X", "POST", "--unix-socket"])
+        .args(["-s", "-f", "-m", "60", "-X", "POST", "--unix-socket"])
         .arg(mac.docker_sock())
-        .arg("http://localhost/images/create?fromImage=mirror.gcr.io/library/node&tag=22-slim")
+        .arg(format!(
+            "http://localhost/images/create?fromImage={}/idle&tag=api",
+            registry.host
+        ))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&pulled.stdout);
@@ -1759,7 +1803,13 @@ fn a_long_pull_keeps_the_vm() {
         pulled.status.success() && text.contains("Downloaded newer image"),
         "{text}"
     );
-    assert_eq!(mac.idle_stops(), 0);
+    assert_eq!(mac.idle_stops(), stops);
+    assert!(
+        start.elapsed() >= delay,
+        "API pull missed the delayed layer"
+    );
+    drop(registry);
+    mac.wait_until_stopped();
 }
 
 #[test]

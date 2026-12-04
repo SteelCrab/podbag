@@ -1861,6 +1861,8 @@ mod tests {
             result
         };
         let result = (|| -> Result<(), String> {
+            println!("Creating the two-node cluster.");
+            let start = std::time::Instant::now();
             let created = create_on_vm(Some("v1.36.4".into()), 2, runtime)?;
             assert_eq!(created.runtime, runtime);
             assert_eq!(created.provider, Provider::PodbagVm);
@@ -1910,12 +1912,17 @@ mod tests {
                 }
             }
             verify(&created.context)?;
-            println!("Desktop created the two-node cluster in its own VM.");
+            println!(
+                "Created and verified the cluster in {:.1?}.",
+                start.elapsed()
+            );
+            println!("Resetting the cluster.");
+            let start = std::time::Instant::now();
             let reset = reset()?;
             assert_eq!(reset.context, created.context);
             assert_eq!(reset.runtime, runtime);
             verify(&reset.context)?;
-            println!("Desktop reset the same cluster.");
+            println!("Reset and verified the cluster in {:.1?}.", start.elapsed());
             Ok(())
         })();
         let cleanup =
