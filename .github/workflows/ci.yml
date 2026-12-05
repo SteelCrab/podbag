@@ -53,7 +53,7 @@ jobs:
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: cargo test --lib --bins --test wsl --test upgrade
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: swarmkit/go.mod
           cache-dependency-path: swarmkit/go.sum
@@ -411,11 +411,11 @@ jobs:
           cargo build --locked --release -p podbag-desktop
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "target/$env:CARGO_BUILD_TARGET/release/podbag-desktop.exe" target/release/podbag-desktop.exe
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       # Kind v0.33.0 does not publish a native Windows ARM64 executable.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: matrix.arch == 'aarch64'
         with:
           go-version: '1.26.7'
@@ -490,7 +490,7 @@ jobs:
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - run: sudo apt-get update
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: swarmkit/go.mod
           cache-dependency-path: swarmkit/go.sum
