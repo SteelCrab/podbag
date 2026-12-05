@@ -735,6 +735,11 @@ fn upgrade(opts: &Options) -> Result<i32, Failure> {
         Some(v) => Some(Version::parse(v).ok_or_else(|| format!("{v:?} is not a version"))?),
         None => None,
     };
+    let exe = program_file()?;
+    #[cfg(target_os = "linux")]
+    if !opts.check && exe.starts_with("/nix/store") {
+        return Err("Nix manages this installation. Update the Podbag flake input and rebuild your NixOS configuration or Nix profile.".into());
+    }
     let release = fetch_release(wanted.as_ref())?;
     let to = &release.version;
     if wanted.as_ref().is_some_and(|v| v != to) {
@@ -743,7 +748,6 @@ fn upgrade(opts: &Options) -> Result<i32, Failure> {
     if wanted.is_none() {
         save_check(to);
     }
-    let exe = program_file()?;
     let bundled = package_of(&exe).is_some();
     let cli_only = std::env::var(CLI_ONLY_ENV).is_ok_and(|s| s == "1");
     let desktop = if cli_only {

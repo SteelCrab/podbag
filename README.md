@@ -55,6 +55,7 @@ Manage containers, images, volumes and networks on Linux and macOS. Windows supp
 Get the package for your system from the [latest release](https://github.com/SteelCrab/podbag/releases/latest).
 
 - **Linux (x86_64, arm64).** Install the `.deb` on Debian or Ubuntu, or the `.rpm` on Fedora. The package includes the engine.
+- **NixOS (x86_64, arm64).** Enable the CLI and optional Desktop in your [NixOS configuration](docs/usage.md#nixos).
 - **macOS (Apple silicon, Intel).** Open `podbag-desktop-aarch64-macos.dmg` (Apple silicon) or `podbag-desktop-x86_64-macos.dmg` (Intel). Drag `podbag` to the Applications folder, then open it from there. The first time, allow it once: [Open it the first time on macOS](#open-it-the-first-time-on-macos).
 - **Windows (x86_64, ARM64, experimental).** Run the `.msi` for your CPU. If the release has no MSI, get it from a successful [CI run](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain). Enable WSL 2 to run containers.
 
