@@ -24,5 +24,5 @@ libc = "0.2"
 
 # Launch at login: the Run key in the registry.
 [target.'cfg(windows)'.dependencies]
-windows-registry = "0.6"
-windows-result = "0.4"
+windows-registry = "0.101"
+windows-result = "0.101"

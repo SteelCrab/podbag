@@ -12,8 +12,8 @@ winit = "=0.30.13"
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "dx12", "vulkan", "gles"] }
 glyphon = "=0.12.0"
 arboard = { version = "=3.7.0", default-features = false }
-pollster = "=0.4.0"
-unicode-segmentation = "=1.12.0"
+pollster = "=1.0.3"
+unicode-segmentation = "=1.13.3"
 # Icon rasterizer (SVG path data, strokes); already in the tree through swash.
 zeno = "=0.3.3"
 # Script names for the CJK font fallback; already in the tree through cosmic-text.
@@ -28,7 +28,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButt
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSUserDefaults"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 # Wayland's clipboard protocol, with X11 as the fallback.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
