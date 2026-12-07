@@ -16,7 +16,7 @@
 
 <a href="https://podbag.dev/ko/#intro"><img src="docs/images/petclinic-intro-ko.jpg" alt="Podbag 소개 영상 재생. 두 릴리스가 JAR 파일 하나를 공유합니다." width="800"></a>
 
-[Podbag 소개 영상 보기 (1:42)](https://podbag.dev/media/petclinic-intro-ko.mp4) · [GitHub에서 MP4 보기](docs/media/petclinic-intro-ko.mp4)
+[Podbag 소개 영상 보기 (1:42)](https://podbag.dev/ko/#intro) · [GitHub에서 MP4 보기](docs/media/petclinic-intro-ko.mp4)
 
 ## 목차
 

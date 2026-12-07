@@ -16,7 +16,7 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 
 <a href="https://podbag.dev/#intro"><img src="docs/images/petclinic-intro-en.jpg" alt="Play the Podbag introduction. Two releases share one JAR file." width="800"></a>
 
-[Watch the Podbag introduction (1:42)](https://podbag.dev/media/petclinic-intro-en.mp4) · [MP4 on GitHub](docs/media/petclinic-intro-en.mp4)
+[Watch the Podbag introduction (1:42)](https://podbag.dev/#intro) · [MP4 on GitHub](docs/media/petclinic-intro-en.mp4)
 
 ## Contents
 
