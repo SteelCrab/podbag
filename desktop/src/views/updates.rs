@@ -43,7 +43,9 @@ pub fn loaded(d: &mut Desktop, u: Updates) {
 
 /// The terminal's `podbag` (to the same version), then the app.
 pub fn run_upgrade(d: &mut Desktop) {
-    let u = d.updates.clone().unwrap_or_default();
+    let Some(u) = d.updates.as_ref().filter(|u| u.newer).cloned() else {
+        return;
+    };
     d.update.upgrading = true;
     d.update.upgrade = None;
     if !u.cli_newer {
@@ -172,20 +174,22 @@ pub fn body(d: &mut Desktop, ui: &mut Ui, x: f32, y0: f32, w: f32) -> f32 {
     ) {
         load(d, Check::Now);
     }
-    let label = d.t(if upgrading {
-        "update.installing"
-    } else {
-        "update.install"
-    });
-    if row.add(
-        ui,
-        INSTALL,
-        &label,
-        Some(Icon::Update),
-        ButtonKind::Primary,
-        u.newer && !checking && !upgrading,
-    ) {
-        run_upgrade(d);
+    if u.newer {
+        let label = d.t(if upgrading {
+            "update.installing"
+        } else {
+            "update.install"
+        });
+        if row.add(
+            ui,
+            INSTALL,
+            &label,
+            Some(Icon::Update),
+            ButtonKind::Primary,
+            !checking && !upgrading,
+        ) {
+            run_upgrade(d);
+        }
     }
     y += row.height(y + 2.) + 14.;
     y += upgrade_result(d, ui, x, y, w, &u);

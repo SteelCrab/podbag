@@ -1,6 +1,6 @@
 [package]
 name = "podbag"
-version = "0.5.0"
+version = "0.5.2"
 edition = "2024"
 description = "A container engine with no daemon, in one static binary, that stores images file by file"
 license = "Apache-2.0"
@@ -92,6 +92,7 @@ dispatch2 = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
+    "Win32_Security",
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

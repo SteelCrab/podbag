@@ -115,6 +115,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [Where podbag is installed](#where-podbag-is-installed)
   - [After the update](#after-the-update)
   - [Limits](#limits-1)
+- [NixOS](#nixos)
 - [Requirements on Linux](#requirements-on-linux)
 - [AppArmor](#apparmor)
 
@@ -991,7 +992,10 @@ still apply. Each enabled container keeps its shim process to serve these reques
 - `podbag system service` serves the Docker Engine API on a Unix socket: version 1.47,
   and clients down to 1.24.
 - It is not a daemon: containers do not depend on it.
-- It stops after 60 seconds without a connection (`--timeout`; `0` means never).
+- The default Linux service sleeps after 60 seconds without engine work. Running
+  containers and active commands keep it awake. The next Podbag command wakes it.
+- Set `PODBAG_ENGINE_IDLE` in seconds before starting the default Linux service (`0`
+  disables sleep). An explicit `--timeout` measures time without open connections.
 
 ```sh
 podbag system service &         # without root
@@ -1218,8 +1222,8 @@ podbag tui --engine unix:///run/kiri/docker.sock
 
 - podbag's own socket:
   - Linux: `$XDG_RUNTIME_DIR/podbag/docker.sock` (as root: `/run/podbag/docker.sock`).
-    When nothing answers, they start `podbag system service`. It stops a minute after the
-    last client.
+    A command starts the API service on demand. Desktop and TUI background refreshes
+    let the service sleep while it is idle.
   - macOS: `~/.podbag/run/docker.sock`. The TUI starts the VM when it is off. The desktop
     app asks first, with a Start VM button.
   - Windows: the TUI and Desktop use `podbag.exe system dial-stdio` to reach the WSL engine.
@@ -2875,6 +2879,12 @@ docker buildx build --load -t app .
   distribution. `vm rm` deletes its images, containers and volumes. A stop or a restart
   stops its containers.
 - `podbag vm status --json` gives the state, for apps.
+- After 60 seconds without a Podbag command, the `podbag` distribution enters `standby`
+  once its work has finished. The next engine command starts it again. Set
+  `PODBAG_VM_IDLE` in seconds (`0` disables sleep). Desktop and TUI can watch during
+  idle time. Other WSL distributions keep running.
+- Podbag keeps its WSL connection open while the engine is awake, allowing detached
+  containers to continue running between CLI commands.
 - WSL's CPUs and memory are set for all distributions at once, in
   `%UserProfile%\.wslconfig`. podbag does not change them, so there is no `vm set` on
   Windows.
@@ -2948,8 +2958,8 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 - macOS: the VM's guest is in the program, so the VM must restart to use the new one.
   `upgrade` restarts it at once when no container runs. Otherwise it says so: run
   `podbag vm restart` (the containers stop), or wait until the VM powers off when idle.
-- Linux: a `podbag system service` that started on demand ends when no client is
-  connected, and the next client starts the new one. A service with `--timeout 0` stays.
+- Linux: a `podbag system service` that started on demand ends when its active requests
+  finish, and the next command starts the new one. A service with `--timeout 0` stays.
   Running containers keep running, with their keeper.
 - Each build of podbag has its own keeper (`keeper-<build>.sock`). So after an update, the
   new program starts its own keeper at once, and starts stay fast. The old keeper watches
@@ -2960,6 +2970,41 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 
 - The download is checked against the release's `SHA256SUMS`, which comes from the same
   place. A signature with a release key is not checked yet.
+
+## NixOS
+
+Add Podbag to your system flake on x86-64 or ARM64:
+
+```nix
+inputs.podbag.url = "github:SteelCrab/podbag";
+```
+
+Include `podbag` in your flake's `outputs` arguments. Add the module and settings
+to the `modules` list of your existing `nixpkgs.lib.nixosSystem` configuration:
+
+```nix
+modules = [
+  podbag.nixosModules.default
+  {
+    programs.podbag.enable = true;
+    programs.podbag.desktop.enable = true; # Optional
+  }
+];
+```
+
+Apply the configuration with `sudo nixos-rebuild switch --flake .#HOSTNAME`,
+using your configuration's name. The module installs the CLI, shell completions,
+rootless networking tools, and optionally Podbag Desktop. NixOS normal users
+receive subordinate IDs by default. To try it from your login session:
+
+```sh
+podbag --version
+podbag run --rm --network none alpine echo hello
+```
+
+For updates, run `nix flake update podbag` in your configuration directory and
+repeat the rebuild. To run the packaged CLI on its own, use
+`nix run github:SteelCrab/podbag -- --version`.
 
 ## Requirements on Linux
 

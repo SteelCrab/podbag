@@ -292,6 +292,17 @@ pub fn restart_main(id: &str) -> i32 {
         let Ok(dirs) = crate::paths::dirs() else {
             return 1;
         };
+        let _wsl_work = if crate::wsl::managed_engine() {
+            match crate::wsl::protect_work() {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    eprintln!("podbag: cannot protect the WSL restart: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
         let mut start_failed = false;
         loop {
             let Some((seen, delay)) = due(&dirs, id, start_failed) else {

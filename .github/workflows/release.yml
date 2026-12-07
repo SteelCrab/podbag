@@ -64,9 +64,14 @@ jobs:
     needs: check
     uses: ./.github/workflows/desktop-packages.yml
 
+  glibc:
+    name: Linux glibc CLI
+    needs: check
+    uses: ./.github/workflows/linux-cli-glibc.yml
+
   publish:
     name: Publish the release
-    needs: [check, ci, packages]
+    needs: [check, ci, packages, glibc]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

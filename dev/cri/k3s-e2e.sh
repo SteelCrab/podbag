@@ -130,6 +130,7 @@ check "kubectl exec" "$(k -n $ns exec deploy/web -- nginx -v 2>&1)" 'nginx versi
 check "kubectl exec with stdin" "$(echo from-stdin | k -n $ns exec -i deploy/web -- cat)" 'from-stdin'
 k -n $ns wait --for=condition=complete job/once --timeout=180s
 check "job logs" "$(k -n $ns logs job/once)" 'job done'
+k -n $ns wait --for=condition=Ready pod/talker --timeout=180s
 check "service by name, from a pod" \
   "$(k -n $ns exec talker -- wget -qO- http://web.$ns.svc.cluster.local/ 2>&1)" 'Welcome to nginx'
 check "kubectl logs" "$(k -n $ns logs talker --tail=2)" 'tick'

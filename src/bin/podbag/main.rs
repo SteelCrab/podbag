@@ -75,6 +75,20 @@ fn migrate(
 
 fn main() {
     #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == podbag::wsl::IDLE_PROBE)
+    {
+        std::process::exit(i32::from(podbag::wsl::idle_probe().is_err()));
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == podbag::wsl::KEEPALIVE)
+    {
+        std::process::exit(i32::from(podbag::wsl::keepalive().is_err()));
+    }
+    #[cfg(target_os = "linux")]
     if let Some(result) = podbag::wsl::drive_mount_command(std::env::args_os()) {
         if let Err(err) = result {
             eprintln!("podbag: cannot mount the WSL drive: {err}");
@@ -82,6 +96,18 @@ fn main() {
         }
         std::process::exit(0);
     }
+    #[cfg(target_os = "linux")]
+    let _wsl_activity = {
+        let forwarded = std::env::var(podbag::wsl::COMMAND_ENV).as_deref() == Ok("1");
+        // SAFETY: still at startup. Helpers must not inherit the forwarded-command lease.
+        unsafe { std::env::remove_var(podbag::wsl::COMMAND_ENV) };
+        forwarded.then(|| {
+            podbag::wsl::protect_work().unwrap_or_else(|e| {
+                eprintln!("podbag: cannot protect the WSL command: {e}");
+                std::process::exit(125);
+            })
+        })
+    };
     // A login a front end (macOS, Windows) sent with the command: kept in memory, gone
     // from the environment before any thread or child process starts.
     // SAFETY: the first thing in main; no other thread runs yet.
@@ -134,7 +160,17 @@ fn main() {
         }
         e.exit()
     });
-    std::process::exit(dispatch(cli.cmd));
+    #[cfg(target_os = "linux")]
+    let activity = _wsl_activity
+        .is_none()
+        .then(|| service::cli_activity(&cli.cmd))
+        .flatten();
+    let code = dispatch(cli.cmd);
+    #[cfg(target_os = "linux")]
+    if let Some(activity) = activity {
+        let _ = activity.set_modified(std::time::SystemTime::now());
+    }
+    std::process::exit(code);
 }
 
 /// On Windows, commands run in podbag's WSL2 distribution; only `vm …`, help and the
@@ -142,6 +178,9 @@ fn main() {
 #[cfg(windows)]
 fn windows_front(args: Vec<String>) -> Option<i32> {
     match args.first().map(String::as_str) {
+        Some(podbag::windows::IDLE_MONITOR) => {
+            Some(i32::from(podbag::windows::idle_monitor().is_err()))
+        }
         Some("tui") => {
             // A host TUI can run Windows tools. Unix sockets are reached inside WSL.
             let cli = match parse(&args) {
@@ -181,6 +220,16 @@ fn windows_front(args: Vec<String>) -> Option<i32> {
                 Some(125)
             }
             Ok(cli) if runs_here(&cli) => None,
+            Ok(cli)
+                if matches!(
+                    cli.cmd,
+                    Cmd::System {
+                        cmd: args::SystemCmd::DialStdio { observe: true, .. }
+                    }
+                ) =>
+            {
+                Some(podbag::windows::forward_observer())
+            }
             Ok(cli) => Some(match wsl_argv(&cli, args) {
                 Ok(argv) => podbag::windows::forward(&argv, &forwarded_logins(&cli)),
                 Err(e) => {
@@ -835,8 +884,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                 },
         } => service::service(socket, timeout, print_units, buildkit),
         Cmd::System {
-            cmd: args::SystemCmd::DialStdio { socket },
-        } => service::dial_stdio(socket),
+            cmd: args::SystemCmd::DialStdio { socket, observe },
+        } => service::dial_stdio(socket, observe),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Cmd::Compose { args } => compose::run(args),
         Cmd::Tui {

@@ -47,6 +47,9 @@ pub mod health;
 pub mod helper;
 #[doc(hidden)]
 pub mod id;
+#[cfg(any(target_os = "linux", windows))]
+#[doc(hidden)]
+pub mod idle;
 #[doc(hidden)]
 pub mod idmap;
 #[doc(hidden)]

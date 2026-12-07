@@ -567,20 +567,25 @@ impl Desktop {
         let _ = self.engine_version();
         // The docker CLI's files only.
         *lock(&self.docker) = Some(dockercmd::current(&podbag_socket(&self.podbag)));
-        let own = session.uses_podbag()
-            && matches!(session.client.endpoint, Endpoint::Socket { own: true, .. });
+        let own = session.uses_podbag() && session.client.endpoint.is_owned();
         let ask_api = asked || self.visible.load(Ordering::SeqCst);
-        let vm = if own && cfg!(target_os = "macos") {
+        let vm = if own {
             crate::engine::vm_status(&self.podbag)
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let sleeping = own && session.client.endpoint.sleeping();
+        #[cfg(not(target_os = "linux"))]
+        let sleeping = false;
+        let observer = session.client.observing();
         let engine = match vm.as_deref() {
             Some("running") => EngineState::VmRunning,
             Some("standby") => EngineState::VmSleeping,
             Some(_) => EngineState::VmStopped,
+            None if sleeping => EngineState::Sleeping,
             None if ask_api => {
-                if session.client.ping().is_ok() {
+                if observer.ping().is_ok() {
                     EngineState::Ready
                 } else {
                     EngineState::Down
@@ -589,17 +594,22 @@ impl Desktop {
             None => session.engine_state(),
         };
         let previous = session.set_engine_state(engine);
-        if previous != engine
-            && let Some(vm) = vm
-        {
-            session.emit(Event::VmStatus {
-                session: session.id,
-                state: vm,
-            });
+        if previous != engine {
+            if let Some(vm) = vm {
+                session.emit(Event::VmStatus {
+                    session: session.id,
+                    state: vm,
+                });
+            } else if previous == EngineState::Sleeping || engine == EngineState::Sleeping {
+                session.emit(Event::Engine {
+                    session: session.id,
+                    status: session.check_engine(false),
+                });
+            }
         }
         if ask_api
             && matches!(engine, EngineState::Ready | EngineState::VmRunning)
-            && let Ok(list) = session.client.containers()
+            && let Ok(list) = observer.containers()
         {
             session.set_running(list.iter().filter(|c| c.state == "running").count());
         }

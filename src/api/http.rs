@@ -196,14 +196,14 @@ pub fn percent_decode(s: &str) -> Result<String, HttpError> {
 
 /// Read one request. `Ok(None)` when the client closed before sending anything.
 pub fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, HttpError> {
-    read_request_with(reader, &|_| false)
+    read_request_with(reader, |_| false)
 }
 
 /// [`read_request`], leaving the body in `reader` when `streamed` says so: the handler
 /// reads it with a [`BodyReader`] as it arrives, without a size limit.
 pub fn read_request_with(
     reader: &mut impl BufRead,
-    streamed: &dyn Fn(&Request) -> bool,
+    streamed: impl FnOnce(&Request) -> bool,
 ) -> Result<Option<Request>, HttpError> {
     // The request line and headers, up to the blank line.
     let mut head = Vec::new();

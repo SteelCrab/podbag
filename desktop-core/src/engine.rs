@@ -24,11 +24,13 @@ pub struct EngineStatus {
     pub shell: bool,
     /// The API answered.
     pub reachable: bool,
+    /// The native Linux API service went idle and can start on the next command.
+    pub sleeping: bool,
     /// The connected endpoint advertises Podbag's file sharing report.
     pub image_files: bool,
     /// The endpoint can compare each image layer with its parent filesystem.
     pub image_layer_changes: bool,
-    /// macOS and Windows: `running`, `stopped` or `not set up`.
+    /// macOS and Windows: `running`, `standby`, `stopped` or `not set up`.
     pub vm: Option<String>,
     pub version: Option<String>,
     pub error: Option<String>,
@@ -44,9 +46,7 @@ pub fn platform() -> &'static str {
     }
 }
 
-/// The VM's state without waking it: `running` or `stopped`, and on macOS also `standby`
-/// (the sleep mode: the VM powered off when idle, and the next command starts it). macOS
-/// reads files; Windows asks WSL with `podbag vm status`. None on Linux.
+/// The VM's state without waking it. macOS reads files and Windows asks WSL. None on Linux.
 pub fn vm_status(podbag: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -55,15 +55,8 @@ pub fn vm_status(podbag: &Path) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new(podbag)
-            .args(["vm", "status"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let _ = podbag;
+        podbag::windows::status().ok().map(str::to_string)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -86,10 +79,18 @@ pub fn engine(target: &Target, client: &Client, podbag: &Path, start_vm: bool) -
             .is_some(),
         ..EngineStatus::default()
     };
-    let own = target.choice == Choice::Podbag
-        && matches!(client.endpoint, Endpoint::Socket { own: true, .. });
+    let own = target.choice == Choice::Podbag && client.endpoint.is_owned();
     if own {
         status.vm = vm_status(podbag);
+    }
+    #[cfg(target_os = "linux")]
+    if own && !start_vm && client.endpoint.sleeping() {
+        status.sleeping = true;
+        return status;
+    }
+    #[cfg(windows)]
+    if own && !start_vm && status.vm.as_deref() != Some("running") {
+        return status;
     }
     let socket_missing =
         matches!(&client.endpoint, Endpoint::Socket { path, .. } if !path.exists());
@@ -101,7 +102,12 @@ pub fn engine(target: &Target, client: &Client, podbag: &Path, start_vm: bool) -
         status.error = Some(e);
         return status;
     }
-    match client.version() {
+    let version = if start_vm {
+        client.version()
+    } else {
+        client.observing().version()
+    };
+    match version {
         Ok(v) => {
             status.reachable = true;
             status.image_layer_changes = v["PodbagImageLayerChanges"].as_bool().unwrap_or(false);
@@ -117,6 +123,10 @@ pub fn engine(target: &Target, client: &Client, podbag: &Path, start_vm: bool) -
     }
     if own {
         status.vm = vm_status(podbag).or(status.vm);
+    }
+    #[cfg(target_os = "linux")]
+    if own && !status.reachable && client.endpoint.sleeping() {
+        status.sleeping = true;
     }
     status
 }

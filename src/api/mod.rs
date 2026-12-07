@@ -71,10 +71,18 @@ fn watches_only(req: &http::Request) -> bool {
     req.method == "GET" && router::strip_version(&req.path) == "/events"
 }
 
+fn observing(req: &http::Request) -> bool {
+    watches_only(req)
+        || (crate::client::observation_path(&req.method, router::strip_version(&req.path))
+            && req.header(crate::client::OBSERVE_HEADER) == Some("1"))
+}
+
 pub struct ServeOptions {
     pub socket: PathBuf,
     /// End after this long without an open connection; None: run until killed.
     pub timeout: Option<Duration>,
+    /// On-demand engine: count operations, allowing observation streams during idle.
+    pub sleep_when_idle: bool,
     /// The listening socket from systemd socket activation.
     pub activated: Option<OwnedFd>,
     /// Enable managed BuildKit for Docker Buildx and HTTP v2 builds.
@@ -85,6 +93,23 @@ pub struct ServeOptions {
 /// `/run/podbag/docker.sock` as root.
 pub fn default_socket(dirs: &Dirs) -> PathBuf {
     dirs.runtime.join("docker.sock")
+}
+
+#[cfg(target_os = "linux")]
+pub fn standby_path(socket: &Path) -> PathBuf {
+    socket_sidecar(socket, ".standby")
+}
+
+#[cfg(target_os = "linux")]
+pub fn activity_path(socket: &Path) -> PathBuf {
+    socket_sidecar(socket, ".activity")
+}
+
+#[cfg(target_os = "linux")]
+fn socket_sidecar(socket: &Path, suffix: &str) -> PathBuf {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
 }
 
 /// The socket systemd passed (`LISTEN_PID` is this process, `LISTEN_FDS` is 1: fd 3).
@@ -137,39 +162,81 @@ pub fn units(socket: &Path, exe: &Path, rootless: bool) -> String {
     )
 }
 
-/// Open connections and the time of the last activity, for the idle exit.
-struct Activity(Mutex<(usize, Instant)>);
+/// Open connections or active requests, and when the last one ended.
+struct Activity(Mutex<ActivityState>);
+
+struct ActivityState {
+    count: usize,
+    last: Instant,
+    closing: bool,
+}
 
 impl Activity {
-    fn opened(&self) {
+    fn new() -> Self {
+        Activity(Mutex::new(ActivityState {
+            count: 0,
+            last: Instant::now(),
+            closing: false,
+        }))
+    }
+
+    fn open(&self) -> Option<Active<'_>> {
+        self.opened().then(|| Active(self))
+    }
+
+    fn opened(&self) -> bool {
         let mut a = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        a.0 += 1;
-        a.1 = Instant::now();
+        if a.closing {
+            return false;
+        }
+        a.count += 1;
+        true
     }
 
     fn closed(&self) {
         let mut a = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        a.0 = a.0.saturating_sub(1);
-        a.1 = Instant::now();
+        a.count -= 1;
+        a.last = Instant::now();
     }
 
     fn idle_for(&self) -> Duration {
         let a = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if a.0 > 0 {
+        if a.count > 0 {
             Duration::ZERO
         } else {
-            a.1.elapsed()
+            a.last.elapsed()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_if_idle(&self, timeout: Duration) -> bool {
+        let mut a = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if a.count > 0 || a.last.elapsed() < timeout {
+            return false;
+        }
+        a.closing = true;
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn keep_awake(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).last = Instant::now();
+    }
+}
+
+struct Active<'a>(&'a Activity);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.closed();
     }
 }
 
 /// After an upgrade, how long an old service waits without a connection before it ends.
 const REPLACED_GRACE: Duration = Duration::from_secs(2);
 
-/// Serve until killed, or until `timeout` passes without an open connection. A service
-/// that starts on demand (a timeout, or systemd's socket) also ends when its program
-/// was replaced (`podbag upgrade`) and no connection is open: the next client starts
-/// the new program.
+/// Serve until killed or idle. An on-demand service also exits after its program was
+/// replaced and its current work finishes, so the next command starts the new program.
 pub fn serve(opts: ServeOptions) -> Result<()> {
     let dirs = crate::paths::dirs()?;
     #[cfg(not(target_os = "linux"))]
@@ -192,8 +259,41 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
     {
         eprintln!("podbag: could not restore Swarm: {e}");
     }
-    let on_demand = opts.timeout.is_some() || opts.activated.is_some();
+    let on_demand = opts.timeout.is_some() || opts.activated.is_some() || opts.sleep_when_idle;
     let program = on_demand.then(crate::upgrade::ProgramWatch::new).flatten();
+    #[cfg(target_os = "linux")]
+    let open_lock = |path: &Path| {
+        crate::idle::lock_file(path).map_err(|e| {
+            Error::io(
+                format!("cannot open {}", path.display()),
+                &e,
+                "check the runtime directory",
+            )
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let listener_lock = if opts.activated.is_none() {
+        let lock = open_lock(&socket_sidecar(&opts.socket, ".listener"))?;
+        lock.try_lock().map_err(|e| {
+            let error: std::io::Error = e.into();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return listener_busy(&opts.socket);
+            }
+            Error::io(
+                format!("cannot own {}", opts.socket.display()),
+                &error,
+                "check whether another podbag service is running",
+            )
+        })?;
+        Some(lock)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let idle_lock = opts
+        .sleep_when_idle
+        .then(|| open_lock(&activity_path(&opts.socket)))
+        .transpose()?;
     let (listener, owned_path) = match opts.activated {
         Some(fd) => (UnixListener::from(fd), None),
         None => (bind(&opts.socket)?, Some(opts.socket.clone())),
@@ -201,6 +301,8 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
     listener
         .set_nonblocking(true)
         .map_err(|e| Error::io("cannot set up the API socket", &e, "report this bug"))?;
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::remove_file(standby_path(&opts.socket));
     let ctx = Ctx::new(dirs);
     #[cfg(target_os = "linux")]
     let ctx = {
@@ -209,7 +311,8 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         ctx
     };
     let ctx = Arc::new(ctx);
-    let activity = Arc::new(Activity(Mutex::new((0, Instant::now()))));
+    let activity = Arc::new(Activity::new());
+    let requests = opts.sleep_when_idle.then(|| Arc::new(Activity::new()));
     // Containers this service starts must not get a Ctrl+C or hangup meant for it.
     crate::helper::helpers_in_own_group();
     crate::helper::raise_descriptor_limit();
@@ -225,14 +328,14 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    activity.opened();
-                    let (ctx, worker_activity) = (ctx.clone(), activity.clone());
+                    let (ctx, connections, requests) =
+                        (ctx.clone(), activity.clone(), requests.clone());
+                    let counted = requests.is_none() && activity.opened();
                     let worker = std::thread::Builder::new().spawn(move || {
-                        handle_connection(stream, &ctx);
-                        worker_activity.closed();
+                        let _connection = counted.then(|| Active(&connections));
+                        serve_connection(stream, &ctx, requests.as_deref());
                     });
-                    if worker.is_err() {
-                        // The connection went with the closure: the client sees it close.
+                    if counted && worker.is_err() {
                         activity.closed();
                     }
                 }
@@ -266,10 +369,30 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
                 }
             }
         }
-        let idle = activity.idle_for();
-        let timed_out = opts.timeout.is_some_and(|t| idle >= t);
+        let idle = requests.as_deref().unwrap_or(&activity).idle_for();
+        let timeout = opts.timeout.filter(|&timeout| idle >= timeout);
         let replaced = idle >= REPLACED_GRACE && program.as_ref().is_some_and(|p| p.replaced());
-        if (timed_out || replaced) && !crate::swarm::busy() {
+        if (timeout.is_some() || replaced) && !crate::swarm::busy() {
+            #[cfg(target_os = "linux")]
+            if let (Some(lock), Some(requests), Some(deadline)) = (
+                &idle_lock,
+                &requests,
+                replaced.then_some(REPLACED_GRACE).or(timeout),
+            ) {
+                if lock.try_lock().is_err() {
+                    continue;
+                }
+                if !replaced && crate::idle::workloads_busy(&ctx.dirs) {
+                    requests.keep_awake();
+                } else if cli_idle_for(lock) >= deadline && requests.close_if_idle(deadline) {
+                    if !replaced {
+                        let _ = std::fs::write(standby_path(&opts.socket), []);
+                    }
+                    break Ok(());
+                }
+                let _ = lock.unlock();
+                continue;
+            }
             break Ok(());
         }
     };
@@ -278,10 +401,19 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         let _ = std::fs::remove_file(path);
     }
     #[cfg(target_os = "linux")]
+    drop(listener_lock);
+    #[cfg(target_os = "linux")]
     if opts.managed_buildkit {
         ctx.http_builds.stop();
     }
     result
+}
+
+#[cfg(target_os = "linux")]
+fn cli_idle_for(lock: &std::fs::File) -> Duration {
+    lock.metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_or(Duration::MAX, |last| last.elapsed().unwrap_or_default())
 }
 
 #[cfg(target_os = "linux")]
@@ -421,12 +553,7 @@ fn bind(path: &Path) -> Result<UnixListener> {
             ));
         }
         if UnixStream::connect(path).is_ok() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "cannot start the podbag API service",
-                format!("another service already listens on {}", path.display()),
-                "use that service, stop it, or give another socket with --socket",
-            ));
+            return Err(listener_busy(path));
         }
         std::fs::remove_file(path)
             .map_err(|e| fail(format!("cannot remove the stale {}", path.display()), e))?;
@@ -445,15 +572,51 @@ fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+fn listener_busy(path: &Path) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        "cannot start the podbag API service",
+        format!("another service already listens on {}", path.display()),
+        "use that service, stop it, or give another socket with --socket",
+    )
+}
+
 /// Serve requests on one connection until it closes, streams or is hijacked.
 pub(crate) fn handle_connection(stream: UnixStream, ctx: &Ctx) {
+    serve_connection(stream, ctx, None);
+}
+
+fn serve_connection(stream: UnixStream, ctx: &Ctx, activity: Option<&Activity>) {
     let _ = stream.set_read_timeout(Some(KEEPALIVE_IDLE));
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(stream);
     loop {
-        let req = match http::read_request_with(&mut reader, &router::streams_body) {
+        let mut _active = None;
+        #[cfg(target_os = "linux")]
+        let mut _wsl = None;
+        let mut unavailable = None;
+        let req = match http::read_request_with(&mut reader, |request| {
+            if !observing(request) {
+                if let Some(activity) = activity {
+                    _active = activity.open();
+                    if _active.is_none() {
+                        unavailable = Some("Podbag is entering sleep mode".to_string());
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if unavailable.is_none() && crate::wsl::managed_engine() {
+                    match crate::wsl::protect_work() {
+                        Ok(lease) => _wsl = Some(lease),
+                        Err(e) => {
+                            unavailable = Some(format!("cannot protect the Podbag request: {e}"))
+                        }
+                    }
+                }
+            }
+            unavailable.is_some() || router::streams_body(request)
+        }) {
             Ok(Some(r)) => r,
             Ok(None) | Err(HttpError::Io(_)) => return,
             Err(HttpError::Bad(why)) => {
@@ -462,6 +625,16 @@ pub(crate) fn handle_connection(stream: UnixStream, ctx: &Ctx) {
             }
         };
         let head_only = req.method == "HEAD";
+        if let Some(message) = unavailable {
+            let reply = router::message(503, message);
+            let _ = write_fixed(
+                &mut writer,
+                head_only,
+                reply,
+                &[("Connection", "close".into())],
+            );
+            return;
+        }
         // Until the reply is done (a stream, or a hijacked connection, ends with it).
         let _working = Working::start(&req, &WORKING);
         // Drop any extracted context in the reply before allowing shutdown to finish.

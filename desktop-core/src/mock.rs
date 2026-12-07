@@ -735,6 +735,7 @@ fn engine_info(scenario: Scenario, platform: Option<&'static str>, selected: &st
         ),
         image_files: false,
         image_layer_changes: false,
+        sleeping: false,
         vm: Some(
             match scenario {
                 Scenario::VmStopped => "stopped",

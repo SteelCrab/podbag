@@ -1,0 +1,50 @@
+name: Linux glibc CLI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-cli-glibc.yml'
+      - '.github/workflows/release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'dev/ci/build-swarmkit.sh'
+      - 'dev/ci/release-files.sh'
+      - 'swarmkit/**'
+      - 'tests/release.sh'
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the glibc CLI (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: rust:1-bookworm
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: swarmkit/go.mod
+          cache-dependency-path: swarmkit/go.sum
+      - name: Build and verify the CLI on Debian 12
+        run: |
+          cargo build --locked --release --features embed-swarmkit --target "$TARGET" -p podbag
+          bin="target/$TARGET/release/podbag"
+          readelf -l "$bin" | grep -F 'ld-linux-'
+          readelf -d "$bin" | grep -F '[libc.so.6]'
+          "$bin" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: podbag-${{ matrix.arch }}-linux-glibc
+          path: target/${{ env.TARGET }}/release/podbag
+          if-no-files-found: error

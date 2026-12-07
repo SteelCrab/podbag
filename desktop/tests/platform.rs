@@ -147,6 +147,10 @@ fn client_caption_fits_the_minimum_width_and_uses_the_system_close_policy() {
         let (mut h, _) = window(hide_on_close);
         h.resize(560., 480.);
         h.set_window_frame(WindowFrame::Client { maximized: false });
+        assert!(h.hitbox(shell::TOP_UPDATES).is_none());
+        h.view_mut().app.desktop.command("check updates");
+        h.message(NativeMsg::App(Msg::Wake));
+        h.repaint();
 
         let drag = h.hitbox(shell::TITLEBAR_DRAG).unwrap();
         assert!(drag.w > 0.);

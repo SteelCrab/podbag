@@ -33,7 +33,10 @@ take() {
 }
 
 for arch in x86_64 aarch64; do
-  take "podbag-$arch-linux" podbag "podbag-$arch-linux"
+  take "podbag-$arch-linux" podbag "podbag-$arch-linux-musl"
+  # Older installers and updaters use this filename for the static build.
+  cp "$out/podbag-$arch-linux-musl" "$out/podbag-$arch-linux"
+  take "podbag-$arch-linux-glibc" podbag "podbag-$arch-linux-glibc"
   take "podbag-$arch-macos" "podbag-$arch-macos"
   take "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.zip"
   take "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.dmg"

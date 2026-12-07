@@ -130,6 +130,82 @@ impl Endpoint {
         }
     }
 
+    /// Whether this is Podbag's own local engine endpoint.
+    pub fn is_owned(&self) -> bool {
+        match self {
+            Self::Socket { own, .. } => *own,
+            #[cfg(windows)]
+            Self::Command(argv) => {
+                matches!(&argv[..], [_, system, dial] if system == "system" && dial == "dial-stdio")
+            }
+            #[cfg(not(windows))]
+            Self::Command(_) => false,
+        }
+    }
+
+    pub(crate) fn supports_observation(&self) -> bool {
+        cfg!(any(target_os = "linux", windows)) && self.is_owned()
+    }
+
+    /// A Linux Podbag client has priority over idle shutdown while it hands off work.
+    #[cfg(target_os = "linux")]
+    pub fn activity_lock(&self, observing: bool) -> io::Result<Option<std::fs::File>> {
+        let Self::Socket { path, own: true } = self else {
+            return Ok(None);
+        };
+        let lock_path = crate::api::activity_path(path);
+        if observing && !lock_path.exists() {
+            return Ok(None);
+        }
+        let lock = crate::idle::lock_file(&lock_path)?;
+        if observing {
+            lock.try_lock_shared()?;
+        } else {
+            lock.lock_shared()?;
+        }
+        Ok(Some(lock))
+    }
+
+    /// Whether the native on-demand service has entered sleep mode.
+    #[cfg(target_os = "linux")]
+    pub fn sleeping(&self) -> bool {
+        matches!(self, Self::Socket { path, own: true } if crate::api::standby_path(path).is_file())
+    }
+
+    #[allow(unused_variables)]
+    pub(crate) fn connect_request(
+        &self,
+        timeout: Option<Duration>,
+        observing: bool,
+    ) -> io::Result<(Box<dyn Conn>, Closer)> {
+        #[cfg(windows)]
+        if observing && let Self::Command(argv) = self {
+            let mut argv = argv.clone();
+            argv.push("--observe".into());
+            return Self::Command(argv).connect(timeout);
+        }
+        #[cfg(target_os = "linux")]
+        if observing && self.sleeping() {
+            return Err(io::Error::other("Podbag is in sleep mode"));
+        }
+        let connection = self.connect(timeout);
+        #[cfg(target_os = "linux")]
+        if !observing
+            && matches!(self, Self::Socket { own: true, .. })
+            && connection.as_ref().is_err_and(|err| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                )
+            })
+        {
+            self.ensure_running(&podbag_program(), true)
+                .map_err(io::Error::other)?;
+            return self.connect(timeout);
+        }
+        connection
+    }
+
     /// Whether something accepts connections. No request is sent, but on macOS a
     /// connection to the standby starts the VM: ask `podbag vm status` there instead.
     pub fn listening(&self) -> bool {
@@ -148,6 +224,16 @@ impl Endpoint {
         let Endpoint::Socket { path, own } = self else {
             return Ok(());
         };
+        #[cfg(target_os = "linux")]
+        let _observation = if !start_vm {
+            self.activity_lock(true).map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if !start_vm && self.sleeping() {
+            return Err("Podbag is in sleep mode".into());
+        }
         if self.listening() {
             return Ok(());
         }

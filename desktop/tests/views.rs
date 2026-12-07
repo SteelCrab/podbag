@@ -318,22 +318,28 @@ fn opening_the_failed_container_is_the_inspect_step() {
 fn an_update_check_shows_the_new_version_and_update_needs_an_administrator() {
     let mut h = window();
     h.resize(560., 480.);
-    h.click_id(shell::TOP_UPDATES);
+    assert!(h.hitbox(shell::TOP_UPDATES).is_none());
+    h.click_id(shell::TOP_SETTINGS);
     assert_eq!(app(&h).page, Page::Settings);
-    assert!(app(&h).open_sections.contains("updates"));
-    assert_eq!(h.focused(), Some(updates::CHECK));
-    assert!(h.hitbox(updates::CHECK).is_some());
-    // Leave room for the administrator instructions after the check.
+    // Leave room for the Updates section and the administrator instructions.
     h.resize(1200., 1400.);
+    h.click_id(podbag_desktop::views::settings::section_id("updates"));
+    assert!(app(&h).open_sections.contains("updates"));
+    assert!(h.hitbox(updates::CHECK).is_some());
     assert!(!app(&h).updates.as_ref().unwrap().newer);
-    assert!(h.hitbox(podbag_ui::Id::of("status-update")).is_none());
+    assert!(h.hitbox(Id::of("status-update")).is_none());
+    assert!(h.hitbox(updates::INSTALL).is_none());
+    assert!(!h.shows("Update podbag"));
     h.click_id(updates::CHECK);
     wake(&mut h);
     let u = app(&h).updates.clone().unwrap();
     assert!(u.newer);
     assert_eq!(u.latest.as_deref(), Some("0.2.0"));
     h.repaint();
-    assert!(h.hitbox(podbag_ui::Id::of("status-update")).is_some());
+    assert!(h.hitbox(Id::of("status-update")).is_some());
+    assert!(h.hitbox(updates::INSTALL).is_some());
+    h.click_id(shell::TOP_UPDATES);
+    assert_eq!(h.focused(), Some(updates::CHECK));
     // Update: the terminal's podbag needs the password; the app can update now.
     h.click_id(updates::INSTALL);
     wake(&mut h);

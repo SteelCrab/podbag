@@ -126,22 +126,26 @@ impl Session {
 
     /// The containers; the tray learns how many run.
     pub fn containers(&self) -> Result<Vec<ContainerSummary>, String> {
-        let list = self.client.containers().map_err(|e| e.message)?;
+        let list = self
+            .client
+            .observing()
+            .containers()
+            .map_err(|e| e.message)?;
         self.set_running(list.iter().filter(|c| c.state == "running").count());
         self.emit(Event::StatusChanged);
         Ok(list)
     }
 
     pub fn images(&self) -> Result<Vec<ImageSummary>, String> {
-        self.client.images().map_err(|e| e.message)
+        self.client.observing().images().map_err(|e| e.message)
     }
 
     pub fn volumes(&self) -> Result<Vec<VolumeSummary>, String> {
-        self.client.volumes().map_err(|e| e.message)
+        self.client.observing().volumes().map_err(|e| e.message)
     }
 
     pub fn networks(&self) -> Result<Vec<NetworkSummary>, String> {
-        self.client.networks().map_err(|e| e.message)
+        self.client.observing().networks().map_err(|e| e.message)
     }
 
     pub fn inspect(&self, kind: Kind, id: &str) -> Result<Value, String> {
@@ -290,6 +294,7 @@ impl Session {
         let generation = self.watch_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let session = self.clone();
         std::thread::spawn(move || {
+            let observer = session.client.observing();
             let current = || {
                 !session.is_retired()
                     && session.watching.load(Ordering::SeqCst)
@@ -302,7 +307,7 @@ impl Session {
                 })
             };
             while current() {
-                if let Ok(events) = session.client.events() {
+                if let Ok(events) = observer.events() {
                     {
                         let mut stream = lock(&session.watch);
                         if !current() {

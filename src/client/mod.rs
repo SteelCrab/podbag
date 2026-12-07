@@ -32,6 +32,21 @@ use std::io::{self, BufRead, BufReader, Read};
 
 /// The most a JSON answer may take.
 const MAX_JSON: usize = 64 * 1024 * 1024;
+pub(crate) const OBSERVE_HEADER: &str = "X-Podbag-Observe";
+
+pub(crate) fn observation_path(method: &str, path: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+        && matches!(
+            path,
+            "/_ping"
+                | "/version"
+                | "/events"
+                | "/containers/json"
+                | "/images/json"
+                | "/volumes"
+                | "/networks"
+        )
+}
 
 /// What a request failed with: the HTTP status (0: no answer) and the message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -333,11 +348,22 @@ fn resource_path(kind: Kind, name: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Client {
     pub endpoint: Endpoint,
+    observing: bool,
 }
 
 impl Client {
     pub fn new(endpoint: Endpoint) -> Client {
-        Client { endpoint }
+        Client {
+            endpoint,
+            observing: false,
+        }
+    }
+
+    /// Metadata polls and event subscriptions do not wake Podbag on Linux or Windows.
+    pub fn observing(&self) -> Self {
+        let mut client = self.clone();
+        client.observing = true;
+        client
     }
 
     /// A request; an error status becomes an [`ApiError`] with the server's message.
@@ -365,10 +391,30 @@ impl Client {
         body: wire::Body,
         timeout: Option<std::time::Duration>,
     ) -> Result<(wire::Response, Closer)> {
-        let (conn, closer) = self.endpoint.connect(timeout).map_err(|e| ApiError {
+        let observing = self.observing
+            && self.endpoint.supports_observation()
+            && observation_path(method, path.split('?').next().unwrap_or(path));
+        let connect_error = |e| ApiError {
             status: 0,
             message: format!("cannot connect to {}: {e}", self.endpoint.describe()),
-        })?;
+        };
+        #[cfg(target_os = "linux")]
+        let _activity = self
+            .endpoint
+            .activity_lock(observing)
+            .map_err(connect_error)?;
+        let (conn, closer) = self
+            .endpoint
+            .connect_request(timeout, observing)
+            .map_err(connect_error)?;
+        let mut observation_headers = Vec::new();
+        let headers = if observing {
+            observation_headers.extend_from_slice(headers);
+            observation_headers.push((OBSERVE_HEADER, "1"));
+            &observation_headers
+        } else {
+            headers
+        };
         let resp = wire::send(conn, method, path, headers, body).map_err(ApiError::io)?;
         if resp.status < 400 {
             return Ok((resp, closer));

@@ -480,24 +480,7 @@ fn busy() -> bool {
     if COMMANDS.load(Ordering::SeqCst) > 0 || crate::api::working() > 0 {
         return true;
     }
-    let running = crate::containers::ContainerHandle::list(false).map_or(true, |l| !l.is_empty());
-    running
-        || restart_pending()
-        || crate::paths::dirs().is_ok_and(|dirs| crate::swarm::peer::enrolled(&dirs))
-}
-
-/// A restarter (`podbag __restart`) lives while a container waits to start again.
-fn restart_pending() -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    procs.flatten().any(|p| {
-        p.file_name()
-            .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            && std::fs::read(p.path().join("cmdline"))
-                .is_ok_and(|c| c.split(|&b| b == 0).nth(1) == Some(b"__restart".as_slice()))
-    })
+    crate::paths::dirs().map_or(true, |dirs| crate::idle::workloads_busy(&dirs))
 }
 
 /// The thrashing guard: the VM has no swap, so when memory is gone the kernel may evict and

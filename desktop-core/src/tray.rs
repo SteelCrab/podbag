@@ -12,6 +12,7 @@ pub enum EngineState {
     Unknown,
     Ready,
     Down,
+    Sleeping,
     VmRunning,
     /// The sleep mode: the VM powered off when idle, and the next command starts it.
     VmSleeping,
@@ -21,6 +22,9 @@ pub enum EngineState {
 impl EngineState {
     /// The state an engine check found.
     pub fn of(status: &EngineStatus) -> EngineState {
+        if status.sleeping {
+            return EngineState::Sleeping;
+        }
         match (status.vm.as_deref(), status.reachable) {
             (Some("running"), _) => EngineState::VmRunning,
             (Some("standby"), false) => EngineState::VmSleeping,
@@ -86,12 +90,13 @@ impl TrayModel {
             EngineState::Unknown => t("tray.checking"),
             EngineState::Ready => t("tray.engineRunning"),
             EngineState::Down => t("tray.engineDown"),
+            EngineState::Sleeping => t("vm.state.standby"),
             EngineState::VmRunning => t("tray.vmRunning"),
             EngineState::VmSleeping => t("tray.vmSleeping"),
             EngineState::VmStopped => t("tray.vmStopped"),
         };
         let running = match (engine, input.running) {
-            (EngineState::VmSleeping | EngineState::VmStopped, _) => {
+            (EngineState::Sleeping | EngineState::VmSleeping | EngineState::VmStopped, _) => {
                 strings::text(lang, "tray.running", Some(0))
             }
             (_, Some(n)) => strings::text(lang, "tray.running", Some(n)),

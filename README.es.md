@@ -14,9 +14,9 @@ Puedes usar la línea de comandos o [Podbag Desktop](#podbag-desktop).
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · **Español** · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-es.svg" alt="Vídeo de introducción a podbag. Otros motores mantienen demonios en marcha; podbag solo funciona mientras hay contenedores y, en reposo, no ejecuta nada. Otros guardan capas; podbag guarda archivos, cada uno una vez: 903 MiB de disco en lugar de 2.970 MiB para 8 servicios Spring en 2 versiones, y 342 MiB de caché de páginas en lugar de 983 MiB. Un contenedor arranca en 5,9 ms, 12 veces más rápido que los 73,7 ms de Docker. Úsalo en Podbag Desktop o en el panel de la terminal (podbag tui), y aprende con 27 módulos de Formación. Linux, macOS y Windows; podbag.dev. La CLI de Docker, Compose, buildx y kind funcionan a través de su API de Docker. Ejecuta pods de Kubernetes como runtime de un nodo: con 30 pods sus procesos ocupan 6,7 MiB (containerd 277 MiB). Desde su CLI ejecuta Docker Compose y, en Linux, un Swarm de nodos podbag y Docker. En un Mac, su VM Linux se duerme tras 60 segundos sin uso, aunque una app tenga abierto docker.sock." width="800">
+<a href="https://podbag.dev/es/#intro"><img src="docs/images/petclinic-intro-es.jpg" alt="Ver la presentación de Podbag. Dos versiones comparten un archivo JAR." width="800"></a>
 
-<sub>La misma introducción en vídeo: [intro-es.mp4](docs/media/intro-es.mp4).</sub>
+[Ver el vídeo (1:42)](https://podbag.dev/es/#intro) · [Ver el MP4 en GitHub](docs/media/petclinic-intro-es.mp4)
 
 ## Contenido
 

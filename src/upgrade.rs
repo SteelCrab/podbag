@@ -364,20 +364,10 @@ pub fn newer_release() -> Option<Version> {
     let stale =
         last_check().is_none_or(|(at, _)| unix_now().saturating_sub(at) >= CHECK_EVERY.as_secs());
     let off = std::env::var("PODBAG_NO_UPDATE_CHECK").is_ok_and(|v| v == "1");
-    if stale && !off && running_in_wsl_distro().is_none() {
+    if stale && !off && !crate::wsl::managed_engine() {
         let _ = check();
     }
     known_newer()
-}
-
-/// On Windows the engine in podbag's WSL distribution comes with podbag.exe: inside it,
-/// an upgrade is refused (and the UIs do not check).
-fn running_in_wsl_distro() -> Option<()> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let text = std::fs::read_to_string("/etc/os-release").ok()?;
-    text.lines().any(|l| l.trim() == "ID=podbag").then_some(())
 }
 
 /// Download `url` into `out`, at most `limit` bytes; the SHA-256 of what came.
@@ -723,7 +713,7 @@ impl From<&str> for Failure {
 }
 
 fn upgrade(opts: &Options) -> Result<i32, Failure> {
-    if running_in_wsl_distro().is_some() {
+    if crate::wsl::managed_engine() {
         return Err(
             "this is the engine in podbag's WSL distribution: run `podbag upgrade` \
                     in Windows instead; the next command brings the new engine here"
@@ -735,6 +725,12 @@ fn upgrade(opts: &Options) -> Result<i32, Failure> {
         Some(v) => Some(Version::parse(v).ok_or_else(|| format!("{v:?} is not a version"))?),
         None => None,
     };
+    let exe = program_file()?;
+    let nix_managed = cfg!(target_os = "linux") && exe.starts_with("/nix/store");
+    const NIX_UPDATE_HELP: &str = "Nix manages this installation. Update the Podbag flake input and rebuild your NixOS configuration or Nix profile.";
+    if nix_managed && !opts.check {
+        return Err(NIX_UPDATE_HELP.into());
+    }
     let release = fetch_release(wanted.as_ref())?;
     let to = &release.version;
     if wanted.as_ref().is_some_and(|v| v != to) {
@@ -743,7 +739,6 @@ fn upgrade(opts: &Options) -> Result<i32, Failure> {
     if wanted.is_none() {
         save_check(to);
     }
-    let exe = program_file()?;
     let bundled = package_of(&exe).is_some();
     let cli_only = std::env::var(CLI_ONLY_ENV).is_ok_and(|s| s == "1");
     let desktop = if cli_only {
@@ -763,7 +758,12 @@ fn upgrade(opts: &Options) -> Result<i32, Failure> {
             println!("{}", serde_json::to_string(&checked).unwrap_or_default());
         } else {
             if to > &now {
-                println!("podbag {to} is available (this is {now}). Run `podbag upgrade`.");
+                let hint = if nix_managed {
+                    NIX_UPDATE_HELP
+                } else {
+                    "Run `podbag upgrade`."
+                };
+                println!("podbag {to} is available (this is {now}). {hint}");
             } else if wanted.is_some() {
                 println!("podbag {to} is a release (this is {now}).");
             } else {

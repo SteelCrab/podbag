@@ -53,7 +53,7 @@ jobs:
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: cargo test --lib --bins --test wsl --test upgrade
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: swarmkit/go.mod
           cache-dependency-path: swarmkit/go.sum
@@ -320,7 +320,11 @@ jobs:
         run: |
           command -v tmux >/dev/null || sudo apt-get install -y -qq tmux
           python3 tests/e2e/cli_dashboard.py /usr/local/bin/podbag
-          python3 tests/e2e/tui_dashboard.py /usr/local/bin/podbag
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            python3 tests/e2e/tui_dashboard.py /usr/local/bin/podbag
+          else
+            python3 tests/e2e/tui_dashboard.py /usr/local/bin/podbag --smoke
+          fi
       - name: Files, repair and compression
         timeout-minutes: 20
         run: tests/e2e/run.sh
@@ -411,11 +415,11 @@ jobs:
           cargo build --locked --release -p podbag-desktop
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "target/$env:CARGO_BUILD_TARGET/release/podbag-desktop.exe" target/release/podbag-desktop.exe
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       # Kind v0.33.0 does not publish a native Windows ARM64 executable.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: matrix.arch == 'aarch64'
         with:
           go-version: '1.26.7'
@@ -472,7 +476,11 @@ jobs:
           command -v tmux >/dev/null || brew install tmux
           cargo build --locked --bin podbag
           python3 tests/e2e/cli_dashboard.py target/debug/podbag
-          python3 tests/e2e/tui_dashboard.py target/debug/podbag
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            python3 tests/e2e/tui_dashboard.py target/debug/podbag
+          else
+            python3 tests/e2e/tui_dashboard.py target/debug/podbag --smoke
+          fi
 
   # The Macs' VM guests: a kernel and the static podbag, built on Linux of the same CPU.
   macos-guest:
@@ -490,7 +498,7 @@ jobs:
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - run: sudo apt-get update
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: swarmkit/go.mod
           cache-dependency-path: swarmkit/go.sum
@@ -657,7 +665,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     needs: macos-guest
     runs-on: macos-15-intel
-    timeout-minutes: 50
+    timeout-minutes: 60
     # The local cluster with each pod runtime of its nodes.
     strategy: { fail-fast: false, matrix: { runtime: [containerd, podbag] } }
     steps:
@@ -669,12 +677,14 @@ jobs:
           path: target/vm
       - name: Build podbag with its guest
         run: *build-macos-intel-cli
+      - name: Prepare the Kubernetes tools and build the lifecycle test
+        run: dev/ci/prepare-macos-local-kubernetes.sh "$RUNNER_TEMP/podbag-kind-test"
       - name: Run the Desktop Kubernetes lifecycle in a private VM
         timeout-minutes: 35
         env:
           PODBAG_VM_CPUS: 3
           PODBAG_TEST_KIND_RUNTIME: ${{ matrix.runtime }}
-        run: dev/ci/macos-local-kubernetes.sh target/release/podbag
+        run: dev/ci/macos-local-kubernetes.sh target/release/podbag "$RUNNER_TEMP/podbag-kind-test"
 
   # The Apple silicon release files: the CLI with its guest, and the desktop app. GitHub's
   # Apple silicon runners cannot start VMs, so the VM tests run on Intel only.

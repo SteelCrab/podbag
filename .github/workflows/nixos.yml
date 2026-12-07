@@ -1,0 +1,29 @@
+name: NixOS
+on:
+  pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'swarmkit/go.*'
+      - '.github/workflows/nixos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Evaluate both Linux architectures
+        run: nix flake check --all-systems --no-build
+      - name: Run the NixOS VM test
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo chmod a+rw /dev/kvm
+          nix build -L .#checks.x86_64-linux.nixos

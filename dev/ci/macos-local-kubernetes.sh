@@ -2,29 +2,10 @@
 # Exercise Desktop's Kind lifecycle against a private Virtualization.framework VM.
 set -euo pipefail
 
-if [[ $# != 1 || ! -x "$1" ]]; then
-  echo "Usage: $0 PATH_TO_SIGNED_PODBAG" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -x "$1" ]]; then
+  echo "Usage: $0 PATH_TO_SIGNED_PODBAG [PREPARED_TOOLS_DIRECTORY]" >&2
   exit 2
 fi
-
-case "$(uname -sm)" in
-  "Darwin x86_64")
-    arch=amd64
-    docker_arch=x86_64
-    kubectl_sha=71a3aa7c2ee2c974d9fbb462cba0c5c04a4df2e8d85eee94714fd819ea3c4e63
-    docker_sha=f7d8f835391cd0a8c676d9a8d2547f909da6a2d029595943b0ce8d5f169abe47
-    ;;
-  "Darwin arm64")
-    arch=arm64
-    docker_arch=aarch64
-    kubectl_sha=c9e4f713d6fee0043a3d835cca13077cda2bc0973840eb9779360df0b5bdfc69
-    docker_sha=79145e169bca0b9571d02de8e1cd311a36e0e8fdb4599b6661a87b1bb3afbe13
-    ;;
-  *)
-    echo "The local Kubernetes VM test requires macOS." >&2
-    exit 2
-    ;;
-esac
 
 export LC_ALL=C
 PODBAG_BIN="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
@@ -63,21 +44,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$scratch/bin" "$scratch/app" "$PODBAG_MAC_HOME" "$PODBAG_UI_DIR" "$DOCKER_CONFIG"
-download() {
-  local url=$1 file=$2 sha=$3
-  curl --fail --silent --show-error --location --retry 3 --proto '=https' --output "$file" "$url"
-  printf '%s  %s\n' "$sha" "$file" | shasum -a 256 --check
-}
-
-kubectl_version=v1.36.4
-docker_version=29.9.3
-sh desktop/kind/fetch.sh darwin "$arch" "$scratch/app/podbag-kind"
-download "https://dl.k8s.io/release/$kubectl_version/bin/darwin/$arch/kubectl" "$scratch/bin/kubectl" "$kubectl_sha"
-download "https://download.docker.com/mac/static/stable/$docker_arch/docker-$docker_version.tgz" "$scratch/docker.tgz" "$docker_sha"
-tar -xOzf "$scratch/docker.tgz" docker/docker > "$scratch/bin/docker"
-chmod +x "$scratch/bin/kubectl" "$scratch/bin/docker"
-export PATH="$scratch/bin:$PATH"
+mkdir -p "$PODBAG_MAC_HOME" "$PODBAG_UI_DIR" "$DOCKER_CONFIG"
+tools=${2:-$scratch/tools}
+if [[ $# == 1 ]]; then
+  "$(dirname "$0")/prepare-macos-local-kubernetes.sh" "$tools"
+fi
+export PATH="$tools/bin:$PATH"
 
 cat > "$KUBECONFIG" <<'CONFIG'
 apiVersion: v1
@@ -97,15 +69,11 @@ users:
   user: {}
 CONFIG
 
-"$scratch/app/podbag-kind" version
+"$tools/app/podbag-kind" version
 kubectl version --client
 docker --version
 test_name=dashboard::local_kubernetes::tests::macos_desktop_manages_kind_in_its_private_vm
-# Put the production backend's test executable next to Kind, like the installed app.
-cargo test --locked --lib --no-run --message-format=json > "$scratch/cargo.json"
-test_bin=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "podbag" and .profile.test and .executable != null) | .executable' "$scratch/cargo.json")
-cp "$test_bin" "$scratch/app/podbag-test"
-"$scratch/app/podbag-test" "$test_name" --ignored --exact --nocapture | tee "$scratch/test.log"
+"$tools/app/podbag-test" "$test_name" --ignored --exact --nocapture | tee "$scratch/test.log"
 grep -qFx "test $test_name ... ok" "$scratch/test.log"
 # The guest starts its agent again when it ends, and the test can pass over that.
 if grep -F -A 24 "the VM agent ended" "$PODBAG_MAC_HOME/console.log"; then

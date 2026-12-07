@@ -445,6 +445,21 @@ pub fn offline(d: &mut Desktop, ui: &mut Ui, r: Rect) {
     // The logo, 72 x 72.
     crate::images::draw_logo(ui, Rect::new(cx - 36., y - 4., 72., 72.));
     y += 80.;
+    if e.sleeping {
+        y += centered(ui, cx, y, max_w, &d.t("vm.state.standby"), h2, t.ink) + 14.;
+        if center_button(
+            ui,
+            Id::of("offline-wake"),
+            cx,
+            y,
+            &d.t("action.start"),
+            Some(Icon::Start),
+            ButtonKind::Primary,
+        ) {
+            d.connect(true);
+        }
+        return;
+    }
     if vm_off {
         // Asleep (`standby`): the VM powered off when idle, and the next command starts it.
         let (title, text) = if e.vm.as_deref() == Some("standby") {
@@ -490,7 +505,7 @@ pub fn offline(d: &mut Desktop, ui: &mut Ui, r: Rect) {
         Some(Icon::Refresh),
         ButtonKind::Primary,
     ) {
-        d.connect(false);
+        d.connect(e.platform == "windows");
     }
 }
 

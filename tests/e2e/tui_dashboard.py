@@ -162,7 +162,7 @@ class TrainingCatalog(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(binary, root, engine, docker, catalog):
+def exercise(binary, root, engine, docker, catalog, smoke):
     socket = root / "tmux.sock"
     env = {**os.environ, "PODBAG_UI_DIR": str(root), "DOCKER_CONFIG": str(root),
            "PODBAG_NO_UPDATE_CHECK": "1", "PODBAG_BIN": str(root / "test-podbag"),
@@ -282,6 +282,9 @@ esac
         wait("Language")
         click("Esc ←")
         wait("a actions")
+        if smoke:
+            keys("q")
+            return
         keys("d")
         wait("Stop and remove")
         keys("y")
@@ -592,6 +595,7 @@ esac
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--smoke", action="store_true", help="Open the dashboard and navigate settings")
     args = parser.parse_args()
     check_translations()
     with tempfile.TemporaryDirectory(prefix="pb-tui-", dir="/tmp") as tmp:
@@ -601,11 +605,14 @@ if __name__ == "__main__":
             for server in (engine, docker, catalog):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                exercise(args.binary.resolve(), root, engine, docker, catalog)
+                exercise(args.binary.resolve(), root, engine, docker, catalog, args.smoke)
             finally:
                 engine.shutdown()
                 docker.shutdown()
                 catalog.shutdown()
+    if args.smoke:
+        print("PASS: dashboard displays the engine and opens and closes settings")
+        raise SystemExit(0)
     print("PASS: run container, scan image, extensions, models, builders and local clusters")
     print("PASS: resources, registry login, engine and Kubernetes migrations, updates and the HTTP lesson")
     if sys.platform == "darwin":

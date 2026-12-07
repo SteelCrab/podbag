@@ -145,19 +145,21 @@ fn topbar(d: &mut Desktop, ui: &mut Ui, top: Rect, left: f32) {
             caption_buttons(d, ui, &mut row, maximized)
         });
     }
-    let mut updates = Item::new(d.t("settings.updates"));
-    updates.id = Some(TOP_UPDATES);
-    updates.icon = Some(Icon::Update);
-    updates.accent = d.updates.as_ref().is_some_and(|u| u.newer);
-    let width = updates.width(ui);
-    if updates.paint(ui, row.right_h(width, 26.)) {
-        d.open_section("updates");
-        let focus = if d.update.checking || d.update.upgrading {
-            settings::section_id("updates")
-        } else {
-            views::updates::CHECK
-        };
-        ui.focus(Some(focus));
+    if d.updates.as_ref().is_some_and(|u| u.newer) {
+        let mut updates = Item::new(d.t("settings.updates"));
+        updates.id = Some(TOP_UPDATES);
+        updates.icon = Some(Icon::Update);
+        updates.accent = true;
+        let width = updates.width(ui);
+        if updates.paint(ui, row.right_h(width, 26.)) {
+            d.open_section("updates");
+            let focus = if d.update.checking || d.update.upgrading {
+                settings::section_id("updates")
+            } else {
+                views::updates::CHECK
+            };
+            ui.focus(Some(focus));
+        }
     }
 
     let settings = row.right_h(30., 30.);
@@ -509,6 +511,9 @@ pub fn engine_state(d: &Desktop) -> (&'static str, String) {
     let Some(e) = &d.engine else {
         return ("checking", d.t("engine.checking"));
     };
+    if e.sleeping {
+        return ("off", d.t("vm.state.standby"));
+    }
     if e.engine != "podbag" {
         return if e.reachable {
             ("ok", d.t("engine.running"))

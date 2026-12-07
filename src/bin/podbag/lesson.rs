@@ -496,7 +496,7 @@ pub fn scoped(root: &Path, cmd: crate::args::Cmd) -> i32 {
             cmd:
                 SystemCmd::Service {
                     socket: Some(path),
-                    timeout: 0,
+                    timeout: Some(0),
                     print_units: false,
                     buildkit: false,
                 },
@@ -506,7 +506,7 @@ pub fn scoped(root: &Path, cmd: crate::args::Cmd) -> i32 {
                 let _ = io::copy(&mut io::stdin(), &mut io::sink());
                 std::process::exit(0);
             });
-            crate::service::service(Some(socket), 0, false, false)
+            crate::service::service(Some(socket), Some(0), false, false)
         }
         Cmd::Volume { cmd } => {
             let check = matches!(cmd, VolumeCmd::Ls { .. });

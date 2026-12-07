@@ -176,6 +176,18 @@ fn a_selected_result_scrolls_its_control_into_view() {
 }
 
 #[test]
+fn the_install_update_result_requires_a_newer_release() {
+    let mut h = english();
+    query(&mut h, "Update podbag");
+    assert!(!results(&h).contains(&"update.install"));
+
+    h.view_mut().app.command("check updates");
+    h.message(Msg::Wake);
+    h.repaint();
+    assert!(results(&h).contains(&"update.install"));
+}
+
+#[test]
 fn other_languages_search_their_own_words() {
     let mut ko = window(MockOptions {
         language: Some("ko".into()),

@@ -14,9 +14,9 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 903 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 342 MiB of page cache instead of 983 MiB. A container starts in 5.9 ms, 12 times faster than Docker&#x27;s 73.7 ms. Use it in Podbag Desktop or in the terminal dashboard (podbag tui), and learn it in 27 Training modules. Linux, macOS and Windows; podbag.dev. Docker&#x27;s CLI, Compose, buildx and kind work through its Docker API. It runs Kubernetes pods as a node&#x27;s runtime: with 30 pods its processes hold 6.7 MiB (containerd 277 MiB). From its CLI it runs Docker Compose, and on Linux a Swarm of podbag and Docker nodes. On a Mac, its Linux VM sleeps after 60 idle seconds, even while an app holds docker.sock." width="800">
+<a href="https://podbag.dev/#intro"><img src="docs/images/petclinic-intro-en.jpg" alt="Play the Podbag introduction. Two releases share one JAR file." width="800"></a>
 
-<sub>The same intro as a video: [intro.mp4](docs/media/intro.mp4).</sub>
+[Watch the Podbag introduction (1:42)](https://podbag.dev/#intro) · [MP4 on GitHub](docs/media/petclinic-intro-en.mp4)
 
 ## Contents
 
@@ -55,6 +55,7 @@ Manage containers, images, volumes and networks on Linux and macOS. Windows supp
 Get the package for your system from the [latest release](https://github.com/SteelCrab/podbag/releases/latest).
 
 - **Linux (x86_64, arm64).** Install the `.deb` on Debian or Ubuntu, or the `.rpm` on Fedora. The package includes the engine.
+- **NixOS (x86_64, arm64).** Enable the CLI and optional Desktop in your [NixOS configuration](docs/usage.md#nixos).
 - **macOS (Apple silicon, Intel).** Open `podbag-desktop-aarch64-macos.dmg` (Apple silicon) or `podbag-desktop-x86_64-macos.dmg` (Intel). Drag `podbag` to the Applications folder, then open it from there. The first time, allow it once: [Open it the first time on macOS](#open-it-the-first-time-on-macos).
 - **Windows (x86_64, ARM64, experimental).** Run the `.msi` for your CPU. If the release has no MSI, get it from a successful [CI run](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain). Enable WSL 2 to run containers.
 
@@ -85,7 +86,12 @@ The installer checks the release’s SHA-256 checksum and installs the CLI in `/
 
 Linux needs kernel 5.12 or later and cgroup v2. Run `podbag check` to see which prerequisites are missing. For rootless bridge networking, check the `uidmap` and `passt` packages. [Linux requirements](docs/usage.md#requirements-on-linux)
 
-The Linux CLI is statically linked with musl. Download `podbag-x86_64-linux` for x86-64 or `podbag-aarch64-linux` for ARM64.
+| Linux CLI | x86-64 | ARM64 |
+| --- | --- | --- |
+| glibc (built on Debian 12) | `podbag-x86_64-linux-glibc` | `podbag-aarch64-linux-glibc` |
+| musl (static) | `podbag-x86_64-linux-musl` | `podbag-aarch64-linux-musl` |
+
+The install script uses the static musl build. For the files with explicit libc suffixes in v0.5.2, use `SHA256SUMS-linux`.
 
 For a manual installation, download the binary for your OS and CPU and verify it against `SHA256SUMS`. Make it executable with `chmod +x`. On a Mac, also run `xattr -d com.apple.quarantine` on it. [Release downloads](https://github.com/SteelCrab/podbag/releases/latest)
 

@@ -100,6 +100,9 @@ impl Workflow {
                     (Self::StartVm, Some("stopped")) => {
                         change_vm(ui, exe, &state, "start", "action.startVm")
                     }
+                    (Self::StartVm, Some("standby")) if cfg!(windows) => {
+                        change_vm(ui, exe, &state, "start", "action.startVm")
+                    }
                     (Self::StopVm, Some("running" | "standby" | "starting")) => {
                         change_vm(ui, exe, &state, "stop", "action.stopVm")
                     }
@@ -388,6 +391,7 @@ fn vm(ui: &mut Screen, exe: &Path, field: Option<&str>) -> Result<Change> {
     let mut keys = vec!["action.inspect"];
     match state["state"].as_str() {
         Some("running") => keys.extend(["action.stopVm", "action.restartVm"]),
+        Some("standby") if cfg!(windows) => keys.push("action.startVm"),
         Some("starting" | "standby") => keys.push("action.stopVm"),
         _ => keys.push("action.startVm"),
     }

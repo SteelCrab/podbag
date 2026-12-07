@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn copies_only_session_metadata_and_keeps_repeated_methods() {
         let raw = b"POST /session HTTP/1.1\r\nX-Docker-Expose-Session-Uuid: fixture\r\nX-Docker-Expose-Session-Grpc-Method: /first\r\nX-Docker-Expose-Session-Grpc-Method: /second\r\nAuthorization: unused\r\n\r\n";
-        let req = super::super::http::read_request_with(&mut BufReader::new(&raw[..]), &|_| false)
+        let req = super::super::http::read_request_with(&mut BufReader::new(&raw[..]), |_| false)
             .unwrap()
             .unwrap();
         let headers = session_headers(&req).unwrap();

@@ -4,6 +4,7 @@
 mod common;
 use common::api::*;
 use common::*;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -24,6 +25,93 @@ fn the_service_exits_when_idle() {
     let mut service = Service::start(&sb, &["--timeout", "1"]);
     assert_eq!(service.exited_within(Duration::from_secs(6)), Some(0));
     assert!(!service.socket.exists(), "the socket is removed");
+}
+
+#[test]
+fn events_and_metadata_allow_sleep_and_the_next_cli_command_wakes_the_engine() {
+    let sb = Sandbox::with_env("PODBAG_ENGINE_IDLE", "2");
+    let socket = sb.runtime().join("docker.sock");
+    let mut service = Service::start_on_socket(&sb, BIN, socket.clone(), &[]);
+    let mut watcher = sb
+        .podbag()
+        .args(["system", "dial-stdio", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    watcher
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut status = String::new();
+    let mut watcher_output = BufReader::new(watcher.stdout.take().unwrap());
+    watcher_output.read_line(&mut status).unwrap();
+    assert!(status.contains("200 OK"), "{status}");
+    let marker = podbag::api::standby_path(&socket);
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            let _ = curl(&socket, &["-H", "X-Podbag-Observe: 1", "/_ping"]);
+            marker.is_file()
+        }),
+        "background probes kept the service awake"
+    );
+    assert_eq!(service.exited_within(Duration::from_secs(3)), Some(0));
+    let _ = watcher.wait().unwrap();
+    assert!(!socket.exists());
+
+    let endpoint = podbag::client::Endpoint::Socket {
+        path: socket.clone(),
+        own: true,
+    };
+    assert!(
+        podbag::client::Client::new(endpoint)
+            .observing()
+            .ping()
+            .is_err()
+    );
+    assert!(marker.is_file());
+    let ps = sb.podbag().arg("ps").output().unwrap();
+    assert!(ps.status.success(), "{}", stderr(&ps));
+    assert_eq!(curl(&socket, &["/_ping"]).0, "OK");
+    assert!(!marker.exists());
+    assert!(wait_for(Duration::from_secs(5), || marker.is_file()
+        && !socket.exists()));
+}
+
+#[test]
+fn the_default_service_sleeps_only_after_workloads_stop() {
+    let sb = Sandbox::with_env("PODBAG_ENGINE_IDLE", "2");
+    let socket = sb.runtime().join("docker.sock");
+    let run = sb
+        .podbag()
+        .args([
+            "run",
+            "-d",
+            "--name",
+            "active",
+            "--network",
+            "none",
+            "--rootfs",
+        ])
+        .arg(rootfs())
+        .args(["sleep", "300"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", stderr(&run));
+    let mut service = Service::start_on_socket(&sb, BIN, socket, &[]);
+    assert_eq!(service.exited_within(Duration::from_secs(3)), None);
+    let stop = sb.podbag().args(["stop", "active"]).output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    // A finishing shim or keeper may have written the exit state while still holding
+    // its lock (including the handoff to a restart policy).
+    let mut finishing = hold_shim_lock(&sb, &stdout(&run), "5");
+    assert_eq!(service.exited_within(Duration::from_secs(3)), None);
+    assert!(finishing.wait().unwrap().success());
+    assert_eq!(service.exited_within(Duration::from_secs(8)), Some(0));
+    assert!(podbag::api::standby_path(&service.socket).is_file());
 }
 
 #[test]

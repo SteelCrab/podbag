@@ -1,10 +1,19 @@
 # Changelog
 
-## Unreleased
+## v0.5.2 (2026-12-07)
 
-- `podbag upgrade` updates the CLI and an installed Podbag Desktop release package.
-  A terminal command bundled with Desktop updates both through the package installer.
-  Android ARM64 updates its standalone CLI.
+- Install Podbag on NixOS x86-64 and ARM64 using the repository flake. The NixOS
+  module provides the CLI, rootless networking tools and optional Podbag Desktop.
+- Show the Desktop update shortcut and installation button when a newer version
+  is available. Manual update checks are available in Settings.
+
+## v0.5.1 (2026-12-05)
+
+- `podbag upgrade` checks the CLI and any installed Podbag Desktop against the same
+  release on Linux, macOS and Windows. It downloads only the components that need an
+  update. A CLI bundled with Desktop updates through its package installer.
+- `podbag upgrade --check --json` now includes the installed Desktop version.
+- On Android ARM64, `podbag upgrade` updates the standalone CLI.
 
 ## v0.5.0 (2026-12-04)
 

@@ -14,9 +14,9 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-ko.svg" alt="podbag 소개 영상. 다른 엔진은 데몬이 계속 실행되지만, podbag은 컨테이너가 실행될 때만 동작하고 쉴 때는 아무것도 실행하지 않습니다. 다른 엔진은 레이어로, podbag은 파일로 저장하며 파일마다 한 번만 저장합니다: Spring 서비스 8개, 릴리스 2개에서 디스크 903 MiB(2,970 MiB 대신), 페이지 캐시 342 MiB(983 MiB 대신). 컨테이너는 5.9 ms 만에 시작해 Docker(73.7 ms)보다 12배 빠릅니다. Podbag Desktop이나 터미널 대시보드(podbag tui)로 쓰고, 트레이닝 모듈 27개로 배웁니다. Linux, macOS, Windows. podbag.dev. Docker CLI, Compose, buildx, kind가 podbag의 Docker API로 동작합니다. 노드의 런타임으로 Kubernetes 파드를 실행합니다: 파드 30개일 때 프로세스는 6.7 MiB(containerd 277 MiB). CLI로 Docker Compose를 실행하고, Linux에서는 podbag과 Docker 노드로 Swarm을 만듭니다. Mac에서는 Linux VM이 60초 쉬면 잠듭니다. 앱이 docker.sock을 열어 두어도 잠듭니다." width="800">
+<a href="https://podbag.dev/ko/#intro"><img src="docs/images/petclinic-intro-ko.jpg" alt="Podbag 소개 영상 재생. 두 릴리스가 JAR 파일 하나를 공유합니다." width="800"></a>
 
-<sub>같은 소개를 영상으로도 볼 수 있습니다: [intro-ko.mp4](docs/media/intro-ko.mp4).</sub>
+[Podbag 소개 영상 보기 (1:42)](https://podbag.dev/ko/#intro) · [GitHub에서 MP4 보기](docs/media/petclinic-intro-ko.mp4)
 
 ## 목차
 
@@ -85,7 +85,12 @@ podbag --version
 
 Linux 커널 5.12 이상과 cgroup v2가 필요합니다. `podbag check`로 빠진 항목을 확인합니다. 일반 사용자로 브리지 네트워크를 사용하려면 `uidmap`과 `passt` 패키지를 확인합니다. [Linux 실행 요건](docs/usage.md#requirements-on-linux)
 
-Linux CLI는 musl을 정적으로 링크합니다. x86-64에서는 `podbag-x86_64-linux`를, ARM64에서는 `podbag-aarch64-linux`를 받습니다.
+| Linux CLI | x86-64 | ARM64 |
+| --- | --- | --- |
+| glibc (Debian 12에서 빌드) | `podbag-x86_64-linux-glibc` | `podbag-aarch64-linux-glibc` |
+| musl (정적 링크) | `podbag-x86_64-linux-musl` | `podbag-aarch64-linux-musl` |
+
+설치 스크립트는 정적 musl 빌드를 사용합니다. v0.5.2에서 파일명에 libc가 표시된 바이너리는 `SHA256SUMS-linux`로 검증합니다.
 
 직접 설치하려면 운영체제와 CPU에 맞는 파일을 받고 `SHA256SUMS`로 검증합니다. `chmod +x`로 실행 권한을 줍니다. Mac에서는 `xattr -d com.apple.quarantine`도 실행합니다. [릴리스 다운로드](https://github.com/SteelCrab/podbag/releases/latest)
 

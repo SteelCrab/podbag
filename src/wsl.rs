@@ -17,6 +17,61 @@ pub const ENGINE: &str = "/usr/local/bin/podbag";
 /// The executable path WSL init uses to mount Windows drives.
 const DRIVE_MOUNT: &str = "/bin/mount";
 pub const INSTALL_DRIVE_MOUNT: &str = "__wsl-install-drive-mount";
+pub const IDLE_PROBE: &str = "__wsl-idle-probe";
+pub const KEEPALIVE: &str = "__wsl-keepalive";
+pub const COMMAND_ENV: &str = "PODBAG_WSL_COMMAND";
+pub const OBSERVER_READY: u8 = 1;
+
+/// The private distribution that podbag.exe creates for its Linux engine.
+pub fn managed_engine() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MANAGED.get_or_init(|| {
+            std::fs::read_to_string("/etc/os-release")
+                .is_ok_and(|text| text.lines().any(|line| line.trim() == "ID=podbag"))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn work_lock() -> io::Result<std::fs::File> {
+    crate::idle::lock_file(Path::new("/run/podbag-wsl-work.lock"))
+}
+
+/// A forwarded CLI operation or an API request protects the guest until it is done.
+#[cfg(target_os = "linux")]
+pub fn protect_work() -> io::Result<std::fs::File> {
+    let file = work_lock()?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Tell the Windows monitor that it can terminate the distribution. Keep the work
+/// lock until the monitor terminates WSL or closes the pipe to cancel the stop.
+#[cfg(target_os = "linux")]
+pub fn idle_probe() -> io::Result<()> {
+    let lock = work_lock()?;
+    lock.try_lock()?;
+    let dirs = crate::paths::dirs().map_err(io::Error::other)?;
+    if crate::idle::workloads_busy(&dirs) {
+        return Ok(());
+    }
+    keepalive()
+}
+
+/// A host-owned WSL connection keeps the distribution alive even while Podbag's
+/// detached Linux processes have no other Windows client. Closing stdin releases it.
+#[cfg(target_os = "linux")]
+pub fn keepalive() -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&[OBSERVER_READY])?;
+    stdout.flush()?;
+    let _ = io::stdin().read(&mut [0]);
+    Ok(())
+}
 
 /// The distribution's /etc/wsl.conf: no systemd, no Windows programs or PATH inside, and
 /// the Windows drives under /mnt for the paths of `-v`.

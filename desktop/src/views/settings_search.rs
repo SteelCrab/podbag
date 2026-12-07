@@ -193,19 +193,20 @@ fn entries(d: &Desktop) -> Vec<Entry> {
     }
     out.push(section("updates", &["settings.search.terms.updates"]));
     let (checking, upgrading) = (d.update.checking, d.update.upgrading);
-    let newer = d.updates.as_ref().is_some_and(|u| u.newer);
     out.push(entry(
         "update.check",
         &[],
         Some("updates"),
         (!checking && !upgrading).then_some(updates::CHECK),
     ));
-    out.push(entry(
-        "update.install",
-        &[],
-        Some("updates"),
-        (newer && !checking && !upgrading).then_some(updates::INSTALL),
-    ));
+    if d.updates.as_ref().is_some_and(|u| u.newer) {
+        out.push(entry(
+            "update.install",
+            &[],
+            Some("updates"),
+            (!checking && !upgrading).then_some(updates::INSTALL),
+        ));
+    }
     if let Some(c) = &d.notices.cli {
         out.push(section(
             "terminalCommand",

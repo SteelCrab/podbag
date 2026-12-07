@@ -616,6 +616,9 @@ impl Desktop {
             self.api.watch(true);
         } else {
             self.loaded = false;
+            if self.engine.as_ref().is_some_and(|e| e.sleeping) {
+                self.api.watch(false);
+            }
         }
     }
 
@@ -1596,7 +1599,7 @@ impl Desktop {
     /// The VM's state changed outside the app.
     fn vm_state(&mut self, state: String) {
         let Some(e) = &mut self.engine else { return };
-        if e.platform != "macos" || e.vm.is_none() || e.vm.as_deref() == Some(state.as_str()) {
+        if e.engine != "podbag" || e.vm.as_deref() == Some(state.as_str()) {
             return;
         }
         e.vm = Some(state.clone());

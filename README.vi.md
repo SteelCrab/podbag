@@ -14,9 +14,9 @@ Bạn có thể dùng dòng lệnh hoặc [Podbag Desktop](#podbag-desktop).
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · **Tiếng Việt** · [Русский](README.ru.md)
 
-<img src="docs/images/intro-vi.svg" alt="Video giới thiệu podbag. Các công cụ khác luôn chạy daemon; podbag chỉ chạy khi có container, và không chạy gì khi nghỉ. Các công cụ khác lưu theo lớp; podbag lưu theo tệp, mỗi tệp một lần: 903 MiB đĩa thay vì 2.970 MiB cho 8 dịch vụ Spring ở 2 bản phát hành, và 342 MiB page cache thay vì 983 MiB. Container khởi động trong 5,9 ms, nhanh hơn 12 lần so với 73,7 ms của Docker. Dùng trong Podbag Desktop hoặc bảng điều khiển terminal (podbag tui), và học với 27 mô-đun Thực hành. Linux, macOS và Windows; podbag.dev. Docker CLI, Compose, buildx và kind làm việc qua Docker API của nó. Nó chạy pod Kubernetes như runtime của một node: với 30 pod, các tiến trình của nó giữ 6,7 MiB (containerd 277 MiB). Từ CLI, nó chạy Docker Compose, và trên Linux là một Swarm gồm node podbag và Docker. Trên Mac, VM Linux ngủ sau 60 giây không dùng, kể cả khi có ứng dụng giữ docker.sock." width="800">
+<a href="https://podbag.dev/vi/#intro"><img src="docs/images/petclinic-intro-vi.jpg" alt="Xem video giới thiệu Podbag. Hai bản phát hành dùng chung một tệp JAR." width="800"></a>
 
-<sub>Phần giới thiệu này cũng có dạng video: [intro-vi.mp4](docs/media/intro-vi.mp4).</sub>
+[Xem video giới thiệu (1:42)](https://podbag.dev/vi/#intro) · [Xem MP4 trên GitHub](docs/media/petclinic-intro-vi.mp4)
 
 ## Mục lục
 

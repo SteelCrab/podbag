@@ -2,6 +2,31 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_podbag");
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_wsl_keepalive_waits_for_its_host_connection() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new(BIN)
+        .arg(podbag::wsl::KEEPALIVE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, [podbag::wsl::OBSERVER_READY]);
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn shell_completions_follow_the_public_cli_without_an_engine() {
     for shell in [
