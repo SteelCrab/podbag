@@ -14,7 +14,7 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<a href="https://podbag.dev/media/petclinic-intro-en.mp4"><img src="docs/images/petclinic-intro-en.jpg" alt="Play the Podbag introduction. Two releases share one JAR file." width="800"></a>
+<a href="https://podbag.dev/#intro"><img src="docs/images/petclinic-intro-en.jpg" alt="Play the Podbag introduction. Two releases share one JAR file." width="800"></a>
 
 [Watch the Podbag introduction (1:42)](https://podbag.dev/media/petclinic-intro-en.mp4) · [MP4 on GitHub](docs/media/petclinic-intro-en.mp4)
 

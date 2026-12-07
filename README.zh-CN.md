@@ -14,9 +14,9 @@
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · **简体中文** · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-zh-CN.svg" alt="podbag 介绍视频。其他引擎的守护进程一直在运行；podbag 只在容器运行时工作，空闲时什么也不运行。其他引擎按层存储，podbag 按文件存储，每个文件只存一份：8 个 Spring 服务、2 个版本占用磁盘 903 MiB（而不是 2,970 MiB），页缓存 342 MiB（而不是 983 MiB）。容器 5.9 毫秒启动，比 Docker（73.7 毫秒）快 12 倍。可以在 Podbag Desktop 或终端仪表板（podbag tui）中使用，并通过 27 个实训模块学习。支持 Linux、macOS 和 Windows。podbag.dev。Docker CLI、Compose、buildx 和 kind 通过 podbag 的 Docker API 工作。它作为节点的运行时运行 Kubernetes pod：30 个 pod 时进程占用 6.7 MiB（containerd 277 MiB）。它可以从 CLI 运行 Docker Compose，并在 Linux 上用 podbag 和 Docker 节点组成 Swarm。在 Mac 上，Linux 虚拟机空闲 60 秒后进入睡眠，即使有应用一直连着 docker.sock。" width="800">
+<a href="https://podbag.dev/zh-CN/#intro"><img src="docs/images/petclinic-intro-zh-CN.jpg" alt="播放 Podbag 介绍视频。两次发布共享一个 JAR 文件。" width="800"></a>
 
-<sub>同样的介绍也有视频版: [intro-zh-CN.mp4](docs/media/intro-zh-CN.mp4).</sub>
+[观看介绍视频 (1:42)](https://podbag.dev/zh-CN/#intro) · [在 GitHub 上查看 MP4](docs/media/petclinic-intro-zh-CN.mp4)
 
 ## 目录
 

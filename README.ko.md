@@ -14,7 +14,7 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<a href="https://podbag.dev/media/petclinic-intro-ko.mp4"><img src="docs/images/petclinic-intro-ko.jpg" alt="Podbag 소개 영상 재생. 두 릴리스가 JAR 파일 하나를 공유합니다." width="800"></a>
+<a href="https://podbag.dev/ko/#intro"><img src="docs/images/petclinic-intro-ko.jpg" alt="Podbag 소개 영상 재생. 두 릴리스가 JAR 파일 하나를 공유합니다." width="800"></a>
 
 [Podbag 소개 영상 보기 (1:42)](https://podbag.dev/media/petclinic-intro-ko.mp4) · [GitHub에서 MP4 보기](docs/media/petclinic-intro-ko.mp4)
 

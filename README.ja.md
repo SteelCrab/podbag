@@ -14,9 +14,9 @@
 
 [English](README.md) · [한국어](README.ko.md) · **日本語** · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-ja.svg" alt="podbag の紹介動画。ほかのエンジンはデーモンが動き続けますが、podbag はコンテナが動いている間だけ動き、休んでいるときは何も動きません。ほかのエンジンはレイヤーで、podbag はファイルで保存し、ファイルを1回だけ保存します: Spring サービス8個・2リリースで、ディスク 903 MiB（2,970 MiB の代わりに）、ページキャッシュ 342 MiB（983 MiB の代わりに）。コンテナは 5.9 ms で起動し、Docker（73.7 ms）より12倍速いです。Podbag Desktop やターミナルのダッシュボード（podbag tui）で使い、27 個のトレーニングモジュールで学べます。Linux、macOS、Windows。podbag.dev。Docker の CLI、Compose、buildx、kind が podbag の Docker API で動きます。ノードのランタイムとして Kubernetes の pod を動かします: pod 30 個でプロセスは 6.7 MiB（containerd 277 MiB）。CLI から Docker Compose を実行し、Linux では podbag と Docker のノードで Swarm を作れます。Mac では Linux VM が 60 秒使わないとスリープします。アプリが docker.sock を開いたままでも同じです。" width="800">
+<a href="https://podbag.dev/ja/#intro"><img src="docs/images/petclinic-intro-ja.jpg" alt="Podbagの紹介動画。2つのリリースで1つのJARファイルを共有します。" width="800"></a>
 
-<sub>同じ紹介を動画でも見られます: [intro-ja.mp4](docs/media/intro-ja.mp4).</sub>
+[紹介動画を見る (1:42)](https://podbag.dev/ja/#intro) · [GitHubでMP4を見る](docs/media/petclinic-intro-ja.mp4)
 
 ## 目次
 

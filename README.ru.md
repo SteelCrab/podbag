@@ -14,9 +14,9 @@
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · **Русский**
 
-<img src="docs/images/intro-ru.svg" alt="Вводное видео podbag. Другие движки держат демоны запущенными; podbag работает, только пока работают контейнеры, а в простое не запускает ничего. Другие хранят слои; podbag хранит файлы, каждый один раз: 903 MiB диска вместо 2 970 MiB для 8 сервисов Spring в 2 релизах и 342 MiB кеша страниц вместо 983 MiB. Контейнер запускается за 5,9 ms, в 12 раз быстрее, чем 73,7 ms у Docker. Работайте в Podbag Desktop или в панели в терминале (podbag tui) и учитесь на 27 модулях Обучения. Linux, macOS и Windows; podbag.dev. CLI Docker, Compose, buildx и kind работают через его Docker API. Он запускает поды Kubernetes как среда выполнения узла: при 30 подах его процессы занимают 6,7 MiB (containerd 277 MiB). Из своего CLI он запускает Docker Compose, а в Linux — Swarm из узлов podbag и Docker. На Mac его ВМ Linux засыпает после 60 секунд простоя, даже если приложение держит docker.sock." width="800">
+<a href="https://podbag.dev/ru/#intro"><img src="docs/images/petclinic-intro-ru.jpg" alt="Смотреть видео о Podbag. Два релиза используют один JAR-файл." width="800"></a>
 
-<sub>То же знакомство в виде видео: [intro-ru.mp4](docs/media/intro-ru.mp4).</sub>
+[Смотреть видео (1:42)](https://podbag.dev/ru/#intro) · [Открыть MP4 на GitHub](docs/media/petclinic-intro-ru.mp4)
 
 ## Содержание
 
