@@ -14,9 +14,9 @@ Use the command line or [Podbag Desktop](#podbag-desktop).
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro.svg" alt="podbag intro. Other engines keep daemons running; podbag runs only while containers run, and nothing at rest. Others store layers; podbag stores files, each once: 903 MiB of disk instead of 2,970 MiB for 8 Spring services in 2 releases, and 342 MiB of page cache instead of 983 MiB. A container starts in 5.9 ms, 12 times faster than Docker&#x27;s 73.7 ms. Use it in Podbag Desktop or in the terminal dashboard (podbag tui), and learn it in 27 Training modules. Linux, macOS and Windows; podbag.dev. Docker&#x27;s CLI, Compose, buildx and kind work through its Docker API. It runs Kubernetes pods as a node&#x27;s runtime: with 30 pods its processes hold 6.7 MiB (containerd 277 MiB). From its CLI it runs Docker Compose, and on Linux a Swarm of podbag and Docker nodes. On a Mac, its Linux VM sleeps after 60 idle seconds, even while an app holds docker.sock." width="800">
+<a href="https://podbag.dev/media/petclinic-intro-en.mp4"><img src="docs/images/petclinic-intro-en.jpg" alt="Play the Podbag introduction. Two releases share one JAR file." width="800"></a>
 
-<sub>The same intro as a video: [intro.mp4](docs/media/intro.mp4).</sub>
+[Watch the Podbag introduction (1:42)](https://podbag.dev/media/petclinic-intro-en.mp4) · [MP4 on GitHub](docs/media/petclinic-intro-en.mp4)
 
 ## Contents
 

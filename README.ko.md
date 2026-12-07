@@ -14,9 +14,9 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Filipino](README.fil.md) · [Español](README.es.md) · [Tiếng Việt](README.vi.md) · [Русский](README.ru.md)
 
-<img src="docs/images/intro-ko.svg" alt="podbag 소개 영상. 다른 엔진은 데몬이 계속 실행되지만, podbag은 컨테이너가 실행될 때만 동작하고 쉴 때는 아무것도 실행하지 않습니다. 다른 엔진은 레이어로, podbag은 파일로 저장하며 파일마다 한 번만 저장합니다: Spring 서비스 8개, 릴리스 2개에서 디스크 903 MiB(2,970 MiB 대신), 페이지 캐시 342 MiB(983 MiB 대신). 컨테이너는 5.9 ms 만에 시작해 Docker(73.7 ms)보다 12배 빠릅니다. Podbag Desktop이나 터미널 대시보드(podbag tui)로 쓰고, 트레이닝 모듈 27개로 배웁니다. Linux, macOS, Windows. podbag.dev. Docker CLI, Compose, buildx, kind가 podbag의 Docker API로 동작합니다. 노드의 런타임으로 Kubernetes 파드를 실행합니다: 파드 30개일 때 프로세스는 6.7 MiB(containerd 277 MiB). CLI로 Docker Compose를 실행하고, Linux에서는 podbag과 Docker 노드로 Swarm을 만듭니다. Mac에서는 Linux VM이 60초 쉬면 잠듭니다. 앱이 docker.sock을 열어 두어도 잠듭니다." width="800">
+<a href="https://podbag.dev/media/petclinic-intro-ko.mp4"><img src="docs/images/petclinic-intro-ko.jpg" alt="Podbag 소개 영상 재생. 두 릴리스가 JAR 파일 하나를 공유합니다." width="800"></a>
 
-<sub>같은 소개를 영상으로도 볼 수 있습니다: [intro-ko.mp4](docs/media/intro-ko.mp4).</sub>
+[Podbag 소개 영상 보기 (1:42)](https://podbag.dev/media/petclinic-intro-ko.mp4) · [GitHub에서 MP4 보기](docs/media/petclinic-intro-ko.mp4)
 
 ## 목차
 
