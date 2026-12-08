@@ -240,6 +240,8 @@ podbag migrate --from docker --to podbag image alpine:latest
 - [Architecture](docs/architecture.md): how podbag differs from Docker.
 - [Build from source](docs/build.md): Linux, macOS, Windows.
 - [Benchmarks](docs/benchmarks.md) and the [Spring microservices benchmark](docs/benchmarks-msa.md).
+- [Benchmark: a local Kubernetes cluster with kind](docs/benchmarks-kind.md): what the tool itself adds to a local one-node kind cluster.
+- [Benchmarks: a Kubernetes node](docs/benchmarks-k8s.md): podbag as a Kubernetes node's container runtime, against containerd and CRI-O.
 
 ## Contributing
 
