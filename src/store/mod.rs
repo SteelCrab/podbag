@@ -4915,4 +4915,4 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<FreezeReport>(&json).unwrap(), report);
     }
-        }
+                            }
