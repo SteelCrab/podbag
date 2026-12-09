@@ -63,6 +63,18 @@ cargo build    # the program and the library
 cargo test     # unit tests; tests that need Linux are skipped elsewhere
 ```
 
+### Offline installer tests
+
+If you change `install.sh`, run the installer tests from the repository root
+on Linux or macOS:
+
+```sh
+sh tests/install.sh
+```
+
+The suite uses local release fixtures and a temporary installation directory.
+It needs neither network access nor sudo.
+
 ### Linux tests from a Mac
 
 podbag uses Linux kernel features, so most tests run on Linux. On a Mac,
