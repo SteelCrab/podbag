@@ -351,6 +351,38 @@ mod tests {
     }
 
     #[test]
+    fn find_resolves_a_stored_name_that_is_no_longer_a_valid_name() {
+        let (_tmp, store) = store();
+        let layer = tar_with("f", b"x");
+        let made = store
+            .commit_layer(
+                &[],
+                &mut |w| copy_all(&mut &layer[..], w, "the layer"),
+                ImageConfig::default(),
+                1,
+            )
+            .unwrap();
+        let none = || HashMap::new();
+        store
+            .name_image(&made.image, &["app:1".to_string()], u64::MAX, &none)
+            .unwrap();
+        // A name an earlier version accepted: three underscores in a path component.
+        let old = "docker.io/library/qa___one:latest";
+        store
+            .update_refs(|refs| {
+                let entry = refs.remove("docker.io/library/app:1").unwrap();
+                refs.insert(old.to_string(), entry);
+            })
+            .unwrap();
+
+        let (name, record) = store.find(old).unwrap();
+        assert_eq!(name, old);
+        assert_eq!(record.digest, made.image);
+        // A name that was never stored is still refused.
+        assert!(store.find("docker.io/library/other___one:latest").is_err());
+    }
+
+    #[test]
     fn names_move_and_old_unnamed_images_go() {
         let (_tmp, store) = store();
         let layer = tar_with("f", b"x");
