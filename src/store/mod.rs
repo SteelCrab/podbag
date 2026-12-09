@@ -862,9 +862,13 @@ impl Store {
                 }
             }
         }
-        let name = Reference::parse(name_or_digest)
-            .map(|r| r.name())
-            .map_err(|_| not_pulled(name_or_digest))?;
+        // A name stored by an earlier version may not pass today's name checks, so a stored
+        // name is found as it is before the input is parsed.
+        let name = match Reference::parse(name_or_digest).map(|r| r.name()) {
+            Ok(name) => name,
+            Err(_) if refs.contains_key(name_or_digest) => name_or_digest.to_string(),
+            Err(_) => return Err(not_pulled(name_or_digest)),
+        };
         match refs.get(&name) {
             Some(r) => Ok((name, self.read_record(&r.digest)?)),
             None => Err(not_pulled(name_or_digest)),
@@ -4911,4 +4915,4 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<FreezeReport>(&json).unwrap(), report);
     }
-}
+        }
