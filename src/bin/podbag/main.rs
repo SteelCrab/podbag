@@ -898,11 +898,12 @@ fn dispatch(cmd: Cmd) -> i32 {
             },
         ),
         Cmd::Image {
-            cmd: args::ImageCmd::History {
-                image,
-                no_trunc,
-                format,
-            },
+            cmd:
+                args::ImageCmd::History {
+                    image,
+                    no_trunc,
+                    format,
+                },
         } => image::history(&image, no_trunc, format),
         Cmd::Save { output, images } => image::save(output.as_deref(), &images),
         Cmd::Build(a) => build::build(a),
