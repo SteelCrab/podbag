@@ -93,7 +93,10 @@ impl Default for Login {
 
 /// The location menu's "Log in": the host first when the location needs one.
 pub fn start(p: &mut PullPanel, location: &str) {
-    p.location = location.to_string();
+    if p.location != location {
+        p.location = location.to_string();
+        p.on_input(false);
+    }
     p.menu_open = false;
     p.login = Login::default();
     let loc = p.current();

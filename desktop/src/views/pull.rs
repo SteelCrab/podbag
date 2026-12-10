@@ -156,9 +156,10 @@ impl PullPanel {
     pub fn on_input(&mut self, now: bool) {
         self.active = 0;
         self.step = Step::Search;
-        let q = self.input.content().trim().to_string();
-        if q.is_empty() || looks_full(&q) || self.location != "dockerhub" || !self.supported {
-            self.results.clear();
+        self.results.clear();
+        self.search_error = None;
+        let q = self.input.content().trim();
+        if q.is_empty() || looks_full(q) || self.location != "dockerhub" || !self.supported {
             self.search_at = None;
             return;
         }
@@ -639,10 +640,9 @@ fn progress_body(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, body: Rect) ->
         ButtonKind::Normal,
         true,
     ) {
-        p.step = Step::Search;
         p.result = None;
         p.input.set_content("");
-        p.results.clear();
+        p.on_input(d.jobs.inline());
         p.focus = Some(INPUT);
     }
     button::button(
@@ -790,7 +790,7 @@ fn location_menu(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, button_r: Rect
         return;
     };
     p.location = l.id.to_string();
-    p.results.clear();
+    p.on_input(d.jobs.inline());
     p.menu_open = false;
     if l.needs_host {
         p.after_host = Some(Step::Search);
@@ -798,7 +798,48 @@ fn location_menu(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, button_r: Rect
         p.step = Step::Host;
         p.focus = Some(HOST);
     } else {
-        p.on_input(d.jobs.inline());
         p.focus = Some(INPUT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_the_query_discards_previous_search_results() {
+        let mut panel = PullPanel::new(Vec::new(), "");
+        let nginx = Search {
+            supported: true,
+            results: vec![SearchResult {
+                name: "nginx".into(),
+                ..Default::default()
+            }],
+            error: None,
+        };
+        panel.input.set_content("ngi");
+        panel.searched("ngi", nginx.clone());
+        assert_eq!(panel.options().len(), 2);
+
+        panel.input.set_content("redis");
+        panel.on_input(false);
+        panel.searched("ngi", nginx);
+        let choices = panel.options();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].result.name, "redis");
+        assert!(panel.search_at.is_some());
+
+        panel.searched(
+            "redis",
+            Search {
+                supported: true,
+                error: Some("Registry unavailable".into()),
+                ..Default::default()
+            },
+        );
+        panel.input.set_content("redis:7");
+        panel.on_input(false);
+        assert!(panel.search_error.is_none());
+        assert!(panel.search_at.is_none());
     }
 }
