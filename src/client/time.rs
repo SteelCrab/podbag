@@ -1,5 +1,15 @@
 /// Seconds since the epoch for an RFC 3339 time.
 pub fn epoch_of(time: &str) -> Option<f64> {
+    let (seconds, fraction) = epoch_parts(time)?;
+    Some(seconds as f64 + fraction)
+}
+
+/// The whole Unix second containing an RFC 3339 time.
+pub fn epoch_seconds(time: &str) -> Option<i64> {
+    epoch_parts(time).map(|(seconds, _)| seconds)
+}
+
+fn epoch_parts(time: &str) -> Option<(i64, f64)> {
     let (date, clock) = time.split_once('T')?;
     let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
@@ -32,7 +42,7 @@ pub fn epoch_of(time: &str) -> Option<f64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     let fraction: f64 = format!("0.{fraction}").parse().ok()?;
-    Some((days * 86_400 + h * 3600 + min * 60 + sec - offset) as f64 + fraction)
+    Some((days * 86_400 + h * 3600 + min * 60 + sec - offset, fraction))
 }
 
 /// Docker's human durations (go-units HumanDuration).

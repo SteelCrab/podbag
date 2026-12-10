@@ -32,6 +32,7 @@ pub mod settings;
 pub use podbag::dashboard::{shell, system_tray};
 pub mod strings;
 pub use podbag::client::podbag_program;
+pub use podbag::client::time::epoch_seconds;
 pub use podbag::dashboard::terminal_cli;
 pub use podbag::sandbox;
 pub mod initial_commit;

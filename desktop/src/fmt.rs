@@ -274,32 +274,9 @@ pub fn ago(when: i64, now: i64, lang: &str) -> String {
     .to_string()
 }
 
-/// Unix seconds of an RFC 3339 UTC time ("2026-11-20T01:12:00Z" or with fractions), or 0.
+/// Unix seconds of an RFC 3339 timestamp, or 0 when it cannot be parsed.
 pub fn parse_rfc3339(s: &str) -> i64 {
-    let b = s.as_bytes();
-    if b.len() < 19 {
-        return 0;
-    }
-    let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
-    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
-        num(0..4),
-        num(5..7),
-        num(8..10),
-        num(11..13),
-        num(14..16),
-        num(17..19),
-    ) else {
-        return 0;
-    };
-    // Days from civil (Howard Hinnant's algorithm, public domain).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    days * 86_400 + h * 3600 + mi * 60 + se
+    podbag_desktop_core::epoch_seconds(s).unwrap_or(0)
 }
 
 /// RFC 3339 UTC text for Unix seconds (the inverse of `parse_rfc3339`).
@@ -548,6 +525,15 @@ mod tests {
         assert_eq!(percent(12.5, "ru"), "12,5\u{a0}%");
         assert_eq!(duration(Some(7560), "ru"), "2 ч 6 мин");
         assert_eq!(duration(Some(2 * 86_400), "ru"), "2 дн.");
+    }
+
+    #[test]
+    fn volume_creation_offsets_identify_the_same_instant() {
+        let utc = parse_rfc3339("2026-11-20T01:12:00Z");
+        assert_eq!(parse_rfc3339("2026-11-20T06:42:00.999999999+05:30"), utc);
+        assert_eq!(parse_rfc3339("2026-11-19T18:12:00-07:00"), utc);
+        assert_eq!(parse_rfc3339("1969-12-31T23:59:59.5Z"), -1);
+        assert_eq!(parse_rfc3339("2026-11-20T01:12:00+25:00"), 0);
     }
 
     #[test]
