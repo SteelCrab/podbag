@@ -614,6 +614,7 @@
   "action.restartVm": "Reiniciar la VM",
   "confirm.stopVm": "¿Detener la VM? Contenedores que se detendrán: {n}.",
   "confirm.restartVm": "¿Reiniciar la VM? Contenedores que se detendrán: {n}.",
+  "confirm.vmContainersUnknown": "Se detendrán todos los contenedores en ejecución en esta máquina virtual.",
   "offline.dockerTitle": "Docker no está en marcha",
   "offline.dockerText": "Inicia Docker Desktop y vuelve a intentarlo. Esta app nunca lo inicia.",
   "offline.dockerLinux": "Inícialo en una terminal:",

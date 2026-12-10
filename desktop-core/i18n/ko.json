@@ -614,6 +614,7 @@
   "action.restartVm": "VM 다시 시작",
   "confirm.stopVm": "VM을 중지할까요? 멈추는 컨테이너: {n}개.",
   "confirm.restartVm": "VM을 다시 시작할까요? 멈추는 컨테이너: {n}개.",
+  "confirm.vmContainersUnknown": "이 VM에서 실행 중인 컨테이너가 모두 중지됩니다.",
   "offline.dockerTitle": "Docker가 실행 중이 아니에요",
   "offline.dockerText": "Docker Desktop을 시작한 다음 다시 시도하세요. 이 앱은 Docker를 시작하지 않아요.",
   "offline.dockerLinux": "터미널에서 시작하세요:",

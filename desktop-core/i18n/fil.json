@@ -614,6 +614,7 @@
   "action.restartVm": "I-restart ang VM",
   "confirm.stopVm": "Ihinto ang VM? Mga container na hihinto: {n}.",
   "confirm.restartVm": "I-restart ang VM? Mga container na hihinto: {n}.",
+  "confirm.vmContainersUnknown": "Hihinto ang lahat ng tumatakbong container sa VM na ito.",
   "offline.dockerTitle": "Hindi tumatakbo ang Docker",
   "offline.dockerText": "Simulan ang Docker Desktop, saka subukan ulit. Hindi ito sinisimulan ng app na ito.",
   "offline.dockerLinux": "Simulan ito sa terminal:",

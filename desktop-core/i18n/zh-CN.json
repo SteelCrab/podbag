@@ -614,6 +614,7 @@
   "action.restartVm": "重启虚拟机",
   "confirm.stopVm": "停止虚拟机？将停止的容器：{n} 个。",
   "confirm.restartVm": "重启虚拟机？将停止的容器：{n} 个。",
+  "confirm.vmContainersUnknown": "此虚拟机中正在运行的所有容器都将停止。",
   "offline.dockerTitle": "Docker 没有运行",
   "offline.dockerText": "请启动 Docker Desktop，然后重试。本应用不会启动它。",
   "offline.dockerLinux": "请在终端中启动：",

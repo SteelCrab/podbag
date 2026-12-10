@@ -769,6 +769,43 @@ fn events_of_an_old_engine_session_are_dropped() {
 }
 
 #[test]
+fn windows_vm_actions_confirm_before_stopping_workloads() {
+    let mut h = window_with(MockOptions {
+        platform: Some("windows"),
+        language: Some("en".into()),
+        ..MockOptions::default()
+    });
+    h.click_id(shell::nav_id(Page::Settings));
+    h.click_id(settings::section_id("vm"));
+    for action in ["stop", "restart"] {
+        h.click_id(Id::of(("vm-settings", action)));
+        assert!(h.shows("Any running containers in this VM will stop."));
+        assert!(matches!(&app(&h).dialog, Some(dialogs::Dialog::Confirm {
+            then: dialogs::Then::Vm(pending), ..
+        }) if *pending == action));
+        h.click_id(dialogs::CANCEL);
+        assert_eq!(app(&h).api.vm_status().unwrap().unwrap().state, "running");
+    }
+    h.click_id(Id::of(("vm-settings", "stop")));
+    h.click_id(dialogs::YES);
+    assert_eq!(app(&h).api.vm_status().unwrap().unwrap().state, "stopped");
+}
+
+#[test]
+fn vm_stop_uses_the_reported_container_count() {
+    let mut h = window();
+    h.view_mut().app.vm.as_mut().unwrap().containers = Some(3);
+    h.view_mut().app.vm_action("stop");
+    h.repaint();
+    assert!(h.shows("Stop the VM? Containers that will stop: 3."));
+    h.click_id(dialogs::CANCEL);
+    h.view_mut().app.vm.as_mut().unwrap().containers = Some(0);
+    h.view_mut().app.vm_action("stop");
+    assert!(app(&h).dialog.is_none());
+    assert_eq!(app(&h).api.vm_status().unwrap().unwrap().state, "stopped");
+}
+
+#[test]
 fn offline_and_stopped_vm_pages_offer_their_way_out() {
     let mut h = window_with(MockOptions {
         scenario: Scenario::VmStopped,

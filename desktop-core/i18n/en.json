@@ -614,6 +614,7 @@
   "action.restartVm": "Restart VM",
   "confirm.stopVm": "Stop the VM? Containers that will stop: {n}.",
   "confirm.restartVm": "Restart the VM? Containers that will stop: {n}.",
+  "confirm.vmContainersUnknown": "Any running containers in this VM will stop.",
   "offline.dockerTitle": "Docker is not running",
   "offline.dockerText": "Start Docker Desktop, then try again. This app never starts it.",
   "offline.dockerLinux": "Start it from a terminal:",

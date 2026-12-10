@@ -614,6 +614,7 @@
   "action.restartVm": "VM を再起動",
   "confirm.stopVm": "VM を停止しますか？止まるコンテナ: {n} 個。",
   "confirm.restartVm": "VM を再起動しますか？止まるコンテナ: {n} 個。",
+  "confirm.vmContainersUnknown": "この VM で実行中のコンテナはすべて停止します。",
   "offline.dockerTitle": "Docker が動いていません",
   "offline.dockerText": "Docker Desktop を起動してから、もう一度試してください。このアプリは Docker を起動しません。",
   "offline.dockerLinux": "ターミナルで起動してください:",

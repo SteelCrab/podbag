@@ -614,6 +614,7 @@
   "action.restartVm": "Перезапустить ВМ",
   "confirm.stopVm": "Остановить ВМ? Будут остановлены контейнеры: {n}.",
   "confirm.restartVm": "Перезапустить ВМ? Будут остановлены контейнеры: {n}.",
+  "confirm.vmContainersUnknown": "Все работающие контейнеры в этой виртуальной машине будут остановлены.",
   "offline.dockerTitle": "Docker не запущен",
   "offline.dockerText": "Запустите Docker Desktop и повторите попытку. Это приложение никогда не запускает его само.",
   "offline.dockerLinux": "Запустите его из терминала:",

@@ -970,17 +970,26 @@ impl Desktop {
     }
 
     pub fn vm_action(&mut self, action: &'static str) {
-        let n = self.vm.as_ref().and_then(|v| v.containers).unwrap_or(0) as usize;
-        if matches!(action, "stop" | "restart") && n > 0 {
+        if matches!(action, "stop" | "restart")
+            && let Some(vm) = &self.vm
+        {
             let (key, yes) = if action == "stop" {
                 ("confirm.stopVm", "action.stopVm")
             } else {
                 ("confirm.restartVm", "action.restartVm")
             };
-            let (text, yes) = (self.tr.tn(key, n), self.t(yes));
-            let dialog = Dialog::confirm(&self.tr, text, Some(yes), Then::Vm(action));
-            self.open_dialog(dialog);
-            return;
+            let text = match vm.containers {
+                Some(n) if n > 0 => Some(self.tr.tn(key, n as usize)),
+                None if matches!(vm.state.as_str(), "running" | "starting") => {
+                    Some(self.t("confirm.vmContainersUnknown"))
+                }
+                _ => None,
+            };
+            if let Some(text) = text {
+                let dialog = Dialog::confirm(&self.tr, text, Some(self.t(yes)), Then::Vm(action));
+                self.open_dialog(dialog);
+                return;
+            }
         }
         self.run_vm_action(action);
     }

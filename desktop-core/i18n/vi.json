@@ -614,6 +614,7 @@
   "action.restartVm": "Khởi động lại VM",
   "confirm.stopVm": "Dừng VM? Số container sẽ dừng: {n}.",
   "confirm.restartVm": "Khởi động lại VM? Số container sẽ dừng: {n}.",
+  "confirm.vmContainersUnknown": "Tất cả bộ chứa đang chạy trong máy ảo này sẽ dừng.",
   "offline.dockerTitle": "Docker không chạy",
   "offline.dockerText": "Hãy mở Docker Desktop rồi thử lại. Ứng dụng này không bao giờ tự mở nó.",
   "offline.dockerLinux": "Hãy khởi động nó trong terminal:",
