@@ -17,7 +17,8 @@ pub mod terminal_cli;
 pub mod training;
 pub mod tutorial;
 
-use crate::client::{Choice, Target};
+use crate::client::{Choice, ImageSummary, Target};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Running local engine presets, with socket aliases shown only once.
@@ -66,13 +67,7 @@ pub fn importable_images(
         .into_iter()
         .flat_map(|image| image.repo_tags)
         .collect();
-    let mut tags = std::collections::BTreeMap::new();
-    for image in images {
-        for tag in image.repo_tags.into_iter().filter(|t| t != "<none>:<none>") {
-            tags.insert(tag, image.size);
-        }
-    }
-    Ok(tags
+    Ok(tagged_image_sizes(images)
         .into_iter()
         .map(|(tag, size)| ImportableImage {
             present: present.contains(&tag),
@@ -80,6 +75,19 @@ pub fn importable_images(
             size,
         })
         .collect())
+}
+
+/// Each importable tag and its image size, in tag order.
+pub fn tagged_image_sizes(images: Vec<ImageSummary>) -> BTreeMap<String, i64> {
+    let mut tags = BTreeMap::new();
+    for image in images {
+        for tag in image.repo_tags {
+            if !tag.is_empty() && tag != "<none>:<none>" {
+                tags.insert(tag, image.size);
+            }
+        }
+    }
+    tags
 }
 
 /// Lowercase, without accents and in compatibility forms (as NFKD folds them).

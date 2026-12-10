@@ -348,10 +348,7 @@ impl Desktop {
         }
         let configured = images::configured_locations(hosts);
         let images = client.images().map_err(|e| e.message)?;
-        Ok(images
-            .into_iter()
-            .filter_map(|image| ImportImage::from_image(image, &configured))
-            .collect())
+        Ok(images::import_rows(images, &configured))
     }
 
     /// Log in to a location. The password goes to the login program's stdin only.

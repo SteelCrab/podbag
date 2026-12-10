@@ -144,19 +144,16 @@ pub struct ImportImage {
     pub registry: &'static str,
 }
 
-impl ImportImage {
-    pub fn from_image(image: ImageSummary, configured: &[Location]) -> Option<Self> {
-        let name = image
-            .repo_tags
-            .into_iter()
-            .find(|tag| tag != "<none>:<none>")?;
-        let registry = registry_location(&name, configured).id();
-        Some(Self {
+/// One row per Docker tag, with the registry that owns that name.
+pub fn import_rows(images: Vec<ImageSummary>, configured: &[Location]) -> Vec<ImportImage> {
+    podbag::dashboard::tagged_image_sizes(images)
+        .into_iter()
+        .map(|(name, size)| ImportImage {
+            registry: registry_location(&name, configured).id(),
             name,
-            size: image.size,
-            registry,
+            size,
         })
-    }
+        .collect()
 }
 
 /// Copy images from one engine to another (`GET /images/get` into `POST
@@ -307,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn import_icons_follow_the_first_named_tag() {
+    fn import_icons_follow_the_tag_registry() {
         for (name, registry) in [
             ("redis:7", "dockerhub"),
             ("ghcr.io/team/api:1", "github"),
@@ -316,18 +313,43 @@ mod tests {
             ("harbor.example.org:8443/tools/app:1", "harbor"),
         ] {
             let configured = [location("harbor", "harbor.example.org:8443").unwrap()];
-            let row = ImportImage::from_image(
-                ImageSummary {
-                    repo_tags: vec!["<none>:<none>".into(), name.into(), "other:2".into()],
+            let rows = import_rows(
+                vec![ImageSummary {
+                    repo_tags: vec![name.into()],
                     ..Default::default()
-                },
+                }],
                 &configured,
-            )
-            .unwrap();
-            assert_eq!(row.name, name);
-            assert_eq!(row.registry, registry);
+            );
+            assert_eq!(rows[0].registry, registry);
         }
-        assert!(ImportImage::from_image(ImageSummary::default(), &[]).is_none());
+    }
+
+    #[test]
+    fn docker_import_offers_each_named_tag_once() {
+        let source = ImageSummary {
+            repo_tags: [
+                "",
+                "<none>:<none>",
+                "web:stable",
+                "ghcr.io/team/web:2",
+                "web:stable",
+            ]
+            .map(String::from)
+            .into(),
+            size: 4096,
+            ..Default::default()
+        };
+        let images = vec![source, ImageSummary::default()];
+        let rows = import_rows(images, &[]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].name.as_str(), rows[0].registry, rows[0].size),
+            ("ghcr.io/team/web:2", "github", 4096)
+        );
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].registry, rows[1].size),
+            ("web:stable", "dockerhub", 4096)
+        );
     }
 
     #[test]
