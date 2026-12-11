@@ -441,19 +441,19 @@ pub struct Upgraded {
 
 /// The command to upgrade with administrator rights.
 pub fn admin_command(podbag: &Path) -> String {
+    admin_command_to(podbag, None)
+}
+
+fn admin_command_to(podbag: &Path, version: Option<&str>) -> String {
     let path = podbag.display().to_string();
     let cli_only = crate::upgrade::CLI_ONLY_ENV;
     if cfg!(windows) {
-        let mut quoted = String::with_capacity(path.len());
-        for character in path.chars() {
-            // PowerShell treats typographic single quotes as delimiters too.
-            if matches!(character, '\'' | '‘' | '’' | '‚' | '‛') {
-                quoted.push(character);
-            }
-            quoted.push(character);
-        }
+        let quoted = powershell_literal(&path);
+        let pin = version.map_or_else(String::new, |v| {
+            format!(" --version {}", powershell_literal(v))
+        });
         format!(
-            "& {{ $previous = $env:{cli_only}; try {{ $env:{cli_only} = '1'; & '{quoted}' upgrade }} finally {{ $env:{cli_only} = $previous }} }}"
+            "& {{ $previous = $env:{cli_only}; try {{ $env:{cli_only} = '1'; & {quoted} upgrade{pin} }} finally {{ $env:{cli_only} = $previous }} }}"
         )
     } else {
         let quoted = if path.contains(' ') {
@@ -461,8 +461,25 @@ pub fn admin_command(podbag: &Path) -> String {
         } else {
             path
         };
-        format!("sudo {cli_only}=1 {quoted} upgrade")
+        let pin = version.map_or_else(String::new, |v| {
+            format!(" --version '{}'", v.replace('\'', "'\\''"))
+        });
+        format!("sudo {cli_only}=1 {quoted} upgrade{pin}")
     }
+}
+
+fn powershell_literal(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len() + 2);
+    literal.push('\'');
+    for character in text.chars() {
+        // PowerShell treats typographic single quotes as delimiters too.
+        if matches!(character, '\'' | '‘' | '’' | '‚' | '‛') {
+            literal.push(character);
+        }
+        literal.push(character);
+    }
+    literal.push('\'');
+    literal
 }
 
 /// `podbag upgrade --yes`.
@@ -488,7 +505,7 @@ pub fn upgrade_to(podbag: &Path, version: Option<&str>) -> Upgraded {
                 code: ran.code,
                 output,
                 needs_admin,
-                command: needs_admin.then(|| admin_command(podbag)),
+                command: needs_admin.then(|| admin_command_to(podbag, version)),
             }
         }
         Err(e) => Upgraded {
