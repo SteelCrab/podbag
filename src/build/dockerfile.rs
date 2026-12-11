@@ -130,6 +130,7 @@ pub fn parse(text: &str, file: &str) -> Result<Dockerfile> {
             "fix the Dockerfile",
         )
     };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
     let (escape, first) = directives(&lines).map_err(|(n, why)| fail(n, why))?;
     let logical = join_lines(&lines, first, escape).map_err(|(n, why)| fail(n, why))?;
@@ -645,6 +646,20 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text, "Dockerfile").unwrap_err().why
+    }
+
+    #[test]
+    fn accepts_a_bom_only_at_the_document_boundary() {
+        for prefix in ["", "\u{feff}", "\u{feff}# syntax=docker/dockerfile:1\n"] {
+            let text = format!("{prefix}FROM scratch\nENV VALUE=a\u{feff}b\n");
+            let df = parse(&text, "Dockerfile").unwrap();
+            assert_eq!(df.stages.len(), 1);
+            assert_eq!(df.stages[0].base, "scratch");
+            assert_eq!(
+                df.stages[0].instructions[0].cmd,
+                Cmd::Env(vec![("VALUE".into(), "a\u{feff}b".into())])
+            );
+        }
     }
 
     #[test]
