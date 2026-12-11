@@ -755,7 +755,7 @@
   "update.done": "podbag이 이제 최신 버전이에요.",
   "update.failed": "업데이트하지 못했어요.",
   "update.needsAdmin": "podbag 폴더에는 관리자 권한이 필요해요. 터미널에서 다음을 실행하세요:",
-  "update.needsAdminWindows": "podbag 폴더에는 관리자 권한이 필요해요. 관리자 터미널에서 다음을 실행하세요:",
+  "update.needsAdminWindows": "podbag 폴더에는 관리자 권한이 필요해요. PowerShell을 관리자 권한으로 열고 다음을 실행하세요:",
   "update.openTerminal": "터미널 열기",
   "update.appSelf": "업데이트하면 새 앱과 앱에 포함된 podbag을 설치해요. 그다음 앱이 다시 시작돼요.",
   "update.appSelfTerminal": "업데이트하면 새 앱과 앱에 포함된 podbag을 설치하고, 터미널에서 쓰는 podbag도 업데이트해요. 그다음 앱이 다시 시작돼요.",

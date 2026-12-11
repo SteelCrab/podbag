@@ -442,18 +442,26 @@ pub struct Upgraded {
 /// The command to upgrade with administrator rights.
 pub fn admin_command(podbag: &Path) -> String {
     let path = podbag.display().to_string();
-    let quoted = if path.contains(' ') {
-        format!("\"{path}\"")
-    } else {
-        path
-    };
+    let cli_only = crate::upgrade::CLI_ONLY_ENV;
     if cfg!(windows) {
+        let mut quoted = String::with_capacity(path.len());
+        for character in path.chars() {
+            // PowerShell treats typographic single quotes as delimiters too.
+            if matches!(character, '\'' | '‘' | '’' | '‚' | '‛') {
+                quoted.push(character);
+            }
+            quoted.push(character);
+        }
         format!(
-            r#"cmd /d /c "set {}=1&&{quoted} upgrade""#,
-            crate::upgrade::CLI_ONLY_ENV
+            "& {{ $previous = $env:{cli_only}; try {{ $env:{cli_only} = '1'; & '{quoted}' upgrade }} finally {{ $env:{cli_only} = $previous }} }}"
         )
     } else {
-        format!("sudo {}=1 {quoted} upgrade", crate::upgrade::CLI_ONLY_ENV)
+        let quoted = if path.contains(' ') {
+            format!("\"{path}\"")
+        } else {
+            path
+        };
+        format!("sudo {cli_only}=1 {quoted} upgrade")
     }
 }
 

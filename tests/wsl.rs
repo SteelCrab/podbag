@@ -25,6 +25,23 @@ fn network_and_drive_relative_paths_are_refused() {
     assert!(wsl_path("C:data").is_err());
 }
 
+#[cfg(all(windows, feature = "dashboard"))]
+#[test]
+fn admin_command_quotes_windows_paths_for_powershell() {
+    use podbag::dashboard::cli::admin_command;
+    use std::path::Path;
+
+    let path = Path::new(r"C:\Program Files\O'Brien’s $Tools\podbag.exe");
+    assert_eq!(
+        admin_command(path),
+        concat!(
+            "& { $previous = $env:PODBAG_UPGRADE_CLI_ONLY; ",
+            r"try { $env:PODBAG_UPGRADE_CLI_ONLY = '1'; & 'C:\Program Files\O''Brien’’s $Tools\podbag.exe' upgrade } ",
+            "finally { $env:PODBAG_UPGRADE_CLI_ONLY = $previous } }"
+        )
+    );
+}
+
 #[test]
 fn volume_sources_from_windows_become_wsl_paths() {
     assert_eq!(

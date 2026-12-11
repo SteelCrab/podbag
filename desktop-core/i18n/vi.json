@@ -755,7 +755,7 @@
   "update.done": "podbag giờ đã mới nhất.",
   "update.failed": "Cập nhật không thành công.",
   "update.needsAdmin": "Thư mục của podbag cần quyền quản trị. Hãy chạy lệnh này trong terminal:",
-  "update.needsAdminWindows": "Thư mục của podbag cần quyền quản trị. Hãy chạy lệnh này trong terminal quản trị:",
+  "update.needsAdminWindows": "Thư mục của podbag cần quyền quản trị. Hãy chạy lệnh này trong PowerShell với quyền quản trị:",
   "update.openTerminal": "Mở terminal",
   "update.appSelf": "Cập nhật sẽ cài ứng dụng mới cùng podbag đi kèm. Sau đó ứng dụng khởi động lại.",
   "update.appSelfTerminal": "Cập nhật sẽ cài ứng dụng mới cùng podbag đi kèm, và cập nhật podbag mà terminal của bạn dùng. Sau đó ứng dụng khởi động lại.",
