@@ -462,8 +462,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: aarch64, runner: macos-15 }
-          - { arch: x86_64, runner: macos-15-intel }
+          - arch: aarch64
+            runner: macos-15
+            tmux_sha256: 548ea629c0439c44d8fdae413af509aa26e1ede9fc579fd9bdd731ef7d918aa9
+          - arch: x86_64
+            runner: macos-15-intel
+            tmux_sha256: d672f75b75151c27554ba0bd2ed18077db3d4117546381ec38ae5e669b2a2aba
     steps:
       - uses: actions/checkout@v7
       - name: Test the release installer
@@ -471,10 +475,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - name: Install tmux
-        timeout-minutes: 45
+        timeout-minutes: 5
+        working-directory: ${{ runner.temp }}
         env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: command -v tmux >/dev/null || brew install tmux
+          TMUX_SHA256: ${{ matrix.tmux_sha256 }}
+        run: |
+          archive="tmux-3.8a-macos-$(uname -m).tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/tmux/tmux-builds/releases/download/v3.8a/$archive" -o "$archive"
+          printf '%s  %s\n' "$TMUX_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir -p tmux-bin
+          tar -xzf "$archive" -C tmux-bin tmux
+          echo "$PWD/tmux-bin" >> "$GITHUB_PATH"
       - name: Build CLI
         run: cargo build --locked --bin podbag
       - name: CLI and TUI dashboards
