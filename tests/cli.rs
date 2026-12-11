@@ -63,6 +63,29 @@ fn shell_completions_follow_the_public_cli_without_an_engine() {
     assert!(out.stdout.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn images_exits_nonzero_when_its_table_cannot_be_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = Command::new(BIN)
+        .args(["images"])
+        .env("PODBAG_DATA_DIR", tmp.path().join("data"))
+        .env("PODBAG_RUNTIME_DIR", tmp.path().join("run"))
+        .env("PODBAG_CONFIG_DIR", tmp.path().join("config"))
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "podbag images > /dev/full succeeded; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn version_prints_package_version() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
