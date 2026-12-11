@@ -1,0 +1,40 @@
+name: PR contribution feedback
+
+on:
+  workflow_run:
+    workflows: [PR contribution]
+    types: [completed]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+# Allow one writer at a time for updates from the same branch.
+concurrency:
+  group: pr-contribution-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  feedback:
+    name: Update contribution comment
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      (github.event.workflow_run.conclusion == 'success' ||
+      github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # workflow_run uses the default branch. Run only its checker and reporter.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            dev/ci/pr_contribution.py
+            dev/ci/pr_contribution_feedback.py
+          sparse-checkout-cone-mode: false
+      - name: Publish the contribution result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B dev/ci/pr_contribution_feedback.py "$GITHUB_REPOSITORY" "$GITHUB_EVENT_PATH"
