@@ -35,7 +35,7 @@ pub fn ps(all: bool, quiet: bool) -> i32 {
             ]
         })
         .collect();
-    print_table(
+    match print_table(
         &[
             "CONTAINER ID",
             "IMAGE",
@@ -46,8 +46,10 @@ pub fn ps(all: bool, quiet: bool) -> i32 {
             "NAMES",
         ],
         &rows,
-    );
-    0
+    ) {
+        Ok(()) => 0,
+        Err(e) => report(&Error::io("cannot write the table", &e, "check stdout")),
+    }
 }
 
 pub fn inspect(target: &str) -> i32 {
@@ -365,6 +367,9 @@ fn human_duration(secs: u64) -> String {
 }
 
 /// The container tables: cells separated by three spaces.
-pub(crate) fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
-    crate::table::print_table(header, rows, "   ");
+pub(crate) fn print_table<const N: usize>(
+    header: &[&str; N],
+    rows: &[[String; N]],
+) -> std::io::Result<()> {
+    crate::table::print_table(header, rows, "   ")
 }

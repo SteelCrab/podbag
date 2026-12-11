@@ -55,17 +55,18 @@ fn write_line<'a, W: Write, I: Iterator<Item = &'a str>>(
     writeln!(out, "{}", line.trim_end())
 }
 
-/// Print the table on stdout, a row at a time.
+/// Print the table on stdout, a row at a time. A broken pipe ends the
+/// listing quietly; any other write failure is returned to the caller.
 pub(crate) fn print_table<const N: usize>(
     header: &[&str; N],
     rows: &[[String; N]],
     separator: &str,
-) {
+) -> io::Result<()> {
     let stdout = io::stdout();
-    if let Err(err) = write_table(&mut stdout.lock(), header, rows, separator)
-        && err.kind() != io::ErrorKind::BrokenPipe
-    {
-        eprintln!("podbag: cannot write the table: {err}");
+    match write_table(&mut stdout.lock(), header, rows, separator) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
