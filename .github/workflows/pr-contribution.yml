@@ -1,0 +1,34 @@
+name: PR contribution
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: pr-contribution-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guidelines:
+    name: Contribution guidelines
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # On pull_request_target, github.sha belongs to the base branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: dev/ci/pr_contribution.py
+          sparse-checkout-cone-mode: false
+      - name: Check contribution guidelines
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 dev/ci/pr_contribution.py "$GITHUB_REPOSITORY" "$PR_NUMBER"
