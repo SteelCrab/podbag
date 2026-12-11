@@ -2,6 +2,25 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_podbag");
 
+#[test]
+fn run_and_create_report_a_missing_env_file_before_creating_a_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("missing settings.env");
+    for command in ["run", "create"] {
+        let out = Command::new(BIN)
+            .args([command, "--env-file"])
+            .arg(&env_file)
+            .args(["--rootfs", "unavailable-rootfs", "/bin/true"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(125));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot read environment file"), "{stderr}");
+        assert!(stderr.contains(env_file.to_str().unwrap()), "{stderr}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wsl_keepalive_waits_for_its_host_connection() {

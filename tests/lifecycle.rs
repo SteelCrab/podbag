@@ -747,6 +747,44 @@ fn create_then_start_runs_the_container() {
 }
 
 #[test]
+fn run_and_create_apply_env_files_before_explicit_env() {
+    let sb = Sandbox::new();
+    let first_path = sb.tmp.path().join("first config.env");
+    let second_path = sb.tmp.path().join("second config.env");
+    std::fs::write(
+        &first_path,
+        "# test settings\r\n\r\nMODE=dev\r\nVALUE= say hello=world \r\nEMPTY=\r\nORDER=first\r\n",
+    )
+    .unwrap();
+    std::fs::write(&second_path, "MODE=staging\nORDER=second\n").unwrap();
+    let last_file = format!("--env-file={}", second_path.display());
+    let rootfs = rootfs();
+    let script = r#"printf '<%s>\n' "$MODE" "$VALUE" "${EMPTY-unset}" "$ORDER""#;
+    let expected = "<test>\n< say hello=world >\n<>\n<second>";
+
+    let mut options = vec![
+        "--network",
+        "none",
+        "--rootfs",
+        &rootfs,
+        "-e",
+        "MODE=test",
+        "--env-file",
+        first_path.to_str().unwrap(),
+        &last_file,
+        "sh",
+        "-c",
+        script,
+    ];
+    let mut run = vec!["run", "--rm"];
+    run.extend_from_slice(&options);
+    assert_eq!(ok(&podbag(&sb, &run)), expected);
+    options.insert(0, "create");
+    let id = ok(&podbag(&sb, &options));
+    assert_eq!(ok(&podbag(&sb, &["start", "-a", &id])), expected);
+}
+
+#[test]
 fn an_exited_container_starts_again() {
     let sb = Sandbox::new();
     let id = start(
