@@ -1,7 +1,7 @@
 name: PR contribution
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft]
 
@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # On pull_request_target, github.sha belongs to the base branch.
+      # Run the checker from the base branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: dev/ci/pr_contribution.py
           sparse-checkout-cone-mode: false

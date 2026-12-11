@@ -19,6 +19,9 @@ query($owner: String!, $repo: String!, $number: Int!) {
       author { __typename }
       isDraft
       headRefName
+      headRefOid
+      baseRefName
+      state
       bodyHTML
       closingIssuesReferences(first: 100) {
         nodes { number repository { nameWithOwner } }
@@ -113,17 +116,41 @@ def check(pr, repository):
     return problems
 
 
+def assess(pr, repository):
+    if pr["isDraft"]:
+        return [], "Contribution checks start when this draft is marked ready."
+    if (pr["author"] or {}).get("__typename") == "Bot":
+        return [], "Contribution checks apply to human-authored pull requests."
+    return check(pr, repository), None
+
+
+def contribution_report(repository, problems, reason=None):
+    lines = ["## Contribution guidelines", ""]
+    if reason:
+        lines += ["**Skipped**", "", reason]
+    elif problems:
+        lines += ["**Failed**", "", *[f"- {problem}" for problem in problems]]
+    else:
+        lines += ["**Passed**", "", "All contribution requirements are met."]
+    link = f"https://github.com/{repository}/blob/main/CONTRIBUTING.md#pull-requests"
+    lines += ["", f"[Podbag contribution guide]({link})"]
+    return "\n".join(lines) + "\n"
+
+
+def github_api(*args):
+    return json.loads(subprocess.check_output(["gh", "api", *args], text=True))
+
+
 def load_pr(repository, number):
     owner, repo = repository.split("/", 1)
-    result = subprocess.check_output([
-        "gh", "api", "graphql",
+    return github_api(
+        "graphql",
         "-f", f"query={QUERY}",
         "-f", f"owner={owner}",
         "-f", f"repo={repo}",
         "-F", f"number={number}",
         "--jq", ".data.repository.pullRequest",
-    ], text=True)
-    return json.loads(result)
+    )
 
 
 def main(argv=None):
@@ -140,21 +167,8 @@ def main(argv=None):
         print("::error::GitHub did not return the requested pull request.")
         return 1
 
-    problems = []
-    if pr["isDraft"]:
-        message = "Contribution checks start when this draft is marked ready."
-    elif (pr["author"] or {}).get("__typename") == "Bot":
-        message = "Contribution checks apply to human-authored pull requests."
-    else:
-        problems = check(pr, args.repository)
-        message = "Fix the items below." if problems else "All contribution checks passed."
-
-    link = f"https://github.com/{args.repository}/blob/main/CONTRIBUTING.md#pull-requests"
-    lines = ["## Contribution guidelines", "", message]
-    if problems:
-        lines += ["", *[f"- {problem}" for problem in problems]]
-    lines += ["", f"[Podbag contribution guide]({link})"]
-    summary = "\n".join(lines) + "\n"
+    problems, reason = assess(pr, args.repository)
+    summary = contribution_report(args.repository, problems, reason)
     if output := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(output).open("a", encoding="utf-8") as file:
             file.write(summary)

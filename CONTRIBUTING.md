@@ -139,7 +139,7 @@ In the VM: `dev/vm.sh run bash -c 'cargo build && PODBAG=$CARGO_TARGET_DIR/debug
 - Use the branch format `type/issue-number-description`, such as `fix/123-startup-time`.
 - Write short English bullets under `## Summary` and `## Verification`.
 - Embed an English screenshot of the changed UI, command output, or test results under `## Verification`.
-- The **Contribution guidelines** check runs on ready pull requests targeting `main` and lists items to fix.
+- The **Contribution guidelines** check reports pass or fail on ready pull requests targeting `main`. The bot updates one PR comment with the result and any items to fix.
 - One change per pull request, with tests for new behavior.
 - Run `cargo fmt`.
 - Leave no compiler warnings.
