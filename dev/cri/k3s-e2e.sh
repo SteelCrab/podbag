@@ -125,7 +125,7 @@ spec:
 EOF
 
 k -n $ns rollout status deploy/web --timeout=300s
-check "deployment ready" "$(k -n $ns get deploy web)" ' 2/2 '
+k -n $ns wait --for='jsonpath={.status.readyReplicas}=2' deploy/web --timeout=120s
 check "kubectl exec" "$(k -n $ns exec deploy/web -- nginx -v 2>&1)" 'nginx version'
 check "kubectl exec with stdin" "$(echo from-stdin | k -n $ns exec -i deploy/web -- cat)" 'from-stdin'
 k -n $ns wait --for=condition=complete job/once --timeout=180s

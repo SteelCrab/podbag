@@ -470,11 +470,16 @@ jobs:
         run: sh tests/install.sh
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
+      - name: Install tmux
+        timeout-minutes: 45
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: command -v tmux >/dev/null || brew install tmux
+      - name: Build CLI
+        run: cargo build --locked --bin podbag
       - name: CLI and TUI dashboards
         timeout-minutes: 10
         run: |
-          command -v tmux >/dev/null || brew install tmux
-          cargo build --locked --bin podbag
           python3 tests/e2e/cli_dashboard.py target/debug/podbag
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             python3 tests/e2e/tui_dashboard.py target/debug/podbag
