@@ -1530,6 +1530,8 @@ podbag lab install my-module.podbag    # a local module file
 podbag lab remove container-network
 ```
 
+- `--lang` selects the lesson language: the explicit value, then `LANG`, then English.
+
 - The TUI track (`--tui`, course modules only) opens `podbag tui` on the practice engine.
   `:` opens the training shell for CLI steps. `q` ends the session.
 
