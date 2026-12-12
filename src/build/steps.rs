@@ -322,10 +322,25 @@ pub fn apply(
                 for p in p.split_whitespace() {
                     let (port, protocol) = p.split_once('/').unwrap_or((p, "tcp"));
                     let protocol = protocol.to_ascii_lowercase();
-                    if let Some((first, last)) = port.split_once('-')
-                        && let (Ok(first), Ok(last)) = (first.parse::<u16>(), last.parse::<u16>())
-                        && first <= last
-                    {
+                    if let Some((first, last)) = port.split_once('-') {
+                        let endpoint = |value: &str| {
+                            value.parse::<u16>().map_err(|_| {
+                                invalid(
+                                    line,
+                                    format!(
+                                        "invalid EXPOSE port range {p:?}: expected a port from 0 to 65535, got {value:?}"
+                                    ),
+                                )
+                            })
+                        };
+                        let first = endpoint(first)?;
+                        let last = endpoint(last)?;
+                        if first > last {
+                            return Err(invalid(
+                                line,
+                                format!("invalid EXPOSE port range {p:?}: start exceeds end"),
+                            ));
+                        }
                         exposed.extend((first..=last).map(|n| format!("{n}/{protocol}")));
                     } else {
                         exposed.insert(format!("{port}/{protocol}"));
@@ -601,6 +616,31 @@ mod tests {
             actions.push(apply(ins, &mut config, &mut stage, &mut args, df.escape).unwrap());
         }
         (config, stage, args, actions)
+    }
+
+    #[test]
+    fn invalid_expose_ranges_report_the_line_and_leave_ports_unchanged() -> Result<()> {
+        for range in ["8000-abc", "8000-70000", "8002-8000", "abc-8000", "8000-"] {
+            let df = parse(
+                &format!("FROM scratch\nEXPOSE 80 {range}/udp\n"),
+                "Dockerfile",
+            )?;
+            let mut config = ImageConfig::default();
+            config.exposed_ports.push("443/tcp".to_string());
+            let err = apply(
+                &df.stages[0].instructions[0],
+                &mut config,
+                &mut Stage::default(),
+                &mut Args::default(),
+                df.escape,
+            )
+            .expect_err("an invalid range must reject the entire EXPOSE instruction");
+            assert_eq!(err.kind, ErrorKind::InvalidInput);
+            assert!(err.why.contains("line 2:"), "{err}");
+            assert!(err.why.contains(range), "{err}");
+            assert_eq!(config.exposed_ports, ["443/tcp"]);
+        }
+        Ok(())
     }
 
     #[test]
