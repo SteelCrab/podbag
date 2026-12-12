@@ -872,6 +872,29 @@ mod tests {
         b.into_inner().unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn import_expose_range_matches_individual_ports()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let store = open(&tmp);
+        let tar = tar_of(&[("file", b"data")]);
+        let import = |name: &str, change: &str| -> Result<Vec<String>> {
+            let options = ImportOptions {
+                name: Some(name.to_string()),
+                changes: vec![change.to_string()],
+                ..ImportOptions::default()
+            };
+            store.import(&mut &tar[..], options, u64::MAX, &none)?;
+            Ok(store.find(name)?.1.config.exposed_ports)
+        };
+        let range = import("range:latest", "EXPOSE 8000-8002/udp")?;
+        let explicit = import("explicit:latest", "EXPOSE 8000/udp 8001/udp 8002/udp")?;
+        assert_eq!(range, explicit);
+        assert_eq!(range, ["8000/udp", "8001/udp", "8002/udp"]);
+        Ok(())
+    }
+
     /// A transfer that sent a whole tar and then failed must not name an image: the
     /// helper gets its input through the framing that `Image::import` uses.
     #[cfg(unix)]
