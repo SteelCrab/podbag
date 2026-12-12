@@ -755,7 +755,7 @@
   "update.done": "Pinakabago na ngayon ang podbag.",
   "update.failed": "Hindi gumana ang update.",
   "update.needsAdmin": "Kailangan ng folder ng podbag ang karapatan ng administrator. Patakbuhin ito sa terminal:",
-  "update.needsAdminWindows": "Kailangan ng folder ng podbag ang karapatan ng administrator. Patakbuhin ito sa terminal ng administrator:",
+  "update.needsAdminWindows": "Kailangan ng folder ng podbag ang karapatan ng administrator. Patakbuhin ito sa PowerShell bilang administrator:",
   "update.openTerminal": "Buksan ang terminal",
   "update.appSelf": "Ini-install ng Update ang bagong app kasama ang podbag nito. Pagkatapos, magsisimula ulit ang app.",
   "update.appSelfTerminal": "Ini-install ng Update ang bagong app kasama ang podbag nito, at ina-update ang podbag na ginagamit ng terminal mo. Pagkatapos, magsisimula ulit ang app.",

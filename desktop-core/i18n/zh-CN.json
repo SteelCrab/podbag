@@ -755,7 +755,7 @@
   "update.done": "podbag 现在是最新版本。",
   "update.failed": "更新没有成功。",
   "update.needsAdmin": "podbag 的文件夹需要管理员权限。请在终端中运行：",
-  "update.needsAdminWindows": "podbag 的文件夹需要管理员权限。请在管理员终端中运行：",
+  "update.needsAdminWindows": "podbag 的文件夹需要管理员权限。请以管理员身份打开 PowerShell，然后运行以下命令：",
   "update.openTerminal": "打开终端",
   "update.appSelf": "更新会安装新应用及其自带的 podbag，然后重新启动应用。",
   "update.appSelfTerminal": "更新会安装新应用及其自带的 podbag，并更新终端使用的 podbag，然后重新启动应用。",

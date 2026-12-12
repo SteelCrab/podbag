@@ -25,6 +25,47 @@ fn network_and_drive_relative_paths_are_refused() {
     assert!(wsl_path("C:data").is_err());
 }
 
+#[cfg(all(windows, feature = "dashboard"))]
+#[test]
+fn admin_command_quotes_windows_paths_for_powershell() {
+    use podbag::dashboard::cli::admin_command;
+    use std::path::Path;
+
+    let path = Path::new(r"C:\Program Files\O'Brien’s $Tools\podbag.exe");
+    assert_eq!(
+        admin_command(path),
+        concat!(
+            "& { $previous = $env:PODBAG_UPGRADE_CLI_ONLY; ",
+            r"try { $env:PODBAG_UPGRADE_CLI_ONLY = '1'; & 'C:\Program Files\O''Brien’’s $Tools\podbag.exe' upgrade } ",
+            "finally { $env:PODBAG_UPGRADE_CLI_ONLY = $previous } }"
+        )
+    );
+}
+
+#[cfg(all(windows, feature = "dashboard"))]
+#[test]
+fn an_admin_upgrade_preserves_the_requested_version() {
+    use podbag::dashboard::cli::upgrade_to;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("podbag CLI.cmd");
+    std::fs::write(
+        &cli,
+        "@echo off\r\nif not \"%*\"==\"upgrade --yes --version 0.6.0\" exit /b 1\r\nexit /b 77\r\n",
+    )
+    .unwrap();
+
+    let retry = upgrade_to(&cli, Some("0.6.0"));
+
+    assert!(retry.needs_admin, "{retry:?}");
+    assert!(
+        retry
+            .command
+            .unwrap()
+            .contains("upgrade --version '0.6.0' } finally")
+    );
+}
+
 #[test]
 fn volume_sources_from_windows_become_wsl_paths() {
     assert_eq!(

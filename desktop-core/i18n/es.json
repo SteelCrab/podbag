@@ -755,7 +755,7 @@
   "update.done": "podbag ya está al día.",
   "update.failed": "La actualización no funcionó.",
   "update.needsAdmin": "La carpeta de podbag necesita permisos de administrador. Ejecuta esto en una terminal:",
-  "update.needsAdminWindows": "La carpeta de podbag necesita permisos de administrador. Ejecuta esto en una terminal de administrador:",
+  "update.needsAdminWindows": "La carpeta de podbag necesita permisos de administrador. Ejecuta esto en PowerShell como administrador:",
   "update.openTerminal": "Abrir terminal",
   "update.appSelf": "Actualizar instala la nueva app con su podbag. Después, la app se vuelve a abrir.",
   "update.appSelfTerminal": "Actualizar instala la nueva app con su podbag y actualiza el podbag que usa tu terminal. Después, la app se vuelve a abrir.",
