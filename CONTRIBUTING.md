@@ -212,6 +212,14 @@ previous uploads even when Cloudsmith has signed the RPM.
 - `README.md` is the source. `README.<language>.md` files follow it.
 - When you change `README.md`, say so in the pull request, so that the translations can
   follow.
+- Podbag Desktop's UI labels are in `desktop-core/i18n/<language>.json`, one file per
+  language, keyed like the English table.
+- The terminal UI's labels are in `src/bin/podbag/tui/labels.json`. Each key holds one
+  string per language, in this order: `en`, `ko`, `ja`, `zh-CN`, `fil`, `es`, `vi`, `ru`.
+- Keep every placeholder as it is in the English text.
+  `every_language_has_every_key` (`desktop-core/src/strings.rs`) and
+  `every_label_has_eight_languages` (`src/bin/podbag/tui/preferences.rs`) check the keys,
+  the 8 languages and the placeholders.
 - The website's words are in the [podbag-page](https://github.com/SteelCrab/podbag-page)
   repository, in `site/i18n/<language>.json`.
 - The words in the layers-and-files picture are in `dev/docs/storage.py` (`TEXT`).
