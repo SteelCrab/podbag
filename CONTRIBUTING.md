@@ -141,6 +141,10 @@ In the VM: `dev/vm.sh run bash -c 'cargo build && PODBAG=$CARGO_TARGET_DIR/debug
 - Embed an English screenshot of the changed UI, command output, or test results under `## Verification`.
 - The **PR contribution bot** updates one comment on ready pull requests targeting `main`. It lists any items to fix without failing CI. Maintainers can rerun just the bot from Actions with the PR number.
 - One change per pull request, with tests for new behavior.
+- Handle every error explicitly, including in tests. Use `?` to propagate errors or
+  `match` to handle them locally. Never silently discard an error.
+- Use `unwrap()` only when a panic is intentional and the reason is clear from the
+  code or test. Otherwise, handle the failure or propagate it to the caller.
 - Run `cargo fmt`.
 - Leave no compiler warnings.
 - `cargo test` must pass. CI checks Linux, macOS and Windows. On Linux it also runs the
