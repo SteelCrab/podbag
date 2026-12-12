@@ -2945,9 +2945,17 @@ fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> C
     let (pod_id, pod_json) = run_pod(setup, pod);
     let config = counter_config(&setup.image, &setup.dir, extra);
     let ctr = ok(&create(setup, &pod_id, &pod_json, config));
-    ok(&crictl(socket, &["start", &ctr]));
-    log_grows_past(socket, &ctr, 10);
     let started = Instant::now();
+    let start_out = crictl(socket, &["start", &ctr]);
+    if !start_out.status.success() {
+        panic!(
+            "container start failed after {started:?}:\n\
+             stdout: {}\nstderr: {}\n",
+            stdout(start_out),
+            stderr(start_out),
+        );
+    }
+    log_grows_past(socket, &ctr, 10);
     let archive = match checkpoint(setup, &ctr, pod) {
         Ok(a) => a,
         Err(out) => checkpoint_failure(setup, &ctr, started, &out),
@@ -2986,8 +2994,16 @@ fn checkpointed_sleeper(setup: &Setup) -> PathBuf {
         "mounts": [{"container_path": "/data", "host_path": data}]
     });
     let ctr = ok(&create(setup, &pod, &pod_json, config));
-    ok(&crictl(&setup.serve.socket, &["start", &ctr]));
     let started = Instant::now();
+    let start_out = crictl(&setup.serve.socket, &["start", &ctr]);
+    if !start_out.status.success() {
+        panic!(
+            "container start failed after {started:?}:\n\
+             stdout: {}\nstderr: {}\n",
+            stdout(start_out),
+            stderr(start_out),
+        );
+    }
     let archive = match checkpoint(setup, &ctr, "source") {
         Ok(a) => a,
         Err(out) => checkpoint_failure(setup, &ctr, started, &out),
