@@ -181,6 +181,9 @@ pub enum Cmd {
         /// Keep printing new output until the container ends
         #[arg(short, long)]
         follow: bool,
+        /// Start each line with the time the container wrote it
+        #[arg(short, long)]
+        timestamps: bool,
         container: String,
     },
     /// Remove containers

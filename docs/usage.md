@@ -139,6 +139,7 @@ podbag run -d --name api --network app -p 8080:80 nginx:alpine
 podbag exec api ping -c1 db                  # containers find each other by name
 podbag ps -a
 podbag logs -f web
+podbag logs -t web                           # each line after the time it was written
 podbag exec -it web sh
 podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes

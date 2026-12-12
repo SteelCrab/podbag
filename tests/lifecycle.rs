@@ -222,6 +222,40 @@ fn logs_follow_ends_when_the_container_exits() {
     assert!(t.elapsed() < Duration::from_secs(10));
 }
 
+#[test]
+fn logs_timestamps_start_each_line_with_its_time() {
+    let sb = Sandbox::new();
+    let id = start(
+        &sb,
+        &[],
+        &["sh", "-c", "echo a; echo b >&2; sleep 1; echo c"],
+    );
+    // `-f` also prints the line written after the first read, with its time.
+    let out = podbag(&sb, &["logs", "-f", "--timestamps", &id]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let split = |text: String| -> Vec<(String, String)> {
+        text.lines()
+            .map(|l| {
+                let (time, rest) = l.split_once(' ').expect("a time and a space");
+                assert!(
+                    time.len() >= 20 && time.as_bytes()[10] == b'T' && time.ends_with('Z'),
+                    "{time:?} is not an RFC 3339 UTC time"
+                );
+                (time.to_string(), rest.to_string())
+            })
+            .collect()
+    };
+    let out_lines = split(stdout(&out));
+    let texts: Vec<_> = out_lines.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, ["a", "c"]);
+    assert!(out_lines[0].0 < out_lines[1].0, "{out_lines:?}");
+    let err_lines = split(stderr(&out));
+    assert_eq!(err_lines.len(), 1);
+    assert_eq!(err_lines[0].1, "b");
+    // Without the option the text is as the container wrote it.
+    assert_eq!(stdout(&podbag(&sb, &["logs", &id])), "a\nc");
+}
+
 fn exit_code(sb: &Sandbox, c: &str) -> serde_json::Value {
     wait_for_status(sb, c, "exited")["state"]["exit_code"].clone()
 }
