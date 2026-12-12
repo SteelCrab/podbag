@@ -141,6 +141,7 @@ mod tests {
         assert_eq!(up(90), "Up About a minute");
         assert_eq!(up(600), "Up 10 minutes");
         assert_eq!(up(3600), "Up About an hour");
+        assert_eq!(up(90 * 60), "Up 2 hours");
         assert_eq!(up(5 * 3600), "Up 5 hours");
         assert_eq!(up(3 * 86400), "Up 3 days");
         let exited = status_text(
