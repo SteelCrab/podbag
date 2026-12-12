@@ -64,7 +64,7 @@ pub fn inspect(target: &str) -> i32 {
     0
 }
 
-pub fn logs(target: &str, follow: bool) -> i32 {
+pub fn logs(target: &str, follow: bool, timestamps: bool) -> i32 {
     let handle = match ContainerHandle::get(target) {
         Ok(h) => h,
         Err(e) => return report(&e),
@@ -83,17 +83,37 @@ pub fn logs(target: &str, follow: bool) -> i32 {
             Ok(l) => l,
             Err(e) => return report(&e),
         };
-        for line in &lines {
-            let _ = match line.stream {
-                Stream::Stdout => std::io::stdout().write_all(line.log.as_bytes()),
-                Stream::Stderr => std::io::stderr().write_all(line.log.as_bytes()),
-            };
-        }
+        write_log_lines(
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            &lines,
+            timestamps,
+        );
         let _ = std::io::stdout().flush();
         if !running {
             return 0;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Each line to the stream the container wrote it to, after its stored time and a space
+/// when `timestamps` is set. The text keeps its own line ending.
+fn write_log_lines(
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    lines: &[podbag::LogLine],
+    timestamps: bool,
+) {
+    for line in lines {
+        let out: &mut dyn Write = match line.stream {
+            Stream::Stdout => &mut *stdout,
+            Stream::Stderr => &mut *stderr,
+        };
+        if timestamps {
+            let _ = write!(out, "{} ", line.time);
+        }
+        let _ = out.write_all(line.log.as_bytes());
     }
 }
 
@@ -367,4 +387,54 @@ fn human_duration(secs: u64) -> String {
 /// The container tables: cells separated by three spaces.
 pub(crate) fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
     crate::table::print_table(header, rows, "   ");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use podbag::LogLine;
+
+    fn line(stream: Stream, time: &str, log: &str) -> LogLine {
+        LogLine {
+            log: log.into(),
+            stream,
+            time: time.into(),
+        }
+    }
+
+    fn written(lines: &[LogLine], timestamps: bool) -> (String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        write_log_lines(&mut out, &mut err, lines, timestamps);
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn sample() -> Vec<LogLine> {
+        vec![
+            line(Stream::Stdout, "2026-12-11T00:00:00.123456789Z", "ready\n"),
+            line(Stream::Stderr, "2026-12-11T00:00:01.5Z", "warn\r\n"),
+            line(Stream::Stdout, "2026-12-11T00:00:02Z", "no newline"),
+        ]
+    }
+
+    #[test]
+    fn logs_keep_their_text_by_default() {
+        assert_eq!(
+            written(&sample(), false),
+            ("ready\nno newline".into(), "warn\r\n".into())
+        );
+    }
+
+    #[test]
+    fn logs_with_timestamps_start_each_line_with_its_stored_time() {
+        assert_eq!(
+            written(&sample(), true),
+            (
+                "2026-12-11T00:00:00.123456789Z ready\n2026-12-11T00:00:02Z no newline".into(),
+                "2026-12-11T00:00:01.5Z warn\r\n".into()
+            )
+        );
+    }
 }
