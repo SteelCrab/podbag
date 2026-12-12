@@ -19,7 +19,6 @@ query($owner: String!, $repo: String!, $number: Int!) {
       author { __typename }
       isDraft
       headRefName
-      headRefOid
       baseRefName
       state
       bodyHTML

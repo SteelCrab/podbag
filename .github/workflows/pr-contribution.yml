@@ -1,34 +1,42 @@
-name: PR contribution
+name: PR contribution bot
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
     types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open pull request number
+        type: number
+        required: true
 
 permissions:
   contents: read
   issues: read
-  pull-requests: read
+  pull-requests: write
 
 concurrency:
-  group: pr-contribution-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: pr-contribution-comment-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: false
 
 jobs:
-  guidelines:
-    name: Contribution guidelines
+  feedback:
+    name: Update contribution comment
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # Run the checker from the base branch.
+      # This job can write comments. Never check out or run code from the PR.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/main
           persist-credentials: false
-          sparse-checkout: dev/ci/pr_contribution.py
+          sparse-checkout: |
+            dev/ci/pr_contribution.py
+            dev/ci/pr_contribution_feedback.py
           sparse-checkout-cone-mode: false
-      - name: Check contribution guidelines
+      - name: Publish the contribution result
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 dev/ci/pr_contribution.py "$GITHUB_REPOSITORY" "$PR_NUMBER"
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: python3 -B dev/ci/pr_contribution_feedback.py "$GITHUB_REPOSITORY" "$PR_NUMBER"

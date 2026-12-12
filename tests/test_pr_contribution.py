@@ -99,44 +99,18 @@ class ContributionTest(unittest.TestCase):
 
 class ContributionFeedbackTest(unittest.TestCase):
     def setUp(self):
-        self.run = {
-            "event": "pull_request",
-            "path": pr_contribution_feedback.CHECK_WORKFLOW,
-            "conclusion": "success",
-            "pull_requests": [],
-            "head_branch": "fix/123-startup-time",
-            "head_sha": "current-commit",
-            "head_repository": {"id": 18, "owner": {"login": "contributor"}},
-        }
-        self.head = {"ref": self.run["head_branch"], "sha": self.run["head_sha"], "repo": {"id": 18}}
-        self.current_pr = pull_request(state="OPEN", baseRefName="main", headRefOid="current-commit")
+        self.current_pr = pull_request(state="OPEN", baseRefName="main")
 
-    def test_finds_the_fork_pr_even_without_linked_prs_in_the_event(self):
-        base = {"ref": "main"}
-        candidates = [
-            {"number": 8, "base": base, "head": {**self.head, "repo": {"id": 20}}},
-            {"number": 9, "base": base, "head": {**self.head, "sha": "previous-commit"}},
-            {"number": 10, "base": {"ref": "release"}, "head": self.head},
-            {"number": 11, "base": base, "head": self.head},
-        ]
-        with patch.object(pr_contribution_feedback, "github_api", return_value=[candidates]) as api:
-            self.assertEqual(pr_contribution_feedback.find_pr_number(REPO, self.run), 11)
-        self.assertIn("head=contributor:fix/123-startup-time", api.call_args.args)
-
-    def test_ignores_other_workflows_and_outdated_commits(self):
-        with (
-            patch.object(pr_contribution_feedback, "github_api") as api,
-            patch.object(pr_contribution_feedback, "update_comment") as comment,
-        ):
-            other = {**self.run, "path": ".github/workflows/ci.yml"}
-            self.assertIsNone(pr_contribution_feedback.find_pr_number(REPO, other))
-            api.assert_not_called()
-            api.return_value = [[{"number": 11, "base": {"ref": "main"}, "head": self.head}]]
-            newer = {**self.current_pr, "headRefOid": "new-commit"}
-            with patch.object(pr_contribution_feedback, "load_pr", return_value=newer):
-                with redirect_stdout(io.StringIO()):
-                    pr_contribution_feedback.publish(REPO, self.run)
-            comment.assert_not_called()
+    def test_ignores_missing_closed_or_retargeted_prs(self):
+        for pr in (None, {**self.current_pr, "state": "CLOSED"}, {**self.current_pr, "baseRefName": "release"}):
+            with (
+                self.subTest(pr=pr),
+                patch.object(pr_contribution_feedback, "load_pr", return_value=pr),
+                patch.object(pr_contribution_feedback, "update_comment") as comment,
+                redirect_stdout(io.StringIO()),
+            ):
+                pr_contribution_feedback.publish(REPO, 11)
+                comment.assert_not_called()
 
     def test_replaces_failed_verdict_with_pass_in_the_same_comment(self):
         marker = pr_contribution_feedback.COMMENT_MARKER
@@ -150,18 +124,17 @@ class ContributionFeedbackTest(unittest.TestCase):
 
         incomplete = {**self.current_pr, "bodyHTML": SUMMARY + VERIFICATION}
         with (
-            patch.object(pr_contribution_feedback, "find_pr_number", return_value=11),
             patch.object(pr_contribution_feedback, "load_pr", side_effect=[incomplete, self.current_pr, self.current_pr]),
             patch.object(pr_contribution_feedback, "github_api", return_value=[comments]),
             patch.object(pr_contribution_feedback, "write_comment", side_effect=record_write) as write,
         ):
-            pr_contribution_feedback.publish(REPO, {**self.run, "conclusion": "failure"})
+            pr_contribution_feedback.publish(REPO, 11)
             self.assertIn("**Failed**", bot["body"])
             self.assertIn("Embed a screenshot", bot["body"])
-            pr_contribution_feedback.publish(REPO, self.run)
+            pr_contribution_feedback.publish(REPO, 11)
             self.assertIn("**Passed**", bot["body"])
             self.assertNotIn("Embed a screenshot", bot["body"])
-            pr_contribution_feedback.publish(REPO, self.run)
+            pr_contribution_feedback.publish(REPO, 11)
 
         self.assertEqual(len(comments), 2)
         self.assertEqual(write.call_count, 2)
@@ -171,12 +144,11 @@ class ContributionFeedbackTest(unittest.TestCase):
     def test_a_draft_does_not_get_a_new_comment(self):
         draft = {**self.current_pr, "isDraft": True}
         with (
-            patch.object(pr_contribution_feedback, "find_pr_number", return_value=11),
             patch.object(pr_contribution_feedback, "load_pr", return_value=draft),
             patch.object(pr_contribution_feedback, "github_api", return_value=[[]]),
             patch.object(pr_contribution_feedback, "write_comment") as write,
         ):
-            pr_contribution_feedback.publish(REPO, self.run)
+            pr_contribution_feedback.publish(REPO, 11)
         write.assert_not_called()
 
 
