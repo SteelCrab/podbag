@@ -16,6 +16,18 @@ pub struct Reference {
 impl Reference {
     /// Parse an image name the way `docker pull` does.
     pub fn parse(s: &str) -> Result<Reference> {
+        Self::parse_with_path_check(s, is_path_component)
+    }
+
+    /// Docker-format archives may contain tags written before stricter validation.
+    pub(crate) fn parse_archive_tag(s: &str) -> Result<Reference> {
+        Self::parse_with_path_check(s, is_legacy_path_component)
+    }
+
+    fn parse_with_path_check(
+        s: &str,
+        valid_path_component: impl Fn(&str) -> bool,
+    ) -> Result<Reference> {
         let invalid = |why: &str| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -69,7 +81,7 @@ impl Reference {
         } else {
             repository
         };
-        if !repository.split('/').all(is_path_component) {
+        if !repository.split('/').all(valid_path_component) {
             return Err(invalid(
                 "a repository uses lowercase letters, digits and the separators '.', '_', '-' and '/'",
             ));
@@ -176,6 +188,16 @@ fn is_path_component(c: &str) -> bool {
         }
     }
     true
+}
+
+fn is_legacy_path_component(component: &str) -> bool {
+    let alnum = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    component.starts_with(alnum)
+        && component.ends_with(alnum)
+        && component
+            .chars()
+            .all(|ch| alnum(ch) || matches!(ch, '.' | '_' | '-'))
+        && !component.contains("..")
 }
 
 #[cfg(test)]
