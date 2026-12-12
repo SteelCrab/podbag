@@ -42,6 +42,42 @@ fn named_and_anonymous_volumes_stay() {
     assert_eq!(wsl_volume("/cache").unwrap(), "/cache");
 }
 
+#[cfg(feature = "dashboard")]
+#[test]
+fn dashboard_translates_drive_mounts_only_for_podbag_on_windows() -> Result<(), String> {
+    use podbag::client::{Choice, RunSpec, VolumeMount};
+    use podbag::dashboard::run::prepare;
+
+    let mount = |source: &str, target: &str, read_only| VolumeMount {
+        source: source.into(),
+        target: target.into(),
+        read_only,
+    };
+    let form = RunSpec {
+        image: "nginx:alpine".into(),
+        volumes: vec![
+            mount(r"Q:\Test Files\site", "/data", true),
+            mount("p:/logs/", "/logs", false),
+            mount("cache", "/cache", false),
+            mount(r"/srv/a\b", "/srv", false),
+            mount(r"\\server\share", "/share", false),
+        ],
+        ..RunSpec::default()
+    };
+    let original = form.config();
+    let mut expected = original.clone();
+    if cfg!(windows) {
+        let mounts = &mut expected["HostConfig"]["Mounts"];
+        mounts[0]["Source"] = "/mnt/q/Test Files/site".into();
+        mounts[1]["Source"] = "/mnt/p/logs".into();
+    }
+    assert_eq!(prepare(&form, &Choice::Podbag)?.config(), expected);
+    for choice in [Choice::Docker, Choice::Context("remote".into())] {
+        assert_eq!(prepare(&form, &choice)?.config(), original);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_windows_volume_needs_a_target_and_a_drive() {
     assert!(wsl_volume(r"C:\data").is_err());

@@ -342,14 +342,15 @@ pub fn wsl_path(path: &str) -> Result<String, String> {
     Ok(path.replace('\\', "/"))
 }
 
+pub(crate) fn is_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
 /// `-v SOURCE:TARGET[:OPTIONS]` with a Windows source as WSL sees it. Named volumes
 /// (`data:/data`) and paths in the distribution stay as they are.
 pub fn wsl_volume(spec: &str) -> Result<String, String> {
-    let b = spec.as_bytes();
-    let drive = b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/');
+    let drive = is_drive_path(spec);
     // The source ends at the first ':' after the drive's.
     let from = if drive { 2 } else { 0 };
     let Some(end) = spec[from..].find(':').map(|i| i + from) else {
