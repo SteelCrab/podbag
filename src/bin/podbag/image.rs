@@ -1,6 +1,6 @@
 //! `pull`, `images`, `load`, `save`, `rmi` and `system`.
 
-use crate::args::{ConfigCmd, SystemCmd};
+use crate::args::{ConfigCmd, HistoryFormat, SystemCmd};
 use podbag::config::{self, ImageCompression};
 use podbag::image::human_size;
 use podbag::{Error, ErrorKind, Image};
@@ -57,10 +57,27 @@ pub fn import(source: &str, options: podbag::image::ImportOptions) -> i32 {
     }
 }
 
+/// The JSON form of `image history`: the store's rows, in the order it returns them.
+pub fn history_json(history: &[podbag::image::HistoryItem]) -> Result<String, serde_json::Error> {
+    serde_json::to_string(history)
+}
+
 #[cfg(unix)]
-pub fn history(name: &str, no_trunc: bool) -> i32 {
+pub fn history(name: &str, no_trunc: bool, format: HistoryFormat) -> i32 {
     match Image::history(name) {
         Ok(history) => {
+            if format == HistoryFormat::Json {
+                return match history_json(&history) {
+                    Ok(json) => {
+                        println!("{json}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("podbag: cannot encode image history: {e}");
+                        1
+                    }
+                };
+            }
             let rows = history
                 .into_iter()
                 .map(|row| {
@@ -423,4 +440,51 @@ fn short_digest(d: &str) -> String {
 /// The image tables: cells separated by two spaces.
 pub fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
     crate::table::print_table(header, rows, "  ");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use podbag::image::HistoryItem;
+
+    fn row(id: &str, created_by: &str, size: u64) -> HistoryItem {
+        HistoryItem {
+            id: id.to_string(),
+            created: 0,
+            created_by: created_by.to_string(),
+            tags: vec!["local/long:1".to_string()],
+            size,
+            comment: "layer".to_string(),
+        }
+    }
+
+    #[test]
+    fn history_json_keeps_the_store_order() {
+        let rows = vec![
+            row("sha256:newest", "RUN make", 20),
+            row("sha256:oldest", "ADD . /app", 10),
+        ];
+        let parsed: serde_json::Value =
+            serde_json::from_str(&history_json(&rows).unwrap()).unwrap();
+        let ids: Vec<&str> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["Id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["sha256:newest", "sha256:oldest"]);
+    }
+
+    #[test]
+    fn history_json_leaves_long_commands_and_sizes_alone() {
+        let long = "RUN apt-get update && apt-get install -y --no-install-recommends \
+                    build-essential curl git ca-certificates python3 python3-pip";
+        assert!(long.chars().count() > 45);
+        let rows = vec![row("sha256:abcdef0123456789", long, 123_456_789)];
+        let parsed: serde_json::Value =
+            serde_json::from_str(&history_json(&rows).unwrap()).unwrap();
+        assert_eq!(parsed[0]["CreatedBy"], long);
+        assert_eq!(parsed[0]["Size"], 123_456_789);
+        assert_eq!(parsed[0]["Id"], "sha256:abcdef0123456789");
+    }
 }

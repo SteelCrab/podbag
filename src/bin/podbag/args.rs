@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "podbag", version, about)]
@@ -405,6 +405,15 @@ pub enum Cmd {
     },
 }
 
+/// How `image history` prints its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HistoryFormat {
+    /// The aligned table the command has always printed
+    Table,
+    /// One JSON array of the rows, with full IDs and commands
+    Json,
+}
+
 #[derive(Subcommand)]
 pub enum ImageCmd {
     /// Import a root filesystem tar from a file, URL, or stdin (-)
@@ -424,6 +433,9 @@ pub enum ImageCmd {
         /// Print full image IDs and commands
         #[arg(long)]
         no_trunc: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = HistoryFormat::Table)]
+        format: HistoryFormat,
         image: String,
     },
 }
