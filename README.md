@@ -103,7 +103,7 @@ Enable WSL 2 with `wsl --install` in an administrator PowerShell window and rest
 Get-FileHash -Algorithm SHA256 .\podbag-x86_64-windows.exe
 ```
 
-Compare it with the `podbag-x86_64-windows.exe` line in `SHA256SUMS`, then rename the file to `podbag.exe`. [Release downloads](https://github.com/SteelCrab/podbag/releases/latest)
+Compare the `Hash` value with the `podbag-x86_64-windows.exe` line in `SHA256SUMS`, then rename the file to `podbag.exe`. [Release downloads](https://github.com/SteelCrab/podbag/releases/latest)
 
 ```powershell
 .\podbag.exe run --rm alpine echo hello
