@@ -1,3 +1,8 @@
+---
+name: Bug report
+about: A template for reporting bugs
+---
+
 ## Participation
 
 - Everyone is welcome to help build Podbag's container features, including first-time contributors. We encourage you to use AI tools and work together on code, documentation, and tests. Please read [CONTRIBUTING.md](https://github.com/SteelCrab/podbag/blob/main/CONTRIBUTING.md) before you start working on this issue or submit a pull request.
