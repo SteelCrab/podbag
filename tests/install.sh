@@ -12,6 +12,7 @@ export PATH="$work/bin:$PATH"
 
 cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
+if [ -n "${download_marker:-}" ]; then : > "$download_marker"; fi
 while [ "$1" != -o ]; do shift; done
 case "$3" in
   */SHA256SUMS) cp "$fixture/SHA256SUMS" "$2" ;;
@@ -110,6 +111,11 @@ expect_file() {
     exit 1
   fi
 }
+
+fake_cpu=riscv64 download_marker="$work/unsupported-download" \
+  expect_failure 'there is no podbag build for this CPU (riscv64)'
+[ ! -e "$work/unsupported-download" ]
+echo 'PASS  Reject an unsupported CPU before downloading'
 
 expect_file arm64 0 podbag-aarch64-macos
 echo 'PASS  Install the Apple silicon build on Apple silicon'
