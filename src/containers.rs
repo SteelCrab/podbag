@@ -727,16 +727,29 @@ impl ContainerHandle {
         let pid = helper.pid();
         let (result, killed) = dump::run_with_deadline(pid, limit, || helper.wait_done());
         if killed {
+            // Preserve the dump log before cleanup removes the work folder, and
+            // carry its excerpt in the error that reaches the caller.
+            let dump_log = dump::staged_dump_log(&self.id);
             dump::clean_after_timeout(&self.id, &request.location);
-            return Err(Error::new(
-                ErrorKind::Runtime,
-                crate::checkpoint::criu::TOO_SLOW,
+            let why = if dump_log.is_empty() {
                 format!(
                     "container {} was not checkpointed within {} seconds: the checkpoint \
                      was stopped, and the container thawed",
                     self.id,
                     limit.as_secs()
-                ),
+                )
+            } else {
+                format!(
+                    "container {} was not checkpointed within {} seconds: the checkpoint \
+                     was stopped, and the container thawed\nCRIU dump log:\n{dump_log}",
+                    self.id,
+                    limit.as_secs()
+                )
+            };
+            return Err(Error::new(
+                ErrorKind::Runtime,
+                crate::checkpoint::criu::TOO_SLOW,
+                why,
                 "give the checkpoint a longer timeout",
             ));
         }

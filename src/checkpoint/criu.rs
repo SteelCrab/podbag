@@ -83,6 +83,19 @@ pub fn log_errors(log: &str) -> String {
         .join("\n")
 }
 
+/// The part of a CRIU log worth reporting when a dump is stopped for running out of
+/// time: its error lines, or (when CRIU was stopped mid-dump and logged no error)
+/// its last 20 lines, showing where it got to.
+pub fn log_excerpt(log: &str) -> String {
+    let errors = log_errors(log);
+    if !errors.is_empty() {
+        return errors;
+    }
+    let lines: Vec<&str> = log.lines().collect();
+    let start = lines.len().saturating_sub(20);
+    lines[start..].join("\n")
+}
+
 /// How to start `criu swrk`.
 pub struct Spawn<'a> {
     /// Whose child CRIU is: ours, or our parent's (`CLONE_PARENT`, for a restored process
@@ -204,10 +217,18 @@ impl Swrk {
             if !self.answers_in_time()? {
                 // SAFETY: a signal to the CRIU this Swrk started.
                 unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+                // Capture the dump log now: the caller removes the staging
+                // directory (and this log with it) before reporting the failure.
+                let excerpt = log_excerpt(&std::fs::read_to_string(log).unwrap_or_default());
+                let why = if excerpt.is_empty() {
+                    "CRIU did not answer in the time allowed, and was stopped".to_string()
+                } else {
+                    format!("CRIU did not answer in the time allowed, and was stopped:\n{excerpt}")
+                };
                 return Err(Error::new(
                     ErrorKind::Runtime,
                     TOO_SLOW,
-                    "CRIU did not answer in the time allowed, and was stopped",
+                    why,
                     format!("give it a longer timeout, or see {}", log.display()),
                 ));
             }
@@ -448,6 +469,27 @@ mod tests {
         lines[7] = "(00.1) Error (criu/mount.c:1): no mapping for /etc/hosts".to_string();
         let out = log_errors(&lines.join("\n"));
         assert_eq!(out, lines[2..8].join("\n"));
+    }
+
+    #[test]
+    fn log_excerpt_prefers_errors_and_falls_back_to_the_tail() {
+        // No error (CRIU stopped mid-dump): the last lines, at most 20.
+        let log = (1..=30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            log_excerpt(&log),
+            (11..=30)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        // With an error: the error lines, not the tail.
+        let mut lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
+        lines[7] = "Error (criu/mount.c:1): no mapping".to_string();
+        assert!(log_excerpt(&lines.join("\n")).contains("Error (criu/mount.c:1)"));
+        assert_eq!(log_excerpt(""), "");
     }
 
     #[test]

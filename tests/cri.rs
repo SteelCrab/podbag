@@ -2803,6 +2803,53 @@ fn dump_log_of(tar: &[u8]) -> Vec<u8> {
     tar_file(tar, "dump.log")
 }
 
+/// The dump log a failed checkpoint left staged (`<data>/containers/<ctr>/checkpoint.work/dump.log`),
+/// read as root and bounded to its last 20 lines. Best-effort: the server captures the
+/// log into its error before cleanup removes the staging directory, so by the time the
+/// test sees the failure the file is usually already gone and its excerpt in `stderr`
+/// (below) is the preserved copy.
+fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
+    let path = setup
+        .sb
+        .data()
+        .join("containers")
+        .join(ctr)
+        .join("checkpoint.work")
+        .join("dump.log");
+    let out = Command::new("sudo").args(["-n", "cat"]).arg(&path).output();
+    match out {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.is_empty() {
+                "(staged dump.log is empty)".to_string()
+            } else {
+                let start = lines.len().saturating_sub(20);
+                lines[start..].join("\n")
+            }
+        }
+        _ => "(staged dump.log unavailable: removed with the staging directory; \
+              see the dump log excerpt in stderr above)"
+            .to_string(),
+    }
+}
+
+/// Report a failed checkpoint command: how long it took (to tell a failure near the
+/// CRIU, server, or client deadline apart), its exit status, stdout and stderr, and
+/// the CRIU dump log captured on failure. Never returns.
+fn checkpoint_failure(setup: &Setup, ctr: &str, started: Instant, out: &Output) -> ! {
+    let checkpoint_elapsed = started.elapsed();
+    panic!(
+        "checkpoint command failed after {checkpoint_elapsed:?} \
+         (checkpoint_elapsed={checkpoint_elapsed:?}, exit={}):\n\
+         stdout: {}\nstderr: {}\ndump log:\n{}",
+        out.status,
+        stdout(out),
+        stderr(out),
+        staged_dump_log(setup, ctr)
+    )
+}
+
 /// The lines of a container's log (crictl logs).
 fn log_lines(socket: &str, ctr: &str) -> Vec<String> {
     stdout(&crictl(socket, &["logs", ctr]))
@@ -2903,13 +2950,7 @@ fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> C
     let started = Instant::now();
     let archive = match checkpoint(setup, &ctr, pod) {
         Ok(a) => a,
-        Err(out) => {
-            let checkpoint_elapsed = started.elapsed();
-            panic!(
-                "checkpoint command failed (exit={}):\nstdout: {}\nstderr: {}",
-                out.status, stdout(&out), stderr(&out)
-            );
-        }
+        Err(out) => checkpoint_failure(setup, &ctr, started, &out),
     };
     let checkpoint_elapsed = started.elapsed();
     Counter {
@@ -2949,12 +2990,7 @@ fn checkpointed_sleeper(setup: &Setup) -> PathBuf {
     let started = Instant::now();
     let archive = match checkpoint(setup, &ctr, "source") {
         Ok(a) => a,
-        Err(out) => {
-            panic!(
-                "checkpoint command failed (exit={}):\nstdout: {}\nstderr: {}",
-                out.status, stdout(&out), stderr(&out)
-            );
-        }
+        Err(out) => checkpoint_failure(setup, &ctr, started, &out),
     };
     let _checkpoint_elapsed = started.elapsed();
     archive
@@ -3004,7 +3040,8 @@ fn crictl_checkpoints_a_running_container_run() {
     ] {
         assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
     }
-    // The CRIU dump log of the checkpoint, captured for the failure report.
+    // The CRIU dump log of a successful checkpoint. (On failure the log is
+    // captured into the error report instead: see `checkpoint_failure`.)
     let dump_log = dump_log_of(&tar);
     assert!(!dump_log.is_empty(), "the CRIU dump log is empty");
     let config: serde_json::Value = serde_json::from_slice(&tar_file(&tar, "config.dump")).unwrap();
@@ -3263,14 +3300,10 @@ fn crictl_attaches_to_a_restored_terminal() {
     child.kill().unwrap();
     let _ = child.wait();
     drop(term);
+    let started = Instant::now();
     let archive = match checkpoint(&setup, &ctr, "term") {
         Ok(a) => a,
-        Err(out) => {
-            panic!(
-                "checkpoint command failed (exit={}):\nstdout: {}\nstderr: {}",
-                out.status, stdout(&out), stderr(&out)
-            );
-        }
+        Err(out) => checkpoint_failure(&setup, &ctr, started, &out),
     };
 
     let (pod2, pod2_json) = run_pod(&setup, "t2");
