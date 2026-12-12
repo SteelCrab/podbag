@@ -1,6 +1,6 @@
 ---
-name: Bug report
-about: A template for reporting bugs
+name: Issue
+about: Report a problem or propose a change following the contribution guide
 ---
 
 ## Participation
