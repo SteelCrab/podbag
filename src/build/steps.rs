@@ -286,9 +286,11 @@ pub fn apply(
     let x = |stage: &Stage, config: &ImageConfig, w: &str| stage.expand(config, w, escape);
     match &ins.cmd {
         Cmd::Env(pairs) => {
-            for (k, v) in pairs {
-                let k = x(stage, config, k)?;
-                let v = x(stage, config, v)?;
+            let expanded = pairs
+                .iter()
+                .map(|(k, v)| Ok((x(stage, config, k)?, x(stage, config, v)?)))
+                .collect::<Result<Vec<_>>>()?;
+            for (k, v) in expanded {
                 match config.env.iter_mut().find(|(e, _)| *e == k) {
                     Some(slot) => slot.1 = v,
                     None => config.env.push((k, v)),
@@ -604,7 +606,8 @@ mod tests {
     fn env_label_expose_volume_user() {
         let (c, _, _, _) = run(
             &[
-                "ENV A=1 B=$A-x",
+                "ENV A=1",
+                "ENV B=$A-x",
                 "ENV A=2",
                 "LABEL v=\"$B\" k=${A}",
                 "EXPOSE 80 53/UDP",
@@ -624,6 +627,28 @@ mod tests {
         assert_eq!(c.volumes, ["/data", "2"]);
         assert_eq!(c.user.as_deref(), Some("app:2"));
         assert_eq!(c.stop_signal.as_deref(), Some("SIGINT"));
+    }
+
+    #[test]
+    fn env_expands_all_assignments_from_the_start_of_the_instruction() {
+        let (config, _, _, _) = run(
+            &[
+                "ARG FALLBACK=argument",
+                "ENV BASE=old",
+                "ENV BASE=new PREVIOUS=$BASE FROM_ARG=$FALLBACK",
+                "ENV NEXT=$BASE",
+            ],
+            &[],
+        );
+        assert_eq!(
+            config.env,
+            [
+                ("BASE".into(), "new".into()),
+                ("PREVIOUS".into(), "old".into()),
+                ("FROM_ARG".into(), "argument".into()),
+                ("NEXT".into(), "new".into()),
+            ]
+        );
     }
 
     #[test]
