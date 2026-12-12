@@ -97,7 +97,13 @@ For a manual installation, download the binary for your OS and CPU and verify it
 
 ### CLI on Windows (experimental)
 
-Enable WSL 2 with `wsl --install` in an administrator PowerShell window and restart Windows. Download `podbag-x86_64-windows.exe` or `podbag-aarch64-windows.exe` for your CPU. Compare its SHA-256 hash with `SHA256SUMS`, then rename it to `podbag.exe`. [Release downloads](https://github.com/SteelCrab/podbag/releases/latest)
+Enable WSL 2 with `wsl --install` in an administrator PowerShell window and restart Windows. Download `podbag-x86_64-windows.exe` or `podbag-aarch64-windows.exe` for your CPU. For the x86-64 download, PowerShell shows the SHA-256 hash:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\podbag-x86_64-windows.exe
+```
+
+Compare the `Hash` value with the `podbag-x86_64-windows.exe` line in `SHA256SUMS`, then rename the file to `podbag.exe`. [Release downloads](https://github.com/SteelCrab/podbag/releases/latest)
 
 ```powershell
 .\podbag.exe run --rm alpine echo hello
