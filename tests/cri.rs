@@ -28,9 +28,21 @@ impl Drop for Serve {
     }
 }
 
+/// The crictl client timeout: podbag's checkpoint deadline is the request's
+/// timeout (120s by default) plus a 30s margin, so the client must allow at
+/// least 150s.
+const CRICTL_TIMEOUT: &str = "180s";
+
 fn crictl(socket: &str, args: &[&str]) -> Output {
     Command::new("sudo")
-        .args(["-n", "crictl", "--config", "/dev/null", "--timeout", "60s"])
+        .args([
+            "-n",
+            "crictl",
+            "--config",
+            "/dev/null",
+            "--timeout",
+            CRICTL_TIMEOUT,
+        ])
         .arg(format!("--runtime-endpoint=unix://{socket}"))
         .arg(format!("--image-endpoint=unix://{socket}"))
         .args(args)
@@ -2786,6 +2798,11 @@ fn tar_file(tar: &[u8], name: &str) -> Vec<u8> {
     panic!("{name} is not in the archive: {:?}", tar_names(tar));
 }
 
+/// The CRIU dump log of a checkpoint archive (the `dump.log` tar entry).
+fn dump_log_of(tar: &[u8]) -> Vec<u8> {
+    tar_file(tar, "dump.log")
+}
+
 /// The lines of a container's log (crictl logs).
 fn log_lines(socket: &str, ctr: &str) -> Vec<String> {
     stdout(&crictl(socket, &["logs", ctr]))
@@ -2825,10 +2842,14 @@ struct Counter {
     pod_json: PathBuf,
     ctr: String,
     archive: PathBuf,
+    /// How long the checkpoint command took.
+    checkpoint_elapsed: Duration,
 }
 
 // A checkpoint can freeze the shell at any instruction. Publish each whole count
 // before logging it so the archive and a live reader always see a number.
+// The counter's children are short-lived (sleep 0.1), so the checkpoint tests
+// of it also cover short-lived children.
 const COUNTER: &str = "rm /etc/motd; echo kept > /root/note; i=0; while :; do \
     echo $i > /tmp/count.next && mv /tmp/count.next /tmp/count || exit 1; \
     echo $i; i=$((i+1)); sleep 0.1; done";
@@ -2876,13 +2897,26 @@ fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> C
     let ctr = ok(&create(setup, &pod_id, &pod_json, config));
     ok(&crictl(socket, &["start", &ctr]));
     log_grows_past(socket, &ctr, 10);
+    let started = Instant::now();
     let archive = checkpoint(setup, &ctr, pod);
+    let checkpoint_elapsed = started.elapsed();
     Counter {
         pod: pod_id,
         pod_json,
         ctr,
         archive,
+        checkpoint_elapsed,
     }
+}
+
+/// A checkpoint must finish within podbag's deadline: the request's timeout
+/// (120s by default) plus a 30s margin, though the crictl client allows 180s.
+fn assert_checkpoint_fast(c: &Counter) {
+    assert!(
+        c.checkpoint_elapsed < Duration::from_secs(150),
+        "the checkpoint took {:?}, podbag allows 120s plus a 30s margin",
+        c.checkpoint_elapsed
+    );
 }
 
 /// The refusal tests only need a valid archive. A single sleeping process has no
@@ -2918,8 +2952,17 @@ fn crictl_checkpoints_a_running_container() {
     if !ready() || !criu_found() {
         return;
     }
+    crictl_checkpoints_a_running_container_run();
+    crictl_checkpoints_a_running_container_run();
+}
+
+/// The body of [`crictl_checkpoints_a_running_container`], for each repeat: a
+/// running counter checkpointed to an archive, with its live state and
+/// security assertions.
+fn crictl_checkpoints_a_running_container_run() {
     let setup = start();
     let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    assert_checkpoint_fast(&c);
     let socket = setup.serve.socket.clone();
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&c.archive).unwrap().permissions().mode();
@@ -2938,6 +2981,9 @@ fn crictl_checkpoints_a_running_container() {
     ] {
         assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
     }
+    // The CRIU dump log of the checkpoint, captured for the failure report.
+    let dump_log = dump_log_of(&tar);
+    assert!(!dump_log.is_empty(), "the CRIU dump log is empty");
     let config: serde_json::Value = serde_json::from_slice(&tar_file(&tar, "config.dump")).unwrap();
     assert_eq!(config["id"], c.ctr.as_str());
     assert_eq!(config["runtime"], "podbag");
@@ -3258,6 +3304,15 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
     if !ready() || !criu_found() {
         return;
     }
+    crictl_restores_the_security_profiles_of_a_checkpoint_run();
+    crictl_restores_the_security_profiles_of_a_checkpoint_run();
+}
+
+/// The body of [`crictl_restores_the_security_profiles_of_a_checkpoint`], for
+/// each repeat: checkpoints of containers under the default security profiles
+/// and under a Localhost profile, with the restored processes' security
+/// assertions.
+fn crictl_restores_the_security_profiles_of_a_checkpoint_run() {
     let apparmor = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
         .is_ok_and(|v| v.starts_with('Y'));
     if !apparmor {
@@ -3280,6 +3335,7 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
         "confined",
         serde_json::json!({"linux": {"security_context": defaults}}),
     );
+    assert_checkpoint_fast(&confined);
     // Each round tries a mkdir, which the profile denies.
     let probe = "i=0; while :; do if mkdir /tmp/m 2>/dev/null; then echo made; rmdir /tmp/m; \
                  else echo denied; fi; echo $i > /tmp/count; i=$((i+1)); sleep 0.1; done";
@@ -3292,6 +3348,7 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
                 "localhost_ref": deny_mkdir.display().to_string()}}}
         }),
     );
+    assert_checkpoint_fast(&localhost);
     // The new containers ask for no profiles at all.
     let mut unconfined = serde_json::json!({"seccomp": {"profile_type": 1}});
     if apparmor {
