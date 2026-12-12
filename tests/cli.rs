@@ -63,6 +63,35 @@ fn shell_completions_follow_the_public_cli_without_an_engine() {
     assert!(out.stdout.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn images_reports_output_failures_but_allows_closed_pipes() {
+    use std::fs::OpenOptions;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let images = || {
+        let mut command = Command::new(BIN);
+        command
+            .arg("images")
+            .env("PODBAG_DATA_DIR", tmp.path().join("data"))
+            .env("PODBAG_RUNTIME_DIR", tmp.path().join("run"))
+            .env("PODBAG_CONFIG_DIR", tmp.path().join("config"));
+        command
+    };
+
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let out = images().stdout(full).output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{error}");
+    assert!(error.contains("cannot write the table"), "{error}");
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = images().stdout(writer).output().unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+}
+
 #[test]
 fn version_prints_package_version() {
     let out = Command::new(BIN).arg("--version").output().unwrap();

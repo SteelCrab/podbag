@@ -85,8 +85,8 @@ pub fn history(name: &str, no_trunc: bool) -> i32 {
             print_table(
                 &["IMAGE", "CREATED", "CREATED BY", "SIZE", "COMMENT"],
                 &rows,
-            );
-            0
+            )
+            .map_or_else(|e| report(&e), |()| 0)
         }
         Err(e) => report(&e),
     }
@@ -163,8 +163,7 @@ pub fn images() -> i32 {
                 .iter()
                 .map(|i| [i.name.clone(), short_digest(&i.digest), human_size(i.size)])
                 .collect();
-            print_table(&["NAME", "DIGEST", "SIZE"], &rows);
-            0
+            print_table(&["NAME", "DIGEST", "SIZE"], &rows).map_or_else(|e| report(&e), |()| 0)
         }
         Err(e) => report(&e),
     }
@@ -247,8 +246,7 @@ pub fn system(cmd: SystemCmd) -> i32 {
                         "-".to_string(),
                     ],
                 ];
-                print_table(&["TYPE", "COUNT", "SIZE"], &rows);
-                0
+                print_table(&["TYPE", "COUNT", "SIZE"], &rows).map_or_else(|e| report(&e), |()| 0)
             }
             Err(e) => report(&e),
         },
@@ -421,6 +419,6 @@ fn short_digest(d: &str) -> String {
 }
 
 /// The image tables: cells separated by two spaces.
-pub fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
-    crate::table::print_table(header, rows, "  ");
+pub fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) -> podbag::Result<()> {
+    crate::table::print_table(header, rows, "  ")
 }

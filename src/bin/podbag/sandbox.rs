@@ -197,7 +197,7 @@ fn list(json: bool) -> Result<()> {
                 ]
             })
             .collect();
-        crate::container::print_table(&["NAME", "REF", "COMMIT", "STATUS", "IMAGE"], &rows);
+        crate::container::print_table(&["NAME", "REF", "COMMIT", "STATUS", "IMAGE"], &rows)?;
     }
     Ok(())
 }
