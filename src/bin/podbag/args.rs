@@ -97,7 +97,11 @@ pub enum Cmd {
         no_trunc: bool,
     },
     /// List stored images
-    Images,
+    Images {
+        /// Print only the full digest of each image, once per image
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Find programs in an image that cannot run (wrong C library or CPU)
     CheckImage { image: String },
     /// Show information about the podbag engine and its containers and images

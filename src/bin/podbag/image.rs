@@ -4,6 +4,7 @@ use crate::args::{ConfigCmd, SystemCmd};
 use podbag::config::{self, ImageCompression};
 use podbag::image::human_size;
 use podbag::{Error, ErrorKind, Image};
+use std::io::Write;
 
 /// Print an error the CLI way and return its exit code.
 pub fn report(e: &Error) -> i32 {
@@ -156,8 +157,20 @@ pub fn check_image(name: &str) -> i32 {
     i32::from(report.has_problems())
 }
 
-pub fn images() -> i32 {
+pub fn images(quiet: bool) -> i32 {
     match Image::list() {
+        Ok(list) if quiet => {
+            let stdout = std::io::stdout();
+            match write_digests(&mut stdout.lock(), &list) {
+                Ok(()) => 0,
+                // The reader is gone (`podbag images -q | head -1`): nothing more to do.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+                Err(e) => {
+                    eprintln!("podbag: cannot write the image digests: {e}");
+                    1
+                }
+            }
+        }
         Ok(list) => {
             let rows: Vec<[String; 3]> = list
                 .iter()
@@ -167,6 +180,18 @@ pub fn images() -> i32 {
         }
         Err(e) => report(&e),
     }
+}
+
+/// Each image's full manifest digest on a line of its own, once, in list order: names that
+/// tag the same image share its digest.
+fn write_digests(output_stream: &mut impl Write, list: &[Image]) -> std::io::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for image in list {
+        if seen.insert(image.digest.as_str()) {
+            writeln!(output_stream, "{}", image.digest)?;
+        }
+    }
+    output_stream.flush()
 }
 
 pub fn rmi(names: &[String]) -> i32 {
@@ -421,4 +446,55 @@ fn short_digest(d: &str) -> String {
 /// The image tables: cells separated by two spaces.
 pub fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) -> podbag::Result<()> {
     crate::table::print_table(header, rows, "  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(name: &str, digest: &str) -> Image {
+        Image {
+            name: name.into(),
+            digest: digest.into(),
+            size: 1,
+            config: Default::default(),
+        }
+    }
+
+    #[test]
+    fn quiet_images_write_each_digest_once() -> std::io::Result<()> {
+        let a = format!("sha256:{}", "a".repeat(64));
+        let b = format!("sha256:{}", "b".repeat(64));
+        let list = [
+            image("docker.io/library/alpine:latest", &a),
+            image("docker.io/library/alpine:3", &a),
+            image("localhost/app:1", &b),
+        ];
+        let mut output_stream = Vec::new();
+        write_digests(&mut output_stream, &list)?;
+        assert_eq!(output_stream, format!("{a}\n{b}\n").as_bytes());
+
+        let mut empty = Vec::new();
+        write_digests(&mut empty, &[])?;
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_images_return_write_errors() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let result = write_digests(&mut Full, &[image("localhost/app:1", "sha256:a")]);
+        assert!(
+            matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
+            "{result:?}"
+        );
+    }
 }
