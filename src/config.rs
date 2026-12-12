@@ -423,7 +423,17 @@ pub fn parse(text: &str) -> Result<Config> {
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| bad("expected `name = value`".into()))?;
-        let value = value.trim().trim_matches('"');
+        let value = value.trim();
+        let value = if let Some(quoted) = value.strip_prefix('"') {
+            quoted
+                .strip_suffix('"')
+                .ok_or_else(|| bad("unmatched quote in value".into()))?
+        } else {
+            value
+        };
+        if value.contains('"') {
+            return Err(bad("unexpected quote in value".into()));
+        }
         match key.trim() {
             "store_limit" => config.store_limit = parse_size(value).map_err(|e| bad(e.why))?,
             "memory_budget" => {
@@ -625,6 +635,47 @@ mod tests {
         let c = parse("# my settings\n\nstore_limit = \"2GB\"  # cap\n").unwrap();
         assert_eq!(c.store_limit, 2_000_000_000);
         assert_eq!(parse("store_limit = 4096").unwrap().store_limit, 4096);
+    }
+
+    #[test]
+    fn unmatched_config_quotes_are_rejected_without_saving() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = isolated_config(temp.path());
+        let original = "store_limit = \"1GiB\"\n";
+        let created = apply_edit(
+            &dirs,
+            Edit {
+                original: None,
+                text: original.into(),
+            },
+        )
+        .unwrap();
+
+        for malformed in [
+            "# comment\nstore_limit = \"1GiB",
+            "# comment\nstore_limit = 1GiB\"",
+            "# comment\nstore_limit = \"\"1GiB\"\"",
+        ] {
+            let err = parse(malformed).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidInput);
+            assert!(err.why.contains("line 2"), "{}", err.why);
+            assert!(err.why.contains("quote"), "{}", err.why);
+            let err = apply_edit(
+                &dirs,
+                Edit {
+                    original: Some(original.into()),
+                    text: malformed.into(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidInput);
+            assert_eq!(document(&dirs).unwrap(), created);
+        }
+
+        assert_eq!(parse(original).unwrap().store_limit, 1 << 30);
+        assert_eq!(parse("store_limit = 4096").unwrap().store_limit, 4096);
+        assert_eq!(parse("store_limit = 1GiB").unwrap().store_limit, 1 << 30);
+        assert!(parse("default_ipv6_subnet = \"\" # disabled").is_ok());
     }
 
     #[test]
