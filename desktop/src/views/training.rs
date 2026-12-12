@@ -895,7 +895,11 @@ fn read_module(path: &str) -> Result<(String, String), String> {
     if meta.len() > LIMIT {
         return Err(String::new());
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    // Some Windows editors add a UTF-8 BOM; the JSON parser expects plain text.
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1913,6 +1917,29 @@ pub fn toggle(ui: &mut Ui, id: Id, r: Rect, expanded: bool, tip: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_training_module_with_or_without_a_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("podbag-module-bom-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("module.podbag");
+        let file = path.to_str().unwrap();
+        let module = include_str!("../../../labs/container-basics/container-basics.podbag");
+        let results = ["", "\u{feff}", "\u{feff}\u{feff}"].map(|prefix| {
+            std::fs::write(&path, format!("{prefix}{module}")).unwrap();
+            read_module(file).unwrap()
+        });
+        let oversized = format!("\u{feff}{}", " ".repeat(LIMIT as usize));
+        std::fs::write(&path, oversized).unwrap();
+        let rejected = read_module(file).is_err();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].1, "module.podbag");
+        assert!(serde_json::from_str::<Value>(&results[0].0).is_ok());
+        assert!(serde_json::from_str::<Value>(&results[2].0).is_err());
+        assert!(rejected);
+    }
 
     #[test]
     fn live_of_reads_the_course_module() {
