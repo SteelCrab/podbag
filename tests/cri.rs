@@ -2874,7 +2874,7 @@ fn counter_config(
 
 /// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`. A restore trusts only archives of
 /// root's; they are kept in a folder of root's too.
-fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> PathBuf {
+fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> Result<PathBuf, Output> {
     let folder = setup.dir.join("checkpoints");
     let made = Command::new("sudo")
         .args(["-n", "install", "-d", "-m", "0755"])
@@ -2884,8 +2884,11 @@ fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> PathBuf {
     assert!(made.success());
     let archive = folder.join(format!("{name}.tar"));
     let export = format!("--export={}", archive.display());
-    ok(&crictl(&setup.serve.socket, &["checkpoint", &export, ctr]));
-    archive
+    let out = crictl(&setup.serve.socket, &["checkpoint", &export, ctr]);
+    if !out.status.success() {
+        return Err(out);
+    }
+    Ok(archive)
 }
 
 /// A counter (with `extra` settings) in a new pod `pod`, checkpointed while it counts.
@@ -2898,7 +2901,16 @@ fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> C
     ok(&crictl(socket, &["start", &ctr]));
     log_grows_past(socket, &ctr, 10);
     let started = Instant::now();
-    let archive = checkpoint(setup, &ctr, pod);
+    let archive = match checkpoint(setup, &ctr, pod) {
+        Ok(a) => a,
+        Err(out) => {
+            let checkpoint_elapsed = started.elapsed();
+            panic!(
+                "checkpoint command failed (exit={}):\nstdout: {}\nstderr: {}",
+                out.status, stdout(&out), stderr(&out)
+            );
+        }
+    };
     let checkpoint_elapsed = started.elapsed();
     Counter {
         pod: pod_id,
@@ -2934,7 +2946,18 @@ fn checkpointed_sleeper(setup: &Setup) -> PathBuf {
     });
     let ctr = ok(&create(setup, &pod, &pod_json, config));
     ok(&crictl(&setup.serve.socket, &["start", &ctr]));
-    checkpoint(setup, &ctr, "source")
+    let started = Instant::now();
+    let archive = match checkpoint(setup, &ctr, "source") {
+        Ok(a) => a,
+        Err(out) => {
+            panic!(
+                "checkpoint command failed (exit={}):\nstdout: {}\nstderr: {}",
+                out.status, stdout(&out), stderr(&out)
+            );
+        }
+    };
+    let _checkpoint_elapsed = started.elapsed();
+    archive
 }
 
 /// The configuration of a counter restored from `archive`, with these mounts.
@@ -3240,7 +3263,15 @@ fn crictl_attaches_to_a_restored_terminal() {
     child.kill().unwrap();
     let _ = child.wait();
     drop(term);
-    let archive = checkpoint(&setup, &ctr, "term");
+    let archive = match checkpoint(&setup, &ctr, "term") {
+        Ok(a) => a,
+        Err(out) => {
+            panic!(
+                "checkpoint command failed (exit={}):\nstdout: {}\nstderr: {}",
+                out.status, stdout(&out), stderr(&out)
+            );
+        }
+    };
 
     let (pod2, pod2_json) = run_pod(&setup, "t2");
     let restored = ok(&create(
