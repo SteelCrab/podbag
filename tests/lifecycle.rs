@@ -222,38 +222,75 @@ fn logs_follow_ends_when_the_container_exits() {
     assert!(t.elapsed() < Duration::from_secs(10));
 }
 
+/// A stored time, `2026-12-11T00:00:00.123456789Z`, and the text after it.
+fn split_time(line: &str) -> Result<(&str, &str), String> {
+    let (time, text) = line
+        .split_once(' ')
+        .ok_or_else(|| format!("no time in {line:?}"))?;
+    let rfc3339 = time.len() >= 20 && time.as_bytes()[10] == b'T' && time.ends_with('Z');
+    if !rfc3339 {
+        return Err(format!("{time:?} is not an RFC 3339 UTC time"));
+    }
+    Ok((time, text))
+}
+
 #[test]
-fn logs_timestamps_start_each_line_with_its_time() {
+fn logs_timestamps_start_each_line_with_its_time() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read};
     let sb = Sandbox::new();
+    // A line longer than one 16 KiB log record, one on stderr, then a line written only
+    // once `logs -f` has printed what came before.
+    // (The file goes to a tmpfs: the shared root filesystem must not keep it.)
     let id = start(
         &sb,
-        &[],
-        &["sh", "-c", "echo a; echo b >&2; sleep 1; echo c"],
+        &["--tmpfs", "/mnt"],
+        &[
+            "sh",
+            "-c",
+            "head -c 20000 /dev/zero | tr '\\0' x; echo; echo b >&2; \
+             while [ ! -e /mnt/go ]; do sleep 0.05; done; echo c",
+        ],
     );
-    // `-f` also prints the line written after the first read, with its time.
-    let out = podbag(&sb, &["logs", "-f", "--timestamps", &id]);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let split = |text: String| -> Vec<(String, String)> {
-        text.lines()
-            .map(|l| {
-                let (time, rest) = l.split_once(' ').expect("a time and a space");
-                assert!(
-                    time.len() >= 20 && time.as_bytes()[10] == b'T' && time.ends_with('Z'),
-                    "{time:?} is not an RFC 3339 UTC time"
-                );
-                (time.to_string(), rest.to_string())
-            })
-            .collect()
-    };
-    let out_lines = split(stdout(&out));
-    let texts: Vec<_> = out_lines.iter().map(|(_, t)| t.as_str()).collect();
-    assert_eq!(texts, ["a", "c"]);
-    assert!(out_lines[0].0 < out_lines[1].0, "{out_lines:?}");
-    let err_lines = split(stderr(&out));
-    assert_eq!(err_lines.len(), 1);
-    assert_eq!(err_lines[0].1, "b");
+    let mut logs = sb
+        .podbag()
+        .args(["logs", "-f", "--timestamps", &id])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut output_stream = BufReader::new(logs.stdout.take().ok_or("no stdout")?);
+    let mut long_line = String::new();
+    output_stream.read_line(&mut long_line)?;
+    let (first_time, text) = split_time(long_line.trim_end())?;
+    assert_eq!(text, "x".repeat(20000), "one time for the whole line");
+
+    // Output comes before the state says running, and exec needs that state.
+    wait_for_status(&sb, &id, "running");
+    ok(&podbag(&sb, &["exec", &id, "touch", "/mnt/go"]));
+    let mut rest = String::new();
+    output_stream.read_to_string(&mut rest)?;
+    let mut error_text = String::new();
+    logs.stderr
+        .take()
+        .ok_or("no stderr")?
+        .read_to_string(&mut error_text)?;
+    assert_eq!(logs.wait()?.code(), Some(0), "{error_text}");
+    let later: Vec<_> = rest.lines().map(split_time).collect::<Result<_, _>>()?;
+    assert_eq!(later.len(), 1, "{rest:?}");
+    assert_eq!(later[0].1, "c");
+    assert!(first_time < later[0].0, "{first_time} then {}", later[0].0);
+    let errors: Vec<_> = error_text
+        .lines()
+        .map(split_time)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(errors.len(), 1, "{error_text:?}");
+    assert_eq!(errors[0].1, "b");
+
     // Without the option the text is as the container wrote it.
-    assert_eq!(stdout(&podbag(&sb, &["logs", &id])), "a\nc");
+    assert_eq!(
+        stdout(&podbag(&sb, &["logs", &id])),
+        format!("{}\nc", "x".repeat(20000))
+    );
+    Ok(())
 }
 
 fn exit_code(sb: &Sandbox, c: &str) -> serde_json::Value {
