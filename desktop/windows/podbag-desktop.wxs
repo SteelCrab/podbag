@@ -141,12 +141,12 @@
              AllowAdvertise="no"
              AllowAbsent="no"
              Display="expand">
+      <ComponentRef Id="Path" />
       <ComponentRef Id="RegistryEntries" />
       <ComponentRef Id="Engine" />
       <ComponentRef Id="Kind" />
       <ComponentRef Id="KindLicense" />
       <Feature Id="ShortcutsFeature" Title="Shortcuts" Level="1">
-        <ComponentRef Id="Path" />
         <ComponentRef Id="CMP_UninstallShortcut" />
         <ComponentRef Id="ApplicationShortcut" />
         <ComponentRef Id="ApplicationShortcutDesktop" />
