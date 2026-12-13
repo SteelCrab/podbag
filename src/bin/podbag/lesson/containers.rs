@@ -199,7 +199,7 @@ pub fn scoped(root: &Path, cmd: Cmd) -> io::Result<i32> {
             }
             false
         }
-        Cmd::Ps { all, quiet } => all && !quiet,
+        Cmd::Ps { all, quiet, .. } => all && !quiet,
         _ => {
             return Err(io::Error::other(
                 "Use the commands shown in the container lab, or type exit.",

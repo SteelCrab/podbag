@@ -8,11 +8,16 @@ use podbag::{
 use std::io::Write;
 use std::time::Duration;
 
-pub fn ps(all: bool, quiet: bool) -> i32 {
-    let list = match ContainerHandle::list(all) {
+pub fn ps(all: bool, quiet: bool, last: Option<usize>) -> i32 {
+    // `--last N` includes stopped containers, so that a short-lived job is still found.
+    let mut list = match ContainerHandle::list(all || last.is_some()) {
         Ok(l) => l,
         Err(e) => return report(&e),
     };
+    // The list is already newest first.
+    if let Some(n) = last {
+        list.truncate(n);
+    }
     if quiet {
         list.iter().for_each(|c| println!("{}", &c.id[..12]));
         return 0;

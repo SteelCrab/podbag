@@ -385,3 +385,77 @@ fn system_network_settings_enforces_an_optional_revision() {
     assert!(run(&["--set", &prefs.to_string()]).status.success());
     assert_eq!(read()["preferences"], prefs);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ps_last_selects_the_newest_containers_stopped_ones_included() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    // Three stopped containers with distinct creation times; `c` is the newest.
+    for (ch, created) in [('a', 100u64), ('b', 200), ('c', 300)] {
+        let id = ch.to_string().repeat(64);
+        let dir = data.join("containers").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = serde_json::json!({
+            "id": id,
+            "rootfs": {"Dir": {"path": "/"}},
+            "command": ["true"],
+            "env": [],
+            "hostname": "host",
+            "name": format!("job-{ch}"),
+        });
+        let state = serde_json::json!({
+            "status": "exited",
+            "pid": null,
+            "shim_pid": null,
+            "exit_code": 0,
+            "created": created,
+            "started": created,
+            "finished": created,
+        });
+        std::fs::write(dir.join("config.json"), spec.to_string()).unwrap();
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    }
+
+    let ps = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("ps")
+            .args(args)
+            .env("PODBAG_DATA_DIR", &data)
+            .env("PODBAG_RUNTIME_DIR", tmp.path().join("run"))
+            .env("PODBAG_CONFIG_DIR", tmp.path().join("config"))
+            .output()
+            .unwrap()
+    };
+    let ids = |args: &[&str]| -> Vec<String> {
+        let out = ps(args);
+        assert!(
+            out.status.success(),
+            "ps {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    };
+    let short = |ch: char| ch.to_string().repeat(12);
+
+    // Ordinary ps on the same fixture: every container is stopped, so none is listed
+    // without -a; with -a they come newest first.
+    assert!(ids(&["-q"]).is_empty());
+    assert_eq!(ids(&["-a", "-q"]), [short('c'), short('b'), short('a')]);
+
+    assert_eq!(ids(&["--last", "2", "-q"]), [short('c'), short('b')]);
+    assert_eq!(
+        ids(&["--last", "10", "-q"]),
+        [short('c'), short('b'), short('a')],
+        "N larger than the store lists every container"
+    );
+    assert!(ids(&["--last", "0", "-q"]).is_empty());
+
+    let table = String::from_utf8(ps(&["--last", "1"]).stdout).unwrap();
+    assert!(table.contains(&short('c')), "{table}");
+    assert!(!table.contains(&short('b')), "{table}");
+}

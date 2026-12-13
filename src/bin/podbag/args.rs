@@ -173,6 +173,9 @@ pub enum Cmd {
         /// Show only IDs
         #[arg(short, long)]
         quiet: bool,
+        /// Show only the N most recently created containers, stopped ones included
+        #[arg(long, value_name = "N")]
+        last: Option<usize>,
     },
     /// Show a container's details as JSON
     Inspect { container: String },
