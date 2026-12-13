@@ -532,6 +532,10 @@ pub enum VolumeCmd {
         /// Show only names
         #[arg(short, long)]
         quiet: bool,
+        /// Show only volumes with a label: label=KEY, or label=KEY=VALUE for an exact
+        /// value (may be repeated; every filter must match)
+        #[arg(long = "filter", value_name = "label=KEY[=VALUE]")]
+        filters: Vec<String>,
     },
     /// Remove volumes that no container uses
     Rm {
