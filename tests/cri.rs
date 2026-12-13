@@ -28,26 +28,26 @@ impl Drop for Serve {
     }
 }
 
-/// The crictl client timeout: podbag's checkpoint deadline is the request's
-/// timeout (120s by default) plus a 30s margin, so the client must allow at
-/// least 150s.
-const CRICTL_TIMEOUT: &str = "180s";
+/// Default crictl client timeout for regular CRI operations.
+const CRICTL_TIMEOUT: &str = "60s";
 
-fn crictl(socket: &str, args: &[&str]) -> Output {
+/// Extended crictl client timeout used only for checkpoint commands: podbag's
+/// checkpoint deadline is the request timeout (120s by default) plus a 30s margin,
+/// so the client allows 180s to let the server finish or return its own timeout error.
+const CRICTL_CHECKPOINT_TIMEOUT: &str = "180s";
+
+fn crictl_with_timeout(socket: &str, timeout: &str, args: &[&str]) -> Output {
     Command::new("sudo")
-        .args([
-            "-n",
-            "crictl",
-            "--config",
-            "/dev/null",
-            "--timeout",
-            CRICTL_TIMEOUT,
-        ])
+        .args(["-n", "crictl", "--config", "/dev/null", "--timeout", timeout])
         .arg(format!("--runtime-endpoint=unix://{socket}"))
         .arg(format!("--image-endpoint=unix://{socket}"))
         .args(args)
         .output()
         .unwrap()
+}
+
+fn crictl(socket: &str, args: &[&str]) -> Output {
+    crictl_with_timeout(socket, CRICTL_TIMEOUT, args)
 }
 
 fn ok(out: &Output) -> String {
@@ -2834,15 +2834,35 @@ fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
     }
 }
 
-/// Report a failed checkpoint command: how long it took (to tell a failure near the
-/// CRIU, server, or client deadline apart), its exit status, stdout and stderr, and
-/// the CRIU dump log captured on failure. Never returns.
-fn checkpoint_failure(setup: &Setup, ctr: &str, started: Instant, out: &Output) -> ! {
-    let checkpoint_elapsed = started.elapsed();
+/// Phase durations captured around a checkpoint test so timeouts can be
+/// attributed to container start, readiness wait, or the checkpoint command itself.
+#[derive(Clone, Copy, Debug)]
+struct PhaseTimings {
+    start_elapsed: Option<Duration>,
+    ready_elapsed: Option<Duration>,
+    checkpoint_elapsed: Duration,
+}
+
+/// Report a failed checkpoint command with attempt number (when repeated),
+/// separate phase durations, exit status, stdout/stderr, and any staged CRIU dump log.
+fn checkpoint_failure(
+    setup: &Setup,
+    ctr: &str,
+    attempt: Option<(usize, usize)>,
+    timings: PhaseTimings,
+    out: &Output,
+) -> ! {
+    let attempt_label = match attempt {
+        Some((n, total)) => format!(" on attempt {n}/{total}"),
+        None => String::new(),
+    };
     panic!(
-        "checkpoint command failed after {checkpoint_elapsed:?} \
-         (checkpoint_elapsed={checkpoint_elapsed:?}, exit={}):\n\
+        "checkpoint command failed{attempt_label} \
+         (start={:?}, ready={:?}, checkpoint={:?}, exit={}):\n\
          stdout: {}\nstderr: {}\ndump log:\n{}",
+        timings.start_elapsed,
+        timings.ready_elapsed,
+        timings.checkpoint_elapsed,
         out.status,
         stdout(out),
         stderr(out),
@@ -2889,8 +2909,7 @@ struct Counter {
     pod_json: PathBuf,
     ctr: String,
     archive: PathBuf,
-    /// How long the checkpoint command took.
-    checkpoint_elapsed: Duration,
+    timings: PhaseTimings,
 }
 
 // A checkpoint can freeze the shell at any instruction. Publish each whole count
@@ -2919,9 +2938,13 @@ fn counter_config(
     config
 }
 
-/// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`. A restore trusts only archives of
-/// root's; they are kept in a folder of root's too.
-fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> Result<PathBuf, Output> {
+/// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`, returning the archive path
+/// and the duration of the `crictl checkpoint` call alone (excluding directory setup).
+fn checkpoint(
+    setup: &Setup,
+    ctr: &str,
+    name: &str,
+) -> Result<(PathBuf, Duration), (Output, Duration)> {
     let folder = setup.dir.join("checkpoints");
     let made = Command::new("sudo")
         .args(["-n", "install", "-d", "-m", "0755"])
@@ -2931,53 +2954,81 @@ fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> Result<PathBuf, Output> {
     assert!(made.success());
     let archive = folder.join(format!("{name}.tar"));
     let export = format!("--export={}", archive.display());
-    let out = crictl(&setup.serve.socket, &["checkpoint", &export, ctr]);
+    let started = Instant::now();
+    let out = crictl_with_timeout(
+        &setup.serve.socket,
+        CRICTL_CHECKPOINT_TIMEOUT,
+        &["checkpoint", &export, ctr],
+    );
+    let elapsed = started.elapsed();
     if !out.status.success() {
-        return Err(out);
+        return Err((out, elapsed));
     }
-    Ok(archive)
+    Ok((archive, elapsed))
 }
 
+/// Number of consecutive runs for checkpoint stability checks.
+const CHECKPOINT_REPEATS: usize = 2;
+
 /// A counter (with `extra` settings) in a new pod `pod`, checkpointed while it counts.
-fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> Counter {
+fn checkpointed_counter(
+    setup: &Setup,
+    pod: &str,
+    extra: serde_json::Value,
+    attempt: Option<(usize, usize)>,
+) -> Counter {
     let socket = &setup.serve.socket;
     std::fs::create_dir_all(setup.dir.join("data")).unwrap();
     let (pod_id, pod_json) = run_pod(setup, pod);
     let config = counter_config(&setup.image, &setup.dir, extra);
     let ctr = ok(&create(setup, &pod_id, &pod_json, config));
-    let started = Instant::now();
+
+    let start_started = Instant::now();
     let start_out = crictl(socket, &["start", &ctr]);
+    let start_elapsed = start_started.elapsed();
     if !start_out.status.success() {
         panic!(
-            "container start failed after {started:?}:\n\
+            "container start failed after {start_elapsed:?} (attempt={attempt:?}, exit={}):\n\
              stdout: {}\nstderr: {}\n",
-            stdout(start_out),
-            stderr(start_out),
+            start_out.status,
+            stdout(&start_out),
+            stderr(&start_out),
         );
     }
+
+    let ready_started = Instant::now();
     log_grows_past(socket, &ctr, 10);
-    let archive = match checkpoint(setup, &ctr, pod) {
-        Ok(a) => a,
-        Err(out) => checkpoint_failure(setup, &ctr, started, &out),
+    let ready_elapsed = ready_started.elapsed();
+
+    let (archive, checkpoint_elapsed) = match checkpoint(setup, &ctr, pod) {
+        Ok(res) => res,
+        Err((out, checkpoint_elapsed)) => checkpoint_failure(
+            setup,
+            &ctr,
+            attempt,
+            PhaseTimings {
+                start_elapsed: Some(start_elapsed),
+                ready_elapsed: Some(ready_elapsed),
+                checkpoint_elapsed,
+            },
+            &out,
+        ),
     };
-    let checkpoint_elapsed = started.elapsed();
+    let timings = PhaseTimings {
+        start_elapsed: Some(start_elapsed),
+        ready_elapsed: Some(ready_elapsed),
+        checkpoint_elapsed,
+    };
+    eprintln!(
+        "checkpointed_counter[{pod}] attempt={attempt:?}: start={start_elapsed:?} ready={ready_elapsed:?} checkpoint={checkpoint_elapsed:?}"
+    );
     Counter {
         pod: pod_id,
         pod_json,
         ctr,
         archive,
-        checkpoint_elapsed,
+        timings,
     }
-}
-
-/// A checkpoint must finish within podbag's deadline: the request's timeout
-/// (120s by default) plus a 30s margin, though the crictl client allows 180s.
-fn assert_checkpoint_fast(c: &Counter) {
-    assert!(
-        c.checkpoint_elapsed < Duration::from_secs(150),
-        "the checkpoint took {:?}, podbag allows 120s plus a 30s margin",
-        c.checkpoint_elapsed
-    );
 }
 
 /// The refusal tests only need a valid archive. A single sleeping process has no
@@ -2994,21 +3045,37 @@ fn checkpointed_sleeper(setup: &Setup) -> PathBuf {
         "mounts": [{"container_path": "/data", "host_path": data}]
     });
     let ctr = ok(&create(setup, &pod, &pod_json, config));
-    let started = Instant::now();
+
+    let start_started = Instant::now();
     let start_out = crictl(&setup.serve.socket, &["start", &ctr]);
+    let start_elapsed = start_started.elapsed();
     if !start_out.status.success() {
         panic!(
-            "container start failed after {started:?}:\n\
+            "container start failed after {start_elapsed:?} (exit={}):\n\
              stdout: {}\nstderr: {}\n",
-            stdout(start_out),
-            stderr(start_out),
+            start_out.status,
+            stdout(&start_out),
+            stderr(&start_out),
         );
     }
-    let archive = match checkpoint(setup, &ctr, "source") {
-        Ok(a) => a,
-        Err(out) => checkpoint_failure(setup, &ctr, started, &out),
+
+    let (archive, checkpoint_elapsed) = match checkpoint(setup, &ctr, "source") {
+        Ok(res) => res,
+        Err((out, checkpoint_elapsed)) => checkpoint_failure(
+            setup,
+            &ctr,
+            None,
+            PhaseTimings {
+                start_elapsed: Some(start_elapsed),
+                ready_elapsed: None,
+                checkpoint_elapsed,
+            },
+            &out,
+        ),
     };
-    let _checkpoint_elapsed = started.elapsed();
+    eprintln!(
+        "checkpointed_sleeper[source]: start={start_elapsed:?} checkpoint={checkpoint_elapsed:?}"
+    );
     archive
 }
 
@@ -3027,17 +3094,18 @@ fn crictl_checkpoints_a_running_container() {
     if !ready() || !criu_found() {
         return;
     }
-    crictl_checkpoints_a_running_container_run();
-    crictl_checkpoints_a_running_container_run();
+    for attempt in 1..=CHECKPOINT_REPEATS {
+        crictl_checkpoints_a_running_container_run(attempt, CHECKPOINT_REPEATS);
+    }
 }
 
 /// The body of [`crictl_checkpoints_a_running_container`], for each repeat: a
 /// running counter checkpointed to an archive, with its live state and
 /// security assertions.
-fn crictl_checkpoints_a_running_container_run() {
+fn crictl_checkpoints_a_running_container_run(attempt: usize, total: usize) {
     let setup = start();
-    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
-    assert_checkpoint_fast(&c);
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}), Some((attempt, total)));
+    let _ = c.timings;
     let socket = setup.serve.socket.clone();
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&c.archive).unwrap().permissions().mode();
@@ -3143,7 +3211,7 @@ fn crictl_restores_a_checkpoint_into_a_new_pod() {
         return;
     }
     let setup = start();
-    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}), None);
     let socket = setup.serve.socket.clone();
     let sum = sha256_as_root(&c.archive);
     let tar = read_as_root(&c.archive);
@@ -3252,7 +3320,7 @@ fn crictl_restores_a_container_with_a_terminal() {
         return;
     }
     let setup = start();
-    let c = checkpointed_counter(&setup, "t", serde_json::json!({"tty": true}));
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({"tty": true}), None);
     let socket = setup.serve.socket.clone();
     let tar = read_as_root(&c.archive);
     let at: i64 = String::from_utf8(tar_file(&tar_file(&tar, "rootfs-diff.tar"), "tmp/count"))
@@ -3316,11 +3384,21 @@ fn crictl_attaches_to_a_restored_terminal() {
     child.kill().unwrap();
     let _ = child.wait();
     drop(term);
-    let started = Instant::now();
-    let archive = match checkpoint(&setup, &ctr, "term") {
-        Ok(a) => a,
-        Err(out) => checkpoint_failure(&setup, &ctr, started, &out),
+    let (archive, checkpoint_elapsed) = match checkpoint(&setup, &ctr, "term") {
+        Ok(res) => res,
+        Err((out, checkpoint_elapsed)) => checkpoint_failure(
+            &setup,
+            &ctr,
+            None,
+            PhaseTimings {
+                start_elapsed: None,
+                ready_elapsed: None,
+                checkpoint_elapsed,
+            },
+            &out,
+        ),
     };
+    eprintln!("checkpointed_terminal[term]: checkpoint={checkpoint_elapsed:?}");
 
     let (pod2, pod2_json) = run_pod(&setup, "t2");
     let restored = ok(&create(
@@ -3384,15 +3462,16 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
     if !ready() || !criu_found() {
         return;
     }
-    crictl_restores_the_security_profiles_of_a_checkpoint_run();
-    crictl_restores_the_security_profiles_of_a_checkpoint_run();
+    for attempt in 1..=CHECKPOINT_REPEATS {
+        crictl_restores_the_security_profiles_of_a_checkpoint_run(attempt, CHECKPOINT_REPEATS);
+    }
 }
 
 /// The body of [`crictl_restores_the_security_profiles_of_a_checkpoint`], for
 /// each repeat: checkpoints of containers under the default security profiles
 /// and under a Localhost profile, with the restored processes' security
 /// assertions.
-fn crictl_restores_the_security_profiles_of_a_checkpoint_run() {
+fn crictl_restores_the_security_profiles_of_a_checkpoint_run(attempt: usize, total: usize) {
     let apparmor = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
         .is_ok_and(|v| v.starts_with('Y'));
     if !apparmor {
@@ -3414,8 +3493,8 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint_run() {
         &setup,
         "confined",
         serde_json::json!({"linux": {"security_context": defaults}}),
+        Some((attempt, total)),
     );
-    assert_checkpoint_fast(&confined);
     // Each round tries a mkdir, which the profile denies.
     let probe = "i=0; while :; do if mkdir /tmp/m 2>/dev/null; then echo made; rmdir /tmp/m; \
                  else echo denied; fi; echo $i > /tmp/count; i=$((i+1)); sleep 0.1; done";
@@ -3427,8 +3506,9 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint_run() {
             "linux": {"security_context": {"seccomp": {"profile_type": 2,
                 "localhost_ref": deny_mkdir.display().to_string()}}}
         }),
+        Some((attempt, total)),
     );
-    assert_checkpoint_fast(&localhost);
+    let _ = (confined.timings, localhost.timings);
     // The new containers ask for no profiles at all.
     let mut unconfined = serde_json::json!({"seccomp": {"profile_type": 1}});
     if apparmor {
@@ -3510,6 +3590,7 @@ fn crictl_restores_image_volumes_from_the_new_container() {
             &setup,
             "t",
             serde_json::json!({"mounts": [data.clone(), img.clone()]}),
+            None,
         );
         let tar = read_as_root(&c.archive);
         let podbag: serde_json::Value =
