@@ -159,6 +159,7 @@ fn is_path_component(c: &str) -> bool {
         && c.chars()
             .all(|ch| alnum(ch) || matches!(ch, '.' | '_' | '-'))
         && !c.contains("..")
+        && !c.contains("___")
 }
 
 #[cfg(test)]
@@ -230,6 +231,17 @@ mod tests {
             let e = Reference::parse(bad).unwrap_err();
             assert_eq!(e.kind, ErrorKind::InvalidInput, "{bad:?}");
             assert_eq!(e.what, format!("invalid image name {bad:?}"));
+        }
+    }
+
+    #[test]
+    fn separators_allow_at_most_two_underscores() {
+        for good in ["qa_one", "qa__one", "qa.one", "qa-one"] {
+            assert!(Reference::parse(good).is_ok(), "{good}");
+        }
+        for bad in ["qa___one", "qa____one"] {
+            let e = Reference::parse(bad).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::InvalidInput, "{bad}");
         }
     }
 
