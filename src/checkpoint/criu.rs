@@ -100,35 +100,16 @@ pub fn log_errors(log: &str) -> String {
 /// time: its error lines, or (when CRIU was stopped mid-dump and logged no error)
 /// its last 20 lines, showing where it got to.
 pub fn log_excerpt(log: &str) -> String {
-    let mut context = std::collections::VecDeque::with_capacity(6);
-    let mut errors = Vec::with_capacity(20);
+    let errors = log_errors(log);
+    if !errors.is_empty() {
+        return errors;
+    }
     let mut tail = std::collections::VecDeque::with_capacity(20);
     for line in log.lines() {
         if tail.len() == 20 {
             tail.pop_front();
         }
         tail.push_back(line);
-        if errors.len() < 20 {
-            if line.contains("Error") {
-                while let Some(prev) = context.pop_front() {
-                    if errors.len() == 20 {
-                        break;
-                    }
-                    errors.push(prev);
-                }
-                if errors.len() < 20 {
-                    errors.push(line);
-                }
-            } else {
-                if context.len() == 5 {
-                    context.pop_front();
-                }
-                context.push_back(line);
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return errors.join("\n");
     }
     tail.into_iter().collect::<Vec<_>>().join("\n")
 }
@@ -141,15 +122,33 @@ pub fn read_log_excerpt(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let truncated = len > MAX_LOG_EXCERPT_BYTES;
-    if truncated {
-        file.seek(SeekFrom::End(-(MAX_LOG_EXCERPT_BYTES as i64)))?;
-    }
-    let mut buf = Vec::with_capacity(len.min(MAX_LOG_EXCERPT_BYTES) as usize);
-    file.take(MAX_LOG_EXCERPT_BYTES).read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf);
-    let slice = if truncated {
-        // Drop the partial first line when seeking into the middle of a large log.
-        text.split_once('\n').map_or(text.as_ref(), |(_, rest)| rest)
+    let mut starts_mid_line = false;
+    let window_bytes: Vec<u8> = if truncated {
+        // Seek one byte earlier than the tail window so we know whether the window
+        // begins at a line boundary (preceded by `\n`) or in the middle of a line.
+        let seek_back = MAX_LOG_EXCERPT_BYTES + 1;
+        file.seek(SeekFrom::End(-(seek_back as i64)))?;
+        let mut buf = Vec::with_capacity(seek_back as usize);
+        file.take(seek_back).read_to_end(&mut buf)?;
+        if let Some((&prev, rest)) = buf.split_first() {
+            starts_mid_line = prev != b'\n';
+            rest.to_vec()
+        } else {
+            buf
+        }
+    } else {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.take(MAX_LOG_EXCERPT_BYTES).read_to_end(&mut buf)?;
+        buf
+    };
+    let text = String::from_utf8_lossy(&window_bytes);
+    let slice = if starts_mid_line {
+        // Drop the partial first line unless doing so would leave nothing in a
+        // nonempty tail window (for example a single line longer than the window).
+        match text.split_once('\n') {
+            Some((_, rest)) if !rest.is_empty() => rest,
+            _ => text.as_ref(),
+        }
     } else {
         text.as_ref()
     };
@@ -560,28 +559,124 @@ mod tests {
 
     #[test]
     fn read_log_excerpt_bounds_large_files_and_distinguishes_empty_from_missing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
         let missing = tmp.path().join("missing.log");
-        assert!(read_log_excerpt(&missing).is_err());
+        match read_log_excerpt(&missing) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            other => panic!("expected NotFound for missing log, got {other:?}"),
+        }
 
         let empty = tmp.path().join("empty.log");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(read_log_excerpt(&empty).unwrap(), "");
+        if let Err(err) = std::fs::write(&empty, b"") {
+            panic!("failed to write empty log: {err}");
+        }
+        match read_log_excerpt(&empty) {
+            Ok(excerpt) => assert_eq!(excerpt, ""),
+            Err(err) => panic!("expected Ok empty excerpt, got {err}"),
+        }
 
         // Write > 2x MAX_LOG_EXCERPT_BYTES so the reader seeks to the tail and
         // never loads the whole file into memory.
         let big = tmp.path().join("big.log");
         let mut content = String::new();
         for i in 1..=5000 {
-            content.push_str(&format!("(00.000) dump step {i:05}: padding-padding-padding\n"));
+            content.push_str(&format!(
+                "(00.000) dump step {i:05}: padding-padding-padding\n"
+            ));
         }
         assert!(content.len() as u64 > MAX_LOG_EXCERPT_BYTES * 2);
-        std::fs::write(&big, &content).unwrap();
-        let excerpt = read_log_excerpt(&big).unwrap();
+        if let Err(err) = std::fs::write(&big, &content) {
+            panic!("failed to write big log: {err}");
+        }
+        let excerpt = match read_log_excerpt(&big) {
+            Ok(text) => text,
+            Err(err) => panic!("expected Ok excerpt for big log, got {err}"),
+        };
         let excerpt_lines: Vec<&str> = excerpt.lines().collect();
         assert_eq!(excerpt_lines.len(), 20);
-        assert!(excerpt_lines.first().unwrap().contains("dump step 04981"));
-        assert!(excerpt_lines.last().unwrap().contains("dump step 05000"));
+        assert!(
+            excerpt_lines
+                .first()
+                .is_some_and(|line| line.contains("dump step 04981"))
+        );
+        assert!(
+            excerpt_lines
+                .last()
+                .is_some_and(|line| line.contains("dump step 05000"))
+        );
+    }
+
+    #[test]
+    fn read_log_excerpt_preserves_complete_error_at_window_boundary() {
+        let tmp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let path = tmp.path().join("boundary-error.log");
+        let error_line = "Error (criu/cr-dump.c:99): exact boundary failure\n";
+        let trailing_len = MAX_LOG_EXCERPT_BYTES as usize - error_line.len();
+        let mut tail = String::with_capacity(MAX_LOG_EXCERPT_BYTES as usize);
+        tail.push_str(error_line);
+        while tail.len() + 20 <= MAX_LOG_EXCERPT_BYTES as usize {
+            tail.push_str("after-error line...\n");
+        }
+        let rem = MAX_LOG_EXCERPT_BYTES as usize - tail.len();
+        if rem > 0 {
+            tail.push_str(&"x".repeat(rem - 1));
+            tail.push('\n');
+        }
+        assert_eq!(tail.len(), MAX_LOG_EXCERPT_BYTES as usize);
+        assert!(trailing_len > 0);
+
+        // Prepend a complete line ending in '\n' so error_line starts at exact -64 KiB.
+        let mut full = String::from("prefix line before window\n");
+        full.push_str(&tail);
+        if let Err(err) = std::fs::write(&path, &full) {
+            panic!("failed to write boundary-error log: {err}");
+        }
+
+        let excerpt = match read_log_excerpt(&path) {
+            Ok(text) => text,
+            Err(err) => panic!("expected Ok excerpt for boundary-error log, got {err}"),
+        };
+        assert!(
+            excerpt.contains("exact boundary failure"),
+            "complete error line at tail boundary was dropped: {excerpt:?}"
+        );
+    }
+
+    #[test]
+    fn read_log_excerpt_never_returns_empty_for_nonempty_single_long_line() {
+        let tmp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        for (name, trailing_nl) in [("long-with-nl.log", true), ("long-no-nl.log", false)] {
+            let path = tmp.path().join(name);
+            let mut content = "A".repeat(MAX_LOG_EXCERPT_BYTES as usize + 128);
+            content.push_str("Error: tail-marker");
+            if trailing_nl {
+                content.push('\n');
+            }
+            if let Err(err) = std::fs::write(&path, &content) {
+                panic!("failed to write {name}: {err}");
+            }
+            let excerpt = match read_log_excerpt(&path) {
+                Ok(text) => text,
+                Err(err) => panic!("expected Ok excerpt for {name}, got {err}"),
+            };
+            assert!(
+                !excerpt.is_empty(),
+                "nonempty file {name} produced an empty excerpt"
+            );
+            assert!(
+                excerpt.contains("tail-marker"),
+                "expected tail marker in excerpt for {name}"
+            );
+        }
     }
 
     #[test]

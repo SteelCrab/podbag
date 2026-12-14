@@ -31,23 +31,31 @@ impl Drop for Serve {
 /// Default crictl client timeout for regular CRI operations.
 const CRICTL_TIMEOUT: &str = "60s";
 
-/// Extended crictl client timeout used only for checkpoint commands: podbag's
-/// checkpoint deadline is the request timeout (120s by default) plus a 30s margin,
-/// so the client allows 180s to let the server finish or return its own timeout error.
-const CRICTL_CHECKPOINT_TIMEOUT: &str = "180s";
+/// Server-side checkpoint timeout sent in `CheckpointContainerRequest.timeout`.
+/// Matches podbag's default CRIU dump limit (120s), giving a 150s server watchdog
+/// (`120s + 30s` margin).
+const CHECKPOINT_SERVER_TIMEOUT_SECS: i64 = 120;
 
-fn crictl_with_timeout(socket: &str, timeout: &str, args: &[&str]) -> Output {
+/// Client-side deadline waiting on `RuntimeService/CheckpointContainer`: 30s longer
+/// than the server watchdog (`150s`), decoupled from `CheckpointContainerRequest.timeout`
+/// so the server finishes or returns its own `DeadlineExceeded` error with CRIU diagnostics.
+const CHECKPOINT_CLIENT_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn crictl(socket: &str, args: &[&str]) -> Output {
     Command::new("sudo")
-        .args(["-n", "crictl", "--config", "/dev/null", "--timeout", timeout])
+        .args([
+            "-n",
+            "crictl",
+            "--config",
+            "/dev/null",
+            "--timeout",
+            CRICTL_TIMEOUT,
+        ])
         .arg(format!("--runtime-endpoint=unix://{socket}"))
         .arg(format!("--image-endpoint=unix://{socket}"))
         .args(args)
         .output()
         .unwrap()
-}
-
-fn crictl(socket: &str, args: &[&str]) -> Output {
-    crictl_with_timeout(socket, CRICTL_TIMEOUT, args)
 }
 
 fn ok(out: &Output) -> String {
@@ -665,6 +673,123 @@ fn cri_call(socket: &str, method: &str, request: &impl prost::Message) -> Vec<u8
     });
     assert!(reply.len() >= 5, "no reply to {method}");
     reply[5..].to_vec()
+}
+
+/// Send `RuntimeService/CheckpointContainer` directly over gRPC with independent
+/// server (`timeout_secs`) and client (`client_timeout`) deadlines. `crictl --timeout`
+/// forwards the same value into `CheckpointContainerRequest.timeout`, which would extend
+/// the server watchdog beyond the client deadline; calling the CRI RPC directly keeps the
+/// two deadlines separate.
+fn cri_checkpoint(
+    socket: &str,
+    ctr: &str,
+    location: &str,
+    server_timeout_secs: i64,
+    client_timeout: Duration,
+) -> Result<(), String> {
+    use prost::Message;
+    let opened = Command::new("sudo")
+        .args(["-n", "chmod", "0666", socket])
+        .status()
+        .map_err(|err| format!("chmod {socket} failed: {err}"))?;
+    if !opened.success() {
+        return Err(format!("chmod {socket} exited with {opened}"));
+    }
+    let request = podbag::cri::pb::CheckpointContainerRequest {
+        container_id: ctr.to_string(),
+        location: location.to_string(),
+        timeout: server_timeout_secs,
+    };
+    let message = request.encode_to_vec();
+    let mut body = vec![0u8];
+    body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    body.extend_from_slice(&message);
+    let socket = socket.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = tx.send(Err(format!("failed to build tokio runtime: {err}")));
+                return;
+            }
+        };
+        let res = runtime.block_on(async move {
+            let io = tokio::net::UnixStream::connect(&socket)
+                .await
+                .map_err(|err| format!("connect {socket}: {err}"))?;
+            let (client, connection) = h2::client::handshake(io)
+                .await
+                .map_err(|err| format!("h2 handshake: {err}"))?;
+            tokio::spawn(connection);
+            let mut client = client
+                .ready()
+                .await
+                .map_err(|err| format!("h2 ready: {err}"))?;
+            let call = http::Request::post(
+                "http://localhost/runtime.v1.RuntimeService/CheckpointContainer",
+            )
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .map_err(|err| format!("build request: {err}"))?;
+            let (response, mut send) = client
+                .send_request(call, false)
+                .map_err(|err| format!("send request: {err}"))?;
+            send.send_data(bytes::Bytes::from(body), true)
+                .map_err(|err| format!("send data: {err}"))?;
+            let resp = response
+                .await
+                .map_err(|err| format!("await response: {err}"))?;
+            let mut grpc_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let mut grpc_message = resp
+                .headers()
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let mut resp_body = resp.into_body();
+            while let Some(chunk) = resp_body.data().await {
+                let chunk = chunk.map_err(|err| format!("read response body: {err}"))?;
+                let _ = resp_body.flow_control().release_capacity(chunk.len());
+            }
+            if let Some(trailers) = resp_body
+                .trailers()
+                .await
+                .map_err(|err| format!("read trailers: {err}"))?
+            {
+                if let Some(v) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
+                    grpc_status = Some(v.to_string());
+                }
+                if let Some(v) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
+                    grpc_message = Some(v.to_string());
+                }
+            }
+            match grpc_status.as_deref() {
+                None | Some("0") => Ok(()),
+                Some(code) => Err(format!(
+                    "gRPC status {code}: {}",
+                    grpc_message.unwrap_or_default()
+                )),
+            }
+        });
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(client_timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "client checkpoint deadline ({client_timeout:?}) exceeded while waiting on server (server timeout {server_timeout_secs}s)"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("checkpoint client thread exited unexpectedly".to_string())
+        }
+    }
 }
 
 /// The streaming URL for an exec in `ctr`: crictl dials its URLs at once, so the WebSocket
@@ -2816,20 +2941,23 @@ fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
         .join(ctr)
         .join("checkpoint.work")
         .join("dump.log");
-    let out = Command::new("sudo").args(["-n", "cat"]).arg(&path).output();
+    // Bound the bytes read from disk before collecting stdout in memory.
+    let out = Command::new("sudo")
+        .args(["-n", "tail", "-c", "65536"])
+        .arg(&path)
+        .output();
     match out {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
-            let lines: Vec<&str> = text.lines().collect();
-            if lines.is_empty() {
+            let excerpt = podbag::checkpoint::criu::log_excerpt(&text);
+            if excerpt.is_empty() {
                 "(staged dump.log is empty)".to_string()
             } else {
-                let start = lines.len().saturating_sub(20);
-                lines[start..].join("\n")
+                excerpt
             }
         }
         _ => "(staged dump.log unavailable: removed with the staging directory; \
-              see the dump log excerpt in stderr above)"
+              see the dump log excerpt in the RPC error above)"
             .to_string(),
     }
 }
@@ -2850,22 +2978,19 @@ fn checkpoint_failure(
     ctr: &str,
     attempt: Option<(usize, usize)>,
     timings: PhaseTimings,
-    out: &Output,
+    rpc_error: &str,
 ) -> ! {
     let attempt_label = match attempt {
         Some((n, total)) => format!(" on attempt {n}/{total}"),
         None => String::new(),
     };
     panic!(
-        "checkpoint command failed{attempt_label} \
-         (start={:?}, ready={:?}, checkpoint={:?}, exit={}):\n\
-         stdout: {}\nstderr: {}\ndump log:\n{}",
+        "checkpoint failed{attempt_label} \
+         (start={:?}, ready={:?}, checkpoint={:?}):\n\
+         error: {rpc_error}\ndump log:\n{}",
         timings.start_elapsed,
         timings.ready_elapsed,
         timings.checkpoint_elapsed,
-        out.status,
-        stdout(out),
-        stderr(out),
         staged_dump_log(setup, ctr)
     )
 }
@@ -2939,12 +3064,12 @@ fn counter_config(
 }
 
 /// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`, returning the archive path
-/// and the duration of the `crictl checkpoint` call alone (excluding directory setup).
+/// and the duration of the `CheckpointContainer` RPC alone (excluding directory setup).
 fn checkpoint(
     setup: &Setup,
     ctr: &str,
     name: &str,
-) -> Result<(PathBuf, Duration), (Output, Duration)> {
+) -> Result<(PathBuf, Duration), (String, Duration)> {
     let folder = setup.dir.join("checkpoints");
     let made = Command::new("sudo")
         .args(["-n", "install", "-d", "-m", "0755"])
@@ -2953,18 +3078,19 @@ fn checkpoint(
         .unwrap();
     assert!(made.success());
     let archive = folder.join(format!("{name}.tar"));
-    let export = format!("--export={}", archive.display());
     let started = Instant::now();
-    let out = crictl_with_timeout(
+    let res = cri_checkpoint(
         &setup.serve.socket,
-        CRICTL_CHECKPOINT_TIMEOUT,
-        &["checkpoint", &export, ctr],
+        ctr,
+        &archive.display().to_string(),
+        CHECKPOINT_SERVER_TIMEOUT_SECS,
+        CHECKPOINT_CLIENT_TIMEOUT,
     );
     let elapsed = started.elapsed();
-    if !out.status.success() {
-        return Err((out, elapsed));
+    match res {
+        Ok(()) => Ok((archive, elapsed)),
+        Err(err) => Err((err, elapsed)),
     }
-    Ok((archive, elapsed))
 }
 
 /// Number of consecutive runs for checkpoint stability checks.
