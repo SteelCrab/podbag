@@ -3,7 +3,10 @@ pub fn epoch_of(time: &str) -> Option<f64> {
     let (date, clock) = time.split_once('T')?;
     let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+    if !(0..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=days_in_month(y, m)).contains(&day)
+    {
         return None;
     }
     let (clock, offset) = if let Some(clock) = clock.strip_suffix('Z') {
@@ -33,6 +36,16 @@ pub fn epoch_of(time: &str) -> Option<f64> {
     let days = era * 146_097 + doe - 719_468;
     let fraction: f64 = format!("0.{fraction}").parse().ok()?;
     Some((days * 86_400 + h * 3600 + min * 60 + sec - offset) as f64 + fraction)
+}
+
+/// Days in a calendar month, counting leap years in the Gregorian calendar.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Docker's human durations (go-units HumanDuration).
