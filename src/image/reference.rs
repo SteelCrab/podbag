@@ -3,6 +3,8 @@
 use crate::{Error, ErrorKind, Result};
 
 const DOCKER_HUB: &str = "docker.io";
+/// Docker Hub's older name, which Docker also accepts for it.
+const LEGACY_DOCKER_HUB: &str = "index.docker.io";
 
 /// A parsed image name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,7 @@ impl Reference {
         }
 
         let (registry, repository) = match name.split_once('/') {
+            Some((LEGACY_DOCKER_HUB, remainder)) => (DOCKER_HUB.to_string(), remainder.to_string()),
             Some((first, remainder))
                 if first.contains('.') || first.contains(':') || first == "localhost" =>
             {
@@ -103,6 +106,30 @@ impl Reference {
             .as_deref()
             .or(self.tag.as_deref())
             .unwrap_or("latest")
+    }
+
+    /// The names an earlier podbag stored for this Docker Hub image when it was written with
+    /// `index.docker.io/`, before that host meant `docker.io`: with and without `library/`.
+    /// None for other registries.
+    pub fn legacy_names(&self) -> Vec<String> {
+        if self.registry != DOCKER_HUB {
+            return Vec::new();
+        }
+        let mut repositories = vec![self.repository.as_str()];
+        if let Some(official) = self.repository.strip_prefix("library/") {
+            repositories.push(official);
+        }
+        repositories
+            .into_iter()
+            .map(|repository| {
+                Reference {
+                    registry: LEGACY_DOCKER_HUB.to_string(),
+                    repository: repository.to_string(),
+                    ..self.clone()
+                }
+                .name()
+            })
+            .collect()
     }
 
     /// The host that serves the registry API.
@@ -214,6 +241,55 @@ mod tests {
         let r = Reference::parse(&format!("alpine@{digest}")).unwrap();
         assert_eq!(r.reference(), digest);
         assert_eq!(Reference::parse("alpine").unwrap().reference(), "latest");
+    }
+
+    #[test]
+    fn index_docker_io_is_docker_hub() -> Result<()> {
+        for input in [
+            "alpine:qa",
+            "docker.io/library/alpine:qa",
+            "index.docker.io/alpine:qa",
+            "index.docker.io/library/alpine:qa",
+        ] {
+            let r = Reference::parse(input)?;
+            assert_eq!(r.name(), "docker.io/library/alpine:qa", "{input}");
+            assert_eq!(r.api_host(), "registry-1.docker.io", "{input}");
+        }
+        assert_eq!(
+            Reference::parse("index.docker.io/bitnami/redis")?.name(),
+            "docker.io/bitnami/redis:latest"
+        );
+        // Other registries keep their name, also one that ends like Docker Hub's.
+        assert_eq!(
+            Reference::parse("mirror.index.docker.io/alpine:qa")?.name(),
+            "mirror.index.docker.io/alpine:qa"
+        );
+        assert_eq!(
+            Reference::parse("index.docker.io:5000/alpine:qa")?.name(),
+            "index.docker.io:5000/alpine:qa"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_names_spell_docker_hub_as_index_docker_io() -> Result<()> {
+        assert_eq!(
+            Reference::parse("alpine:qa")?.legacy_names(),
+            [
+                "index.docker.io/library/alpine:qa",
+                "index.docker.io/alpine:qa"
+            ]
+        );
+        assert_eq!(
+            Reference::parse("bitnami/redis:7")?.legacy_names(),
+            ["index.docker.io/bitnami/redis:7"]
+        );
+        assert!(
+            Reference::parse("ghcr.io/owner/app:v1")?
+                .legacy_names()
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]
