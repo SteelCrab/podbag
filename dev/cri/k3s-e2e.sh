@@ -139,18 +139,28 @@ dns_diagnostics() {
   k -n kube-system get svc kube-dns -o wide || true
   k -n kube-system get endpoints kube-dns -o wide || true
   k -n $ns get pods -o wide || true
-  k -n $ns exec talker -- cat /etc/resolv.conf || true
+  timeout 10 "$k3s" kubectl -n "$ns" exec talker -- cat /etc/resolv.conf || true
 }
 if ! k -n kube-system rollout status deploy/coredns --timeout=300s; then
   echo "FAIL: coredns rollout did not complete"
   dns_diagnostics
   exit 1
 fi
-i=0
-until dns=$(timeout 10 "$k3s" kubectl -n "$ns" exec talker -- nslookup "web.$ns.svc.cluster.local" 2>&1); do
-  i=$((i + 1)); [ $i -lt 60 ] || break; sleep 1
+dns_deadline=$(($(date +%s) + 60))
+dns_ok=0
+dns=""
+while :; do
+  rem=$((dns_deadline - $(date +%s)))
+  [ "$rem" -gt 0 ] || break
+  [ "$rem" -gt 10 ] && call_timeout=10 || call_timeout=$rem
+  if dns=$(timeout "$call_timeout" "$k3s" kubectl -n "$ns" exec talker -- nslookup "web.$ns.svc.cluster.local" 2>&1); then
+    dns_ok=1
+    break
+  fi
+  [ "$(date +%s)" -lt "$dns_deadline" ] || break
+  sleep 1
 done
-if [ $i -ge 60 ]; then
+if [ "$dns_ok" -ne 1 ]; then
   echo "FAIL: web.$ns.svc.cluster.local does not resolve from the talker pod:"
   echo "$dns"
   dns_diagnostics
