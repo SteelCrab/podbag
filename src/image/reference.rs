@@ -234,6 +234,21 @@ mod tests {
     }
 
     #[test]
+    fn tag_of_128_ascii_letters_is_accepted() {
+        let tag = "a".repeat(128);
+        let r = Reference::parse(&format!("alpine:{tag}")).unwrap();
+        assert_eq!(r.tag.as_deref(), Some(tag.as_str()));
+        assert_eq!(r.name(), format!("docker.io/library/alpine:{tag}"));
+    }
+
+    #[test]
+    fn tag_of_129_ascii_letters_is_rejected() {
+        let too_long = "a".repeat(129);
+        let e = Reference::parse(&format!("alpine:{too_long}")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidInput, "{too_long:?}");
+    }
+
+    #[test]
     fn api_host_of_docker_hub() {
         assert_eq!(
             Reference::parse("alpine").unwrap().api_host(),

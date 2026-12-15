@@ -202,3 +202,17 @@ fn a_name_with_a_digest_or_an_unknown_image_is_refused() {
     assert_eq!(e.kind, podbag::ErrorKind::NotFound);
     assert!(reg.requests().is_empty());
 }
+
+#[test]
+fn a_name_with_a_too_long_tag_is_refused_without_a_registry_call() {
+    let reg = FakeRegistry::start(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(&tmp, "store");
+    let bad = format!("{}/app:{}", reg.host, "a".repeat(129));
+    let none = HashMap::new;
+    let e = s
+        .pull(&bad, &mut Registry::new(), u64::MAX, &none, &mut |_| {})
+        .unwrap_err();
+    assert_eq!(e.kind, podbag::ErrorKind::InvalidInput);
+    assert!(reg.requests().is_empty());
+}
