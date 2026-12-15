@@ -862,11 +862,13 @@ impl Store {
                 }
             }
         }
-        let name = Reference::parse(name_or_digest)
-            .map(|r| r.name())
-            .map_err(|_| not_pulled(name_or_digest))?;
-        match refs.get(&name) {
-            Some(r) => Ok((name, self.read_record(&r.digest)?)),
+        let reference = Reference::parse(name_or_digest).map_err(|_| not_pulled(name_or_digest))?;
+        // A Docker Hub image an earlier podbag stored under `index.docker.io/…`.
+        let found = std::iter::once(reference.name())
+            .chain(reference.legacy_names())
+            .find_map(|name| refs.get(&name).map(|r| (name, r)));
+        match found {
+            Some((name, r)) => Ok((name, self.read_record(&r.digest)?)),
             None => Err(not_pulled(name_or_digest)),
         }
     }
@@ -3172,6 +3174,50 @@ mod tests {
         assert_eq!(s.find(prefix).unwrap().1.digest, rec.digest);
         assert_eq!(s.find("b").unwrap_err().kind, ErrorKind::NotFound);
         assert!(s.rootfs_path(&rec.digest).join("x").exists());
+    }
+
+    #[test]
+    fn index_docker_io_names_find_docker_hub_images() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|e| io_error(Path::new("tempdir"), e))?;
+        let s = open(&tmp);
+        let rec = s.import_for_test("alpine:qa", vec![file_layer(&[("x", b"1")])], 1)?;
+        for spelling in [
+            "alpine:qa",
+            "docker.io/library/alpine:qa",
+            "index.docker.io/alpine:qa",
+            "index.docker.io/library/alpine:qa",
+        ] {
+            let (name, found) = s.find(spelling)?;
+            assert_eq!(name, "docker.io/library/alpine:qa", "{spelling}");
+            assert_eq!(found.digest, rec.digest, "{spelling}");
+        }
+        // A custom registry stays a different image.
+        assert_eq!(
+            s.find("mirror.example.com/alpine:qa")
+                .map(|_| ())
+                .map_err(|e| e.kind),
+            Err(ErrorKind::NotFound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_stored_under_index_docker_io_is_still_found() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|e| io_error(Path::new("tempdir"), e))?;
+        let s = open(&tmp);
+        let rec = s.import_for_test("seed", vec![file_layer(&[("x", b"1")])], 1)?;
+        // What an earlier podbag stored for `podbag tag seed index.docker.io/alpine:old`.
+        s.set_ref("index.docker.io/alpine:old", &rec.digest, 0)?;
+        for spelling in [
+            "alpine:old",
+            "index.docker.io/alpine:old",
+            "index.docker.io/library/alpine:old",
+        ] {
+            let (name, found) = s.find(spelling)?;
+            assert_eq!(name, "index.docker.io/alpine:old", "{spelling}");
+            assert_eq!(found.digest, rec.digest, "{spelling}");
+        }
+        Ok(())
     }
 
     #[test]
