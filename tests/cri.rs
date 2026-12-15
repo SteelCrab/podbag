@@ -633,46 +633,174 @@ fn crictl_attaches_to_a_terminal() {
 
 /// A Bidirectional mount sends the container's mounts to the host and to a HostToContainer
 /// reader of the same path; a source that is not shared is refused at start.
-/// A unary CRI call on `socket` (gRPC over HTTP/2): the reply message. The socket is made
-/// reachable for the test user first.
-fn cri_call(socket: &str, method: &str, request: &impl prost::Message) -> Vec<u8> {
+/// Percent-decode a gRPC `grpc-message` header/trailer value so CRIU
+/// diagnostics (newlines, `%`, UTF-8) remain readable.
+fn percent_decode_grpc_message(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn chmod_cri_socket(socket: &str) -> Result<(), String> {
     let opened = Command::new("sudo")
         .args(["-n", "chmod", "0666", socket])
         .status()
-        .unwrap();
-    assert!(opened.success());
-    let message = request.encode_to_vec();
-    let mut body = vec![0u8];
-    body.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    body.extend_from_slice(&message);
+        .map_err(|err| format!("chmod {socket} failed: {err}"))?;
+    if !opened.success() {
+        return Err(format!("chmod {socket} exited with {opened}"));
+    }
+    Ok(())
+}
+
+/// Shared unary CRI gRPC transport over HTTP/2 on a Unix socket.
+///
+/// Reuses `podbag::cri::grpc::{frame, message}`, validates HTTP 200, requires
+/// an explicit `grpc-status: 0` (percent-decoding `grpc-message` on failure),
+/// and enforces an optional client deadline via `tokio::time::timeout` so an
+/// elapsed deadline cancels and drops the HTTP/2 connection cleanly.
+fn cri_call_unix(
+    socket: &str,
+    method: &str,
+    request: &impl prost::Message,
+    client_timeout: Option<Duration>,
+) -> Result<Vec<u8>, String> {
+    let body = podbag::cri::grpc::frame(&request.encode_to_vec());
     let path = format!("http://localhost/runtime.v1.{method}");
+    let socket = socket.to_string();
+    let method_name = method.to_string();
+    let timeout_method = method_name.clone();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
-    let reply = runtime.block_on(async move {
-        let io = tokio::net::UnixStream::connect(socket).await.unwrap();
-        let (client, connection) = h2::client::handshake(io).await.unwrap();
-        tokio::spawn(connection);
-        let mut client = client.ready().await.unwrap();
-        let call = http::Request::post(path)
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())
-            .unwrap();
-        let (response, mut send) = client.send_request(call, false).unwrap();
-        send.send_data(bytes::Bytes::from(body), true).unwrap();
-        let mut body = response.await.unwrap().into_body();
-        let mut reply = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            let _ = body.flow_control().release_capacity(chunk.len());
-            reply.extend_from_slice(&chunk);
+        .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
+
+    runtime.block_on(async move {
+        let rpc = async move {
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+
+            let io = tokio::net::UnixStream::connect(&socket)
+                .await
+                .map_err(|err| format!("connect {socket}: {err}"))?;
+            let (client, connection) = h2::client::handshake(io)
+                .await
+                .map_err(|err| format!("h2 handshake: {err}"))?;
+            let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            let mut client = client
+                .ready()
+                .await
+                .map_err(|err| format!("h2 ready: {err}"))?;
+            let call = http::Request::post(path)
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(())
+                .map_err(|err| format!("build request: {err}"))?;
+            let (response, mut send) = client
+                .send_request(call, false)
+                .map_err(|err| format!("send request: {err}"))?;
+            send.send_data(bytes::Bytes::from(body), true)
+                .map_err(|err| format!("send data: {err}"))?;
+            let resp = response
+                .await
+                .map_err(|err| format!("await response: {err}"))?;
+            let http_status = resp.status();
+            let mut grpc_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let mut grpc_message = resp
+                .headers()
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .map(percent_decode_grpc_message);
+            if http_status != http::StatusCode::OK {
+                let detail = match (grpc_status.as_deref(), grpc_message.as_deref()) {
+                    (Some(code), Some(msg)) if !msg.is_empty() => {
+                        format!(" (gRPC status {code}: {msg})")
+                    }
+                    (Some(code), _) => format!(" (gRPC status {code})"),
+                    (None, Some(msg)) if !msg.is_empty() => format!(": {msg}"),
+                    _ => String::new(),
+                };
+                return Err(format!("HTTP {http_status} for {method_name}{detail}"));
+            }
+            let mut resp_body = resp.into_body();
+            let mut reply = Vec::new();
+            while let Some(chunk) = resp_body.data().await {
+                let chunk = chunk.map_err(|err| format!("read response body: {err}"))?;
+                let _ = resp_body.flow_control().release_capacity(chunk.len());
+                reply.extend_from_slice(&chunk);
+            }
+            if let Some(trailers) = resp_body
+                .trailers()
+                .await
+                .map_err(|err| format!("read trailers: {err}"))?
+            {
+                if let Some(v) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
+                    grpc_status = Some(v.to_string());
+                }
+                if let Some(v) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
+                    grpc_message = Some(percent_decode_grpc_message(v));
+                }
+            }
+            match grpc_status.as_deref() {
+                Some("0") => {
+                    let payload = podbag::cri::grpc::message(&reply).map_err(|status| {
+                        format!(
+                            "invalid gRPC response message for {method_name}: {}",
+                            status.message
+                        )
+                    })?;
+                    Ok(payload.to_vec())
+                }
+                Some(code) => Err(format!(
+                    "gRPC status {code}: {}",
+                    grpc_message.unwrap_or_default()
+                )),
+                None => Err(format!("missing grpc-status for {method_name}")),
+            }
+        };
+
+        match client_timeout {
+            Some(limit) => tokio::time::timeout(limit, rpc).await.map_err(|_| {
+                format!("client deadline ({limit:?}) exceeded for {timeout_method}")
+            })?,
+            None => rpc.await,
         }
-        reply
-    });
-    assert!(reply.len() >= 5, "no reply to {method}");
-    reply[5..].to_vec()
+    })
+}
+
+/// A unary CRI call on `socket` (gRPC over HTTP/2): the reply message. The socket is made
+/// reachable for the test user first.
+fn cri_call(socket: &str, method: &str, request: &impl prost::Message) -> Vec<u8> {
+    chmod_cri_socket(socket).unwrap();
+    cri_call_unix(socket, method, request, None)
+        .unwrap_or_else(|err| panic!("CRI call {method} failed: {err}"))
 }
 
 /// Send `RuntimeService/CheckpointContainer` directly over gRPC with independent
@@ -688,108 +816,28 @@ fn cri_checkpoint(
     client_timeout: Duration,
 ) -> Result<(), String> {
     use prost::Message;
-    let opened = Command::new("sudo")
-        .args(["-n", "chmod", "0666", socket])
-        .status()
-        .map_err(|err| format!("chmod {socket} failed: {err}"))?;
-    if !opened.success() {
-        return Err(format!("chmod {socket} exited with {opened}"));
-    }
+    chmod_cri_socket(socket)?;
     let request = podbag::cri::pb::CheckpointContainerRequest {
         container_id: ctr.to_string(),
         location: location.to_string(),
         timeout: server_timeout_secs,
     };
-    let message = request.encode_to_vec();
-    let mut body = vec![0u8];
-    body.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    body.extend_from_slice(&message);
-    let socket = socket.to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => {
-                let _ = tx.send(Err(format!("failed to build tokio runtime: {err}")));
-                return;
-            }
-        };
-        let res = runtime.block_on(async move {
-            let io = tokio::net::UnixStream::connect(&socket)
-                .await
-                .map_err(|err| format!("connect {socket}: {err}"))?;
-            let (client, connection) = h2::client::handshake(io)
-                .await
-                .map_err(|err| format!("h2 handshake: {err}"))?;
-            tokio::spawn(connection);
-            let mut client = client
-                .ready()
-                .await
-                .map_err(|err| format!("h2 ready: {err}"))?;
-            let call = http::Request::post(
-                "http://localhost/runtime.v1.RuntimeService/CheckpointContainer",
-            )
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())
-            .map_err(|err| format!("build request: {err}"))?;
-            let (response, mut send) = client
-                .send_request(call, false)
-                .map_err(|err| format!("send request: {err}"))?;
-            send.send_data(bytes::Bytes::from(body), true)
-                .map_err(|err| format!("send data: {err}"))?;
-            let resp = response
-                .await
-                .map_err(|err| format!("await response: {err}"))?;
-            let mut grpc_status = resp
-                .headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let mut grpc_message = resp
-                .headers()
-                .get("grpc-message")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let mut resp_body = resp.into_body();
-            while let Some(chunk) = resp_body.data().await {
-                let chunk = chunk.map_err(|err| format!("read response body: {err}"))?;
-                let _ = resp_body.flow_control().release_capacity(chunk.len());
-            }
-            if let Some(trailers) = resp_body
-                .trailers()
-                .await
-                .map_err(|err| format!("read trailers: {err}"))?
-            {
-                if let Some(v) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
-                    grpc_status = Some(v.to_string());
-                }
-                if let Some(v) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
-                    grpc_message = Some(v.to_string());
-                }
-            }
-            match grpc_status.as_deref() {
-                None | Some("0") => Ok(()),
-                Some(code) => Err(format!(
-                    "gRPC status {code}: {}",
-                    grpc_message.unwrap_or_default()
-                )),
-            }
-        });
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(client_timeout) {
-        Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "client checkpoint deadline ({client_timeout:?}) exceeded while waiting on server (server timeout {server_timeout_secs}s)"
-        )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("checkpoint client thread exited unexpectedly".to_string())
+    let payload = cri_call_unix(
+        socket,
+        "RuntimeService/CheckpointContainer",
+        &request,
+        Some(client_timeout),
+    )
+    .map_err(|err| {
+        if err.starts_with("client deadline") {
+            format!("{err} while waiting on server (server timeout {server_timeout_secs}s)")
+        } else {
+            err
         }
-    }
+    })?;
+    podbag::cri::pb::CheckpointContainerResponse::decode(&payload[..])
+        .map_err(|err| format!("decode CheckpointContainerResponse: {err}"))?;
+    Ok(())
 }
 
 /// The streaming URL for an exec in `ctr`: crictl dials its URLs at once, so the WebSocket
@@ -3937,4 +3985,223 @@ fn crictl_refuses_checkpoints_in_user_namespace_pods() {
     assert!(err.contains("hostUsers: false"), "{err}");
     ok(&crictl(&socket, &["stop", "-t", "1", &ctr]));
     drop(setup);
+}
+
+#[cfg(target_os = "linux")]
+mod cri_grpc_client_tests {
+    use super::*;
+    use prost::Message;
+
+    fn sample_checkpoint_request() -> podbag::cri::pb::CheckpointContainerRequest {
+        podbag::cri::pb::CheckpointContainerRequest {
+            container_id: "ctr-1".to_string(),
+            location: "/tmp/ckpt.tar".to_string(),
+            timeout: 120,
+        }
+    }
+
+    fn spawn_mock_h2_server<F, Fut>(
+        handler: F,
+    ) -> (
+        tempfile::TempDir,
+        String,
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<()>,
+    )
+    where
+        F: FnOnce(h2::RecvStream, h2::server::SendResponse<bytes::Bytes>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("mock-cri.sock");
+        let socket_str = socket_path.to_str().unwrap().to_string();
+        let std_listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
+                let (io, _) = listener.accept().await.unwrap();
+                let mut conn = h2::server::handshake(io).await.unwrap();
+                if let Some(Ok((req, respond))) = conn.accept().await {
+                    let (_parts, body) = req.into_parts();
+                    let h = tokio::spawn(handler(body, respond));
+                    while conn.accept().await.is_some() {}
+                    let _ = closed_tx.send(());
+                    h.abort();
+                }
+            });
+        });
+        (dir, socket_str, closed_rx, handle)
+    }
+
+    #[test]
+    fn cri_grpc_rejects_non_200_http_status() {
+        let (_dir, sock, _closed, server) = spawn_mock_h2_server(|mut body, mut respond| async move {
+            while let Some(Ok(_)) = body.data().await {}
+            let resp = http::Response::builder()
+                .status(http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(resp, true);
+        });
+        let err = cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        assert!(err.contains("415"), "expected HTTP 415 error, got: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cri_grpc_rejects_missing_grpc_status() {
+        let (_dir, sock, _closed, server) = spawn_mock_h2_server(|mut body, mut respond| async move {
+            while let Some(Ok(_)) = body.data().await {}
+            let resp = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(resp, false).unwrap();
+            let framed = podbag::cri::grpc::frame(
+                &podbag::cri::pb::CheckpointContainerResponse {}.encode_to_vec(),
+            );
+            send.send_data(bytes::Bytes::from(framed), true).unwrap();
+        });
+        let err = cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing grpc-status"),
+            "expected missing grpc-status error, got: {err}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cri_grpc_rejects_missing_response_message() {
+        let (_dir, sock, _closed, server) = spawn_mock_h2_server(|mut body, mut respond| async move {
+            while let Some(Ok(_)) = body.data().await {}
+            let resp = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0")
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(resp, true);
+        });
+        let err = cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("invalid gRPC response message"),
+            "expected invalid gRPC response message error, got: {err}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cri_grpc_decodes_percent_encoded_grpc_message() {
+        let (_dir, sock, _closed, server) = spawn_mock_h2_server(|mut body, mut respond| async move {
+            while let Some(Ok(_)) = body.data().await {}
+            let encoded = podbag::cri::grpc::percent_encode("CRIU failed\nline 2 (100% done)");
+            let resp = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "13")
+                .header("grpc-message", encoded)
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(resp, true);
+        });
+        let err = cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("gRPC status 13") && err.contains("CRIU failed\nline 2 (100% done)"),
+            "expected decoded grpc-message, got: {err}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cri_grpc_timeout_cancels_in_flight_connection() {
+        let (_dir, sock, closed_rx, server) =
+            spawn_mock_h2_server(|mut body, _respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                // Hold stream open without replying until the client cancels the connection.
+                std::future::pending::<()>().await;
+            });
+        let started = Instant::now();
+        let err = cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_millis(150)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("client deadline"),
+            "expected client deadline error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            closed_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "server did not observe connection close after client timeout"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cri_grpc_accepts_valid_checkpoint_response() {
+        let (_dir, sock, _closed, server) = spawn_mock_h2_server(|mut body, mut respond| async move {
+            while let Some(Ok(_)) = body.data().await {}
+            let resp = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(resp, false).unwrap();
+            let framed = podbag::cri::grpc::frame(
+                &podbag::cri::pb::CheckpointContainerResponse {}.encode_to_vec(),
+            );
+            send.send_data(bytes::Bytes::from(framed), false).unwrap();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            send.send_trailers(trailers).unwrap();
+        });
+        let payload = cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        podbag::cri::pb::CheckpointContainerResponse::decode(&payload[..]).unwrap();
+        server.join().unwrap();
+    }
 }
