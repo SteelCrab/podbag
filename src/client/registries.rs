@@ -292,6 +292,22 @@ fn normalize(server: &str) -> String {
     }
 }
 
+/// Why `host` cannot be a registry address: its port is outside 1-65535.
+/// None when there is no port or the port is usable. A non-numeric suffix
+/// after the last colon is not a port (an IPv6 literal, say), so it passes.
+pub fn host_port_error(host: &str) -> Option<String> {
+    let host = normalize(host);
+    let host = host.split(['#', '?']).next().unwrap_or("");
+    let port = host.rsplit_once(':')?.1;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match port.parse::<u32>() {
+        Ok(1..=65535) => None,
+        _ => Some(format!("the registry port must be 1-65535, not {port}")),
+    }
+}
+
 /// The docker CLI's config folder for this user (`DOCKER_CONFIG`, else `~/.docker`).
 pub fn config_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -663,6 +679,13 @@ mod tests {
             Location::of("r.example.com/x"),
             Location::Custom("r.example.com".into())
         );
+        assert_eq!(host_port_error("registry.example.com:5000"), None);
+        assert_eq!(host_port_error("registry.example.com"), None);
+        assert_eq!(host_port_error("[::1]:5000"), None);
+        for host in ["registry.example.com:65536", "registry.example.com:0", "https://registry.example.com:99999/"] {
+            let error = host_port_error(host).expect("out-of-range port");
+            assert!(error.contains("1-65535"), "{host}: {error}");
+        }
     }
 
     #[test]
