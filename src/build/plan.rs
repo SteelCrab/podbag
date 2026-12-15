@@ -1005,6 +1005,16 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_stars_in_copy_patterns_stay_within_one_path_component() {
+        for pattern in ["src/*.txt", "src/**.txt"] {
+            assert_eq!(
+                paths(&copy("/d/", &[pattern], "").unwrap()),
+                ["d", "d/a.txt"]
+            );
+        }
+    }
+
+    #[test]
     fn digests_follow_content_not_time() {
         let a = copy("/x", &["src"], "").unwrap().digest();
         let b = copy("/x", &["src"], "").unwrap().digest();

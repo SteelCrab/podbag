@@ -54,7 +54,7 @@ impl Ignore {
             };
             patterns.push(Pattern {
                 exclusion,
-                tokens: compile(&cleaned),
+                tokens: compile(&cleaned, true),
             });
         }
         Ignore { patterns }
@@ -97,7 +97,7 @@ impl Ignore {
 
 /// Go's filepath.Match for one path (`*` and `?` stop at `/`), as `COPY` sources use it.
 pub fn glob(pattern: &str, path: &str) -> bool {
-    matches(&compile(pattern), &path.chars().collect::<Vec<_>>())
+    matches(&compile(pattern, false), &path.chars().collect::<Vec<_>>())
 }
 
 /// True when a `COPY` source has wildcards.
@@ -130,7 +130,7 @@ pub fn clean(path: &str) -> String {
     }
 }
 
-fn compile(pattern: &str) -> Vec<Token> {
+fn compile(pattern: &str, globstar: bool) -> Vec<Token> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -138,7 +138,7 @@ fn compile(pattern: &str) -> Vec<Token> {
         let c = chars[i];
         i += 1;
         match c {
-            '*' if chars.get(i) == Some(&'*') => {
+            '*' if globstar && chars.get(i) == Some(&'*') => {
                 i += 1;
                 if chars.get(i) == Some(&'/') {
                     i += 1;
@@ -149,7 +149,14 @@ fn compile(pattern: &str) -> Vec<Token> {
                     Token::Dirs
                 });
             }
-            '*' => tokens.push(Token::Star),
+            '*' => {
+                if !globstar {
+                    while chars.get(i) == Some(&'*') {
+                        i += 1;
+                    }
+                }
+                tokens.push(Token::Star);
+            }
             '?' => tokens.push(Token::One),
             '\\' if i < chars.len() => {
                 tokens.push(Token::Char(chars[i]));
