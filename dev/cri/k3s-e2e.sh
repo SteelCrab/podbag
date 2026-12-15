@@ -133,7 +133,6 @@ check "job logs" "$(k -n $ns logs job/once)" 'job done'
 k -n $ns wait --for=condition=Ready pod/talker --timeout=180s
 # A pod is ready before cluster DNS can answer: retry the lookup after CoreDNS is ready
 # (a "bad address" right after the talker was ready, as in #416).
-k -n kube-system rollout status deploy/coredns --timeout=300s
 dns_diagnostics() {
   k -n kube-system get pods -o wide || true
   k -n kube-system logs -l k8s-app=kube-dns --tail=40 || true
@@ -142,8 +141,13 @@ dns_diagnostics() {
   k -n $ns get pods -o wide || true
   k -n $ns exec talker -- cat /etc/resolv.conf || true
 }
+if ! k -n kube-system rollout status deploy/coredns --timeout=300s; then
+  echo "FAIL: coredns rollout did not complete"
+  dns_diagnostics
+  exit 1
+fi
 i=0
-until dns=$(k -n $ns exec talker -- nslookup "web.$ns.svc.cluster.local" 2>&1); do
+until dns=$(timeout 10 "$k3s" kubectl -n "$ns" exec talker -- nslookup "web.$ns.svc.cluster.local" 2>&1); do
   i=$((i + 1)); [ $i -lt 60 ] || break; sleep 1
 done
 if [ $i -ge 60 ]; then
