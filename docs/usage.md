@@ -128,6 +128,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 ```sh
 podbag run alpine echo hello                 # pull the image if needed; the container stays
 podbag run --rm -it alpine sh                # an interactive shell, removed when it ends
+podbag run --env-file app.env -e MODE=test alpine env
 podbag run -d --name web nginx:alpine        # in the background
 podbag run -d --restart on-failure:3 myjob   # start again when it fails
 podbag run -m 512m --cpus 1.5 --pids-limit 200 alpine sh                  # limits
@@ -175,6 +176,12 @@ podbag tutorial status                       # the volume and HTTP tutorial
 podbag system docker use                     # point the docker command at podbag
 podbag upgrade                               # update the CLI and installed Desktop
 ```
+
+Both `run` and `create` accept `--env-file FILE` before the image. The caller
+reads UTF-8 `KEY=VALUE` lines, skipping blank lines and lines that start with
+`#`. The value keeps its spaces and any additional `=` characters. When you
+pass more than one file, the last value for each key wins. An explicit
+`--env` value takes precedence over any file value.
 
 ## Coding task sandboxes
 

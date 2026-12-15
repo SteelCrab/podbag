@@ -12,6 +12,7 @@ mod compose;
 mod container;
 mod control;
 mod dockerctx;
+mod env_file;
 mod image;
 #[cfg(unix)]
 mod info;
@@ -36,6 +37,9 @@ mod volume;
 
 use args::{Cli, Cmd};
 use clap::Parser;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+const FORWARDED_ENV_FILE: &str = "PODBAG_FRONTEND_ENV_FILE";
 
 fn migrate(
     from: podbag::client::Choice,
@@ -76,6 +80,15 @@ fn migrate(
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    let forwarded_env_file = {
+        let payload = std::env::var_os(FORWARDED_ENV_FILE);
+        // SAFETY: still at startup. Helpers must not inherit container settings.
+        unsafe { std::env::remove_var(FORWARDED_ENV_FILE) };
+        payload
+    };
+    #[cfg(not(target_os = "linux"))]
+    let forwarded_env_file: Option<std::ffi::OsString> = None;
     #[cfg(target_os = "linux")]
     if std::env::args_os()
         .nth(1)
@@ -150,7 +163,7 @@ fn main() {
     if let Some(code) = windows_front(std::env::args().skip(1).collect()) {
         std::process::exit(code);
     }
-    let cli = Cli::try_parse().unwrap_or_else(|e| {
+    let mut cli = Cli::try_parse().unwrap_or_else(|e| {
         if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("network"))
             && let Ok(args) = std::env::args_os()
                 .skip(1)
@@ -162,6 +175,15 @@ fn main() {
         }
         e.exit()
     });
+    if let Err(e) = apply_run_env_files(
+        &mut cli.cmd,
+        forwarded_env_file
+            .as_deref()
+            .map(std::ffi::OsStr::as_encoded_bytes),
+    ) {
+        eprintln!("podbag: {e}");
+        std::process::exit(e.exit_code());
+    }
     #[cfg(target_os = "linux")]
     let activity = _wsl_activity
         .is_none()
@@ -173,6 +195,34 @@ fn main() {
         let _ = activity.set_modified(std::time::SystemTime::now());
     }
     std::process::exit(code);
+}
+
+fn apply_run_env_files(cmd: &mut Cmd, forwarded: Option<&[u8]>) -> podbag::Result<()> {
+    let (Cmd::Run(args) | Cmd::Create(args)) = cmd else {
+        return Ok(());
+    };
+    if args.env_file.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<(String, String)> = match forwarded {
+        Some(json) => serde_json::from_slice(json).map_err(|_| {
+            podbag::Error::new(
+                podbag::ErrorKind::InvalidInput,
+                "cannot read forwarded environment file entries",
+                "the VM received an invalid environment file payload",
+                "rerun the command from the host",
+            )
+        })?,
+        None => env_file::read(&args.env_file)?,
+    };
+    // The container builder uses the last value for a key. Put explicit -e after all files.
+    let mut env: Vec<_> = entries
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    env.append(&mut args.env);
+    args.env = env;
+    Ok(())
 }
 
 /// On Windows, commands run in podbag's WSL2 distribution; only `vm …`, help and the
@@ -232,13 +282,18 @@ fn windows_front(args: Vec<String>) -> Option<i32> {
             {
                 Some(podbag::windows::forward_observer())
             }
-            Ok(cli) => Some(match wsl_argv(&cli, args) {
-                Ok(argv) => podbag::windows::forward(&argv, &forwarded_logins(&cli)),
-                Err(e) => {
-                    eprintln!("podbag: {e}");
-                    125
-                }
-            }),
+            Ok(cli) => Some(
+                match wsl_argv(&cli, args).and_then(|argv| {
+                    let env = forwarded_environment(&cli).map_err(|e| e.to_string())?;
+                    Ok(podbag::windows::forward(&argv, &env))
+                }) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        eprintln!("podbag: {e}");
+                        125
+                    }
+                },
+            ),
         },
     }
 }
@@ -502,7 +557,13 @@ fn macos_front() -> Option<i32> {
                 Some(125)
             }
             Ok(cli) if runs_here(&cli) => None,
-            Ok(cli) => Some(podbag::macos::cli::forward(mac_command(&cli, args))),
+            Ok(cli) => Some(match mac_command(&cli, args) {
+                Ok(command) => podbag::macos::cli::forward(command),
+                Err(e) => {
+                    eprintln!("podbag: {e}");
+                    e.exit_code()
+                }
+            }),
         },
     }
 }
@@ -523,6 +584,29 @@ fn runs_here(cli: &Cli) -> bool {
             | Cmd::Dashboard(_)
             | Cmd::Vm { .. }
     )
+}
+
+/// Read the caller's file on the host. Send its entries in memory without adding
+/// the values to the command line or requiring the path to be shared with the guest.
+#[cfg(any(target_os = "macos", windows, test))]
+fn forwarded_env_file(cli: &Cli) -> podbag::Result<Option<(String, String)>> {
+    let (Cmd::Run(args) | Cmd::Create(args)) = &cli.cmd else {
+        return Ok(None);
+    };
+    if args.env_file.is_empty() {
+        return Ok(None);
+    }
+    let entries = env_file::read(&args.env_file)?;
+    let payload = serde_json::to_string(&entries).expect("environment file entries are strings");
+    Ok(Some((FORWARDED_ENV_FILE.into(), payload)))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn forwarded_environment(cli: &Cli) -> podbag::Result<Vec<(String, String)>> {
+    let env_file = forwarded_env_file(cli)?;
+    let mut env = forwarded_logins(cli);
+    env.extend(env_file);
+    Ok(env)
 }
 
 /// The Docker create parser stops reading flags at the image. Ignore all container arguments after it.
@@ -648,12 +732,12 @@ fn extended_network(args: &[String], error: &clap::Error) -> Option<Cli> {
 /// What the Mac's side must know of a command it sends to the VM: whether it reads stdin,
 /// the Mac paths it names, and the Mac's values of `-e NAME`.
 #[cfg(target_os = "macos")]
-fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
+fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::Result<podbag::macos::cli::Forward> {
     let mut f = podbag::macos::cli::Forward {
         argv,
         stdin: false,
         paths: Vec::new(),
-        env: forwarded_logins(cli),
+        env: forwarded_environment(cli)?,
     };
     for (i, prefix) in swarm_input_files(cli, &f.argv) {
         let path = &f.argv[i][prefix..];
@@ -777,7 +861,7 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
         } => f.stdin = true,
         _ => {}
     }
-    f
+    Ok(f)
 }
 
 /// `-e NAME` (no value) takes NAME's value from the Mac, as a local `run` takes it from
@@ -1194,6 +1278,43 @@ fn session_helper() -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn forwarded_env_files_use_host_values_without_reopening_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("caller settings.env");
+
+        for command in ["run", "create"] {
+            std::fs::write(&path, "MODE=dev\nVALUE= Grüß = world \nEMPTY=\n").unwrap();
+            let argv = [
+                command.into(),
+                "-e".into(),
+                "MODE=test".into(),
+                format!("--env-file={}", path.display()),
+                "alpine".into(),
+                "echo".into(),
+                "--env-file".into(),
+                "argument".into(),
+            ];
+            let cli = parse(&argv).unwrap();
+            let (key, payload) = forwarded_env_file(&cli).unwrap().unwrap();
+            assert_eq!(key, FORWARDED_ENV_FILE);
+            let guest_argv = wsl_argv(&cli, argv.to_vec()).unwrap();
+            assert_eq!(guest_argv, argv);
+            std::fs::remove_file(&path).unwrap();
+
+            let mut guest = parse(&guest_argv).unwrap();
+            apply_run_env_files(&mut guest.cmd, Some(payload.as_bytes())).unwrap();
+            let (Cmd::Run(args) | Cmd::Create(args)) = guest.cmd else {
+                panic!("expected run or create");
+            };
+            assert_eq!(args.args, ["alpine", "echo", "--env-file", "argument"]);
+            assert_eq!(
+                args.env,
+                ["MODE=dev", "VALUE= Grüß = world ", "EMPTY=", "MODE=test"]
+            );
+        }
+    }
+
     fn via_wsl(args: &[&str]) -> Result<Vec<String>, String> {
         let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let cli = parse(&argv).expect("valid arguments");
@@ -1261,13 +1382,13 @@ mod tests {
             let args = ["sandbox", "mcp", "--repo", "/projects/demo"]
                 .map(str::to_owned)
                 .to_vec();
-            let forward = mac_command(&parse(&args).unwrap(), args);
+            let forward = mac_command(&parse(&args).unwrap(), args).unwrap();
             assert!(forward.stdin);
             assert_eq!(forward.paths, ["/projects/demo"]);
             let args = ["sandbox", "mcp", "--check", "--repo", "/projects/demo"]
                 .map(str::to_owned)
                 .to_vec();
-            let forward = mac_command(&parse(&args).unwrap(), args);
+            let forward = mac_command(&parse(&args).unwrap(), args).unwrap();
             assert!(!forward.stdin);
             assert_eq!(forward.paths, ["/projects/demo"]);
         }
