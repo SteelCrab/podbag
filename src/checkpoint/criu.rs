@@ -66,83 +66,80 @@ fn find_binary(
 /// and CPU bounded even when a debug dump log grows to many megabytes.
 const MAX_LOG_EXCERPT_BYTES: u64 = 64 * 1024;
 
+fn log_errors_with_end(log: &str) -> (String, Option<usize>) {
+    let mut context = std::collections::VecDeque::with_capacity(6);
+    let mut out = Vec::with_capacity(20);
+    let mut last_idx = None;
+    for (idx, line) in log.lines().enumerate() {
+        if line.contains("Error") {
+            while let Some((prev_idx, prev)) = context.pop_front() {
+                if out.len() == 20 {
+                    return (out.join("\n"), last_idx);
+                }
+                out.push(prev);
+                last_idx = Some(prev_idx);
+            }
+            if out.len() == 20 {
+                return (out.join("\n"), last_idx);
+            }
+            out.push(line);
+            last_idx = Some(idx);
+            if out.len() == 20 {
+                return (out.join("\n"), last_idx);
+            }
+        } else {
+            if context.len() == 5 {
+                context.pop_front();
+            }
+            context.push_back((idx, line));
+        }
+    }
+    (out.join("\n"), last_idx)
+}
+
 /// The lines of a CRIU log that explain a failure: each line with `Error` and up to five
 /// lines before it, at most 20 lines (as runc's `logCriuErrors`).
 pub fn log_errors(log: &str) -> String {
-    let mut context = std::collections::VecDeque::with_capacity(6);
-    let mut out = Vec::with_capacity(20);
-    for line in log.lines() {
-        if line.contains("Error") {
-            while let Some(prev) = context.pop_front() {
-                if out.len() == 20 {
-                    return out.join("\n");
-                }
-                out.push(prev);
-            }
-            if out.len() == 20 {
-                return out.join("\n");
-            }
-            out.push(line);
-            if out.len() == 20 {
-                return out.join("\n");
-            }
-        } else {
-            if context.len() == 5 {
-                context.pop_front();
-            }
-            context.push_back(line);
-        }
-    }
-    out.join("\n")
+    log_errors_with_end(log).0
 }
 
 /// The part of a CRIU log worth reporting when a dump is stopped for running out of
-/// time: its last error lines (each with up to five lines before it) plus its last
-/// 20 lines, showing where it got to. Keeping only the first error lines would hide
-/// the stall when CRIU logged a recoverable error early and then stopped, so the
-/// tail is kept after the errors too. When CRIU was stopped mid-dump and logged no
-/// error, this is just the last 20 lines.
+/// time: its error lines followed by the last 20 lines when the log continues past them
+/// (so an early recoverable error does not hide where CRIU stalled), or the last 20
+/// lines when CRIU logged no error.
 pub fn log_excerpt(log: &str) -> String {
-    let lines: Vec<&str> = log.lines().collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    // Indices of the last 20 error-context lines: as in `log_errors`, but keeping
-    // the last error lines rather than the first.
-    let mut context = std::collections::VecDeque::with_capacity(6);
-    let mut errors = std::collections::VecDeque::with_capacity(20);
-    for (i, line) in lines.iter().enumerate() {
-        if line.contains("Error") {
-            while let Some(prev) = context.pop_front() {
-                errors.push_back(prev);
-            }
-            errors.push_back(i);
-            while errors.len() > 20 {
-                errors.pop_front();
-            }
-        } else {
-            if context.len() == 5 {
-                context.pop_front();
-            }
-            context.push_back(i);
+    let (errors, last_err_idx) = log_errors_with_end(log);
+    let mut tail = std::collections::VecDeque::with_capacity(20);
+    for (idx, line) in log.lines().enumerate() {
+        if tail.len() == 20 {
+            tail.pop_front();
         }
+        tail.push_back((idx, line));
     }
-    let tail_start = lines.len().saturating_sub(20);
-    if errors.is_empty() {
-        return lines[tail_start..].join("\n");
-    }
-    // The last error lines, with the tail after them (lines in both only once).
-    let mut keep = vec![false; lines.len()];
-    for &i in &errors {
-        keep[i] = true;
-    }
-    keep[tail_start..].fill(true);
-    lines
-        .iter()
-        .zip(&keep)
-        .filter_map(|(line, &k)| k.then_some(*line))
+    let Some(last_err_idx) = last_err_idx else {
+        return tail
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    let tail_after: Vec<(usize, &str)> = tail
+        .into_iter()
+        .filter(|(idx, _)| *idx > last_err_idx)
+        .collect();
+    let Some(&(first_tail_idx, _)) = tail_after.first() else {
+        return errors;
+    };
+    let tail_text = tail_after
+        .into_iter()
+        .map(|(_, line)| line)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if first_tail_idx > last_err_idx + 1 {
+        format!("{errors}\n...\n{tail_text}")
+    } else {
+        format!("{errors}\n{tail_text}")
+    }
 }
 
 /// Read at most the last [`MAX_LOG_EXCERPT_BYTES`] of a CRIU log file and extract
@@ -581,31 +578,28 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        // With an error: the error lines are kept.
+        // With an error near the end: the error lines plus any trailing lines without duplication.
         let mut lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
         lines[7] = "Error (criu/mount.c:1): no mapping".to_string();
-        assert!(log_excerpt(&lines.join("\n")).contains("Error (criu/mount.c:1)"));
+        let excerpt = log_excerpt(&lines.join("\n"));
+        assert_eq!(excerpt, lines[2..10].join("\n"));
         assert_eq!(log_excerpt(""), "");
     }
 
     #[test]
-    fn log_excerpt_keeps_last_errors_and_the_tail_after_an_early_error() {
-        // A recoverable error early, then routine lines up to the stall: both
-        // the error (with what led to it) and where the dump stopped survive.
-        let mut lines: Vec<String> = (1..=50).map(|i| format!("line {i}")).collect();
-        lines[7] = "Error (criu/mount.c:1): no mapping".to_string();
+    fn log_excerpt_appends_tail_after_early_recoverable_error() {
+        let mut lines: Vec<String> = (1..=60).map(|i| format!("step {i}")).collect();
+        lines[2] = "Error (criu/files.c:1): recoverable probe error".to_string();
         let excerpt = log_excerpt(&lines.join("\n"));
-        assert!(excerpt.contains("line 3"), "{excerpt}");
-        assert!(excerpt.contains("Error (criu/mount.c:1)"), "{excerpt}");
-        assert!(excerpt.ends_with("line 50"), "{excerpt}");
+        assert!(excerpt.contains("recoverable probe error"));
+        assert!(excerpt.contains("\n...\n"));
+        assert!(excerpt.contains("step 41"));
+        assert!(excerpt.ends_with("step 60"));
 
-        // Many errors: the last error lines are kept, not the first 20.
-        let mut lines: Vec<String> = (1..=30).map(|i| format!("Error {i}")).collect();
-        lines.extend((1..=30).map(|i| format!("after {i}")));
-        let excerpt = log_excerpt(&lines.join("\n"));
-        assert!(excerpt.starts_with("Error 11\n"), "{excerpt}");
-        assert!(excerpt.contains("Error 30"), "{excerpt}");
-        assert!(excerpt.ends_with("after 30"), "{excerpt}");
+        // When the error is already on the final line, do not repeat it.
+        let mut end_err: Vec<String> = (1..=30).map(|i| format!("step {i}")).collect();
+        end_err[29] = "Error (criu/cr-dump.c:2): fatal at end".to_string();
+        assert_eq!(log_excerpt(&end_err.join("\n")), end_err[24..30].join("\n"));
     }
 
     #[test]

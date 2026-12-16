@@ -2992,6 +2992,10 @@ fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
         .args(["-n", "tail", "-c", "65536"])
         .arg(&path)
         .output();
+    format_staged_dump_log(out)
+}
+
+fn format_staged_dump_log(out: std::io::Result<std::process::Output>) -> String {
     match out {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -3003,22 +3007,22 @@ fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
             }
         }
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stderr = stderr.trim();
-            if stderr.contains("No such file or directory") {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            if err.contains("No such file or directory") {
                 "(staged dump.log unavailable: removed with the staging directory; \
-                  see the dump log excerpt in the RPC error above)"
+                 see the dump log excerpt in the RPC error above)"
                     .to_string()
-            } else if stderr.is_empty() {
-                format!("(staged dump.log unavailable: tail exited with {})", out.status)
+            } else if err.is_empty() {
+                format!("(could not read staged dump.log: exit {})", out.status)
             } else {
                 format!(
-                    "(staged dump.log unavailable: tail exited with {}: {stderr})",
+                    "(could not read staged dump.log: exit {}; stderr: {err})",
                     out.status
                 )
             }
         }
-        Err(err) => format!("(staged dump.log unavailable: could not run sudo tail: {err})"),
+        Err(err) => format!("(could not read staged dump.log: failed to run sudo tail: {err})"),
     }
 }
 
@@ -4304,5 +4308,60 @@ mod cri_grpc_client_tests {
             panic!("failed to decode CheckpointContainerResponse: {err}");
         }
         join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_staged_dump_log_distinguishes_missing_from_other_errors() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok_out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"line 1\nline 2\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(format_staged_dump_log(Ok(ok_out)), "line 1\nline 2");
+
+        let empty_out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            format_staged_dump_log(Ok(empty_out)),
+            "(staged dump.log is empty)"
+        );
+
+        let missing_out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"tail: cannot open '/tmp/dump.log' for reading: No such file or directory\n"
+                .to_vec(),
+        };
+        assert!(
+            format_staged_dump_log(Ok(missing_out)).contains("removed with the staging directory")
+        );
+
+        let sudo_prompt = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"sudo: a password is required\n".to_vec(),
+        };
+        let sudo_msg = format_staged_dump_log(Ok(sudo_prompt));
+        assert!(
+            sudo_msg.contains("exit"),
+            "expected exit status: {sudo_msg}"
+        );
+        assert!(
+            sudo_msg.contains("sudo: a password is required"),
+            "expected sudo stderr: {sudo_msg}"
+        );
+        assert!(!sudo_msg.contains("removed with the staging directory"));
+
+        let spawn_err = format_staged_dump_log(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert!(spawn_err.contains("permission denied"));
+        assert!(!spawn_err.contains("removed with the staging directory"));
     }
 }
