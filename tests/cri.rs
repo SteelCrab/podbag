@@ -631,8 +631,6 @@ fn crictl_attaches_to_a_terminal() {
     drop(setup);
 }
 
-/// A Bidirectional mount sends the container's mounts to the host and to a HostToContainer
-/// reader of the same path; a source that is not shared is refused at start.
 /// Percent-decode a gRPC `grpc-message` header/trailer value so CRIU
 /// diagnostics (newlines, `%`, UTF-8) remain readable.
 fn percent_decode_grpc_message(raw: &str) -> String {
@@ -3004,9 +3002,23 @@ fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
                 excerpt
             }
         }
-        _ => "(staged dump.log unavailable: removed with the staging directory; \
-              see the dump log excerpt in the RPC error above)"
-            .to_string(),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = stderr.trim();
+            if stderr.contains("No such file or directory") {
+                "(staged dump.log unavailable: removed with the staging directory; \
+                  see the dump log excerpt in the RPC error above)"
+                    .to_string()
+            } else if stderr.is_empty() {
+                format!("(staged dump.log unavailable: tail exited with {})", out.status)
+            } else {
+                format!(
+                    "(staged dump.log unavailable: tail exited with {}: {stderr})",
+                    out.status
+                )
+            }
+        }
+        Err(err) => format!("(staged dump.log unavailable: could not run sudo tail: {err})"),
     }
 }
 

@@ -97,21 +97,52 @@ pub fn log_errors(log: &str) -> String {
 }
 
 /// The part of a CRIU log worth reporting when a dump is stopped for running out of
-/// time: its error lines, or (when CRIU was stopped mid-dump and logged no error)
-/// its last 20 lines, showing where it got to.
+/// time: its last error lines (each with up to five lines before it) plus its last
+/// 20 lines, showing where it got to. Keeping only the first error lines would hide
+/// the stall when CRIU logged a recoverable error early and then stopped, so the
+/// tail is kept after the errors too. When CRIU was stopped mid-dump and logged no
+/// error, this is just the last 20 lines.
 pub fn log_excerpt(log: &str) -> String {
-    let errors = log_errors(log);
-    if !errors.is_empty() {
-        return errors;
+    let lines: Vec<&str> = log.lines().collect();
+    if lines.is_empty() {
+        return String::new();
     }
-    let mut tail = std::collections::VecDeque::with_capacity(20);
-    for line in log.lines() {
-        if tail.len() == 20 {
-            tail.pop_front();
+    // Indices of the last 20 error-context lines: as in `log_errors`, but keeping
+    // the last error lines rather than the first.
+    let mut context = std::collections::VecDeque::with_capacity(6);
+    let mut errors = std::collections::VecDeque::with_capacity(20);
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains("Error") {
+            while let Some(prev) = context.pop_front() {
+                errors.push_back(prev);
+            }
+            errors.push_back(i);
+            while errors.len() > 20 {
+                errors.pop_front();
+            }
+        } else {
+            if context.len() == 5 {
+                context.pop_front();
+            }
+            context.push_back(i);
         }
-        tail.push_back(line);
     }
-    tail.into_iter().collect::<Vec<_>>().join("\n")
+    let tail_start = lines.len().saturating_sub(20);
+    if errors.is_empty() {
+        return lines[tail_start..].join("\n");
+    }
+    // The last error lines, with the tail after them (lines in both only once).
+    let mut keep = vec![false; lines.len()];
+    for &i in &errors {
+        keep[i] = true;
+    }
+    keep[tail_start..].fill(true);
+    lines
+        .iter()
+        .zip(&keep)
+        .filter_map(|(line, &k)| k.then_some(*line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Read at most the last [`MAX_LOG_EXCERPT_BYTES`] of a CRIU log file and extract
@@ -294,7 +325,7 @@ impl Swrk {
                     ErrorKind::Runtime,
                     TOO_SLOW,
                     why,
-                    format!("give it a longer timeout, or see {}", log.display()),
+                    "give it a longer timeout",
                 ));
             }
             let Some((resp, fd)) = self.receive()? else {
@@ -550,11 +581,31 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        // With an error: the error lines, not the tail.
+        // With an error: the error lines are kept.
         let mut lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
         lines[7] = "Error (criu/mount.c:1): no mapping".to_string();
         assert!(log_excerpt(&lines.join("\n")).contains("Error (criu/mount.c:1)"));
         assert_eq!(log_excerpt(""), "");
+    }
+
+    #[test]
+    fn log_excerpt_keeps_last_errors_and_the_tail_after_an_early_error() {
+        // A recoverable error early, then routine lines up to the stall: both
+        // the error (with what led to it) and where the dump stopped survive.
+        let mut lines: Vec<String> = (1..=50).map(|i| format!("line {i}")).collect();
+        lines[7] = "Error (criu/mount.c:1): no mapping".to_string();
+        let excerpt = log_excerpt(&lines.join("\n"));
+        assert!(excerpt.contains("line 3"), "{excerpt}");
+        assert!(excerpt.contains("Error (criu/mount.c:1)"), "{excerpt}");
+        assert!(excerpt.ends_with("line 50"), "{excerpt}");
+
+        // Many errors: the last error lines are kept, not the first 20.
+        let mut lines: Vec<String> = (1..=30).map(|i| format!("Error {i}")).collect();
+        lines.extend((1..=30).map(|i| format!("after {i}")));
+        let excerpt = log_excerpt(&lines.join("\n"));
+        assert!(excerpt.starts_with("Error 11\n"), "{excerpt}");
+        assert!(excerpt.contains("Error 30"), "{excerpt}");
+        assert!(excerpt.ends_with("after 30"), "{excerpt}");
     }
 
     #[test]

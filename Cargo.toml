@@ -82,7 +82,7 @@ bytes = "1"
 h2 = "0.4"
 hickory-proto = "0.26.3"
 socket2 = "0.6"
-tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "process"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "process", "time"] }
 rustix = { version = "1", features = ["fs", "mount", "net", "pipe", "process", "system", "thread"] }
 
 # The macOS front end: Virtualization.framework for the Linux VM.
