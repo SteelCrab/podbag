@@ -47,7 +47,7 @@ pub fn bundle_config(
         |list: Vec<String>| -> Vec<String> { list.into_iter().map(|p| format!("/{p}")).collect() };
     linux["maskedPaths"] = json!(absolute(masked));
     linux["readonlyPaths"] = json!(absolute(read_only));
-    if let Some(seccomp) = seccomp(spec, keep)? {
+    if let Some(seccomp) = seccomp(spec, keep, crate::seccomp::native())? {
         linux["seccomp"] = seccomp;
     }
     let mut config = json!({
@@ -338,15 +338,26 @@ pub fn unified(files: &BTreeMap<String, String>, swap: bool) -> BTreeMap<String,
 /// to this container, else podbag's default filter as an OCI profile: its deny list, then
 /// its argument rules (no AF_VSOCK sockets; without CAP_SYS_ADMIN, no new namespaces by
 /// clone, and clone3 answers ENOSYS so that the C library falls back to clone). None when
-/// seccomp is off (`Unconfined`) or the container is privileged.
-fn seccomp(spec: &ContainerSpec, keep: u64) -> Result<Option<Value>> {
+/// seccomp is off (`Unconfined`) or the container is privileged. Refused when podbag has
+/// no filter for this CPU (`arch` is `None`), as in podbag's own runtime, rather than
+/// running the container unconfined.
+fn seccomp(
+    spec: &ContainerSpec,
+    keep: u64,
+    arch: Option<crate::seccomp::Arch>,
+) -> Result<Option<Value>> {
     use crate::seccomp::{self, Arch};
     if !spec.security.seccomp || spec.security.privileged {
         return Ok(None);
     }
-    let Some(arch) = seccomp::native() else {
-        return Ok(None);
-    };
+    let arch = arch.ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            "cannot apply the seccomp filter",
+            "podbag has no filter for this CPU type",
+            "run with --security-opt seccomp=unconfined",
+        )
+    })?;
     if let Some(profile) = &spec.security.seccomp_profile {
         let kernel = crate::linux::kernel_version();
         return seccomp::profile::to_oci(profile, arch, keep, kernel).map(Some);
@@ -790,6 +801,34 @@ mod tests {
         assert!(plain["process"].get("apparmorProfile").is_none());
         assert!(plain["process"].get("selinuxLabel").is_none());
         assert!(plain["linux"].get("mountLabel").is_none());
+    }
+
+    #[test]
+    fn seccomp_without_a_filter_for_the_cpu_is_refused() {
+        let spec = pod_spec();
+        let keep = kept_capabilities(&spec).unwrap();
+        // RuntimeDefault and a Localhost profile alike: no filter, no container.
+        let refused = seccomp(&spec, keep, None).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Unsupported);
+        assert_eq!(refused.why, "podbag has no filter for this CPU type");
+        let mut localhost = spec.clone();
+        localhost.security.seccomp_profile = Some(
+            crate::seccomp::profile::parse(
+                r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            seccomp(&localhost, keep, None).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+        // Unconfined and privileged containers still get no profile.
+        let mut unconfined = spec.clone();
+        unconfined.security.seccomp = false;
+        assert!(seccomp(&unconfined, keep, None).unwrap().is_none());
+        let mut privileged = spec;
+        privileged.security.privileged = true;
+        assert!(seccomp(&privileged, keep, None).unwrap().is_none());
     }
 
     #[test]
