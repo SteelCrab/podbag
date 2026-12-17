@@ -130,6 +130,8 @@ pub fn parse(text: &str, file: &str) -> Result<Dockerfile> {
             "fix the Dockerfile",
         )
     };
+    // An editor may save the file with a UTF-8 byte order mark; BuildKit skips it too.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
     let (escape, first) = directives(&lines).map_err(|(n, why)| fail(n, why))?;
     let logical = join_lines(&lines, first, escape).map_err(|(n, why)| fail(n, why))?;
@@ -645,6 +647,23 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text, "Dockerfile").unwrap_err().why
+    }
+
+    #[test]
+    fn accepts_a_leading_byte_order_mark() {
+        let plain = parse("FROM scratch\n", "Dockerfile").unwrap();
+        assert_eq!(plain.stages[0].base, "scratch");
+        let marked = parse("\u{feff}FROM scratch\n", "Dockerfile").unwrap();
+        assert_eq!(marked.stages[0].base, "scratch");
+        let with_directive = parse(
+            "\u{feff}# syntax=docker/dockerfile:1\nFROM scratch\n",
+            "Dockerfile",
+        )
+        .unwrap();
+        assert_eq!(with_directive.stages[0].base, "scratch");
+        // A mark inside a later quoted argument is part of the instruction.
+        let inner = parse("FROM alpine\nRUN echo \u{feff}x\n", "Dockerfile").unwrap();
+        assert_eq!(inner.stages[0].instructions[0].text, "RUN echo \u{feff}x");
     }
 
     #[test]
