@@ -283,7 +283,7 @@ fn normalize(server: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(s);
-    let host = s.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let host = s.split(['/', '#', '?']).next().unwrap_or("").to_ascii_lowercase();
     match host.as_str() {
         "index.docker.io" | "registry-1.docker.io" | "registry.hub.docker.com" => {
             "docker.io".into()

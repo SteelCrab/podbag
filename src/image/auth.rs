@@ -172,7 +172,7 @@ pub fn registry_of(server: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(s);
-    let host = s.split('/').next().unwrap_or("");
+    let host = s.split(['/', '#', '?']).next().unwrap_or("");
     match host {
         ""
         | "docker.io"
@@ -687,6 +687,8 @@ mod tests {
         }
         assert_eq!(registry_of("https://ghcr.io"), "ghcr.io");
         assert_eq!(registry_of("http://localhost:5000/v2/"), "localhost:5000");
+        assert_eq!(registry_of("https://registry.example.com#stable"), "registry.example.com");
+        assert_eq!(registry_of("https://registry.example.com/#stable"), "registry.example.com");
         assert_eq!(key_of("localhost:5000"), "localhost:5000");
     }
 
