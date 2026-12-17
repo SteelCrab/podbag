@@ -77,6 +77,8 @@
   "kube.localReset": "클러스터 초기화",
   "kube.localProvisioned": "클러스터 생성 완료",
   "kube.localIncomplete": "설정 미완료",
+  "kube.localStopped": "클러스터 중지됨",
+  "kube.localMissing": "클러스터를 찾을 수 없음",
   "kube.localCreating": "클러스터 생성 중…",
   "kube.localResetting": "클러스터 초기화 중…",
   "kube.localRemoving": "클러스터 삭제 중…",

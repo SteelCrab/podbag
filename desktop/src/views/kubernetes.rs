@@ -568,7 +568,20 @@ pub fn clusters(d: &Desktop) -> Vec<Cluster> {
     if let Some(c) = local {
         let (state, tone, detail) = match d.local_kube.change_running() {
             Some(key) => (d.t(key), Tone::Quiet, String::new()),
-            None if !c.ready => (d.t("kube.localIncomplete"), Tone::Warn, String::new()),
+            None if !c.ready => {
+                use podbag_desktop_core::kubernetes::ClusterState;
+                match c.state {
+                    ClusterState::Incomplete => {
+                        (d.t("kube.localIncomplete"), Tone::Warn, String::new())
+                    }
+                    ClusterState::Stopped => (d.t("kube.localStopped"), Tone::Warn, String::new()),
+                    ClusterState::Missing => (d.t("kube.localMissing"), Tone::Bad, String::new()),
+                    ClusterState::Unreachable => {
+                        (d.t("kube.unreachable"), Tone::Bad, String::new())
+                    }
+                    ClusterState::Ready => reach(d, &c.context),
+                }
+            }
             None => reach(d, &c.context),
         };
         out.push(Cluster {

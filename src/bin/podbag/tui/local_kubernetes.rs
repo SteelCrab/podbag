@@ -1,6 +1,8 @@
 //! Manage the same local cluster as Desktop, independently of the browsing context.
 use super::dialog::{Error, Result, Screen};
-use podbag::dashboard::local_kubernetes::{self as local, LocalAction, LocalCluster, Runtime};
+use podbag::dashboard::local_kubernetes::{
+    self as local, ClusterState, LocalAction, LocalCluster, Runtime,
+};
 
 use ratatui::{crossterm::event, widgets::Paragraph};
 use std::{
@@ -188,10 +190,12 @@ fn create_form(ui: &mut Screen) -> Result<LocalAction> {
 }
 
 fn manage(ui: &mut Screen, cluster: &LocalCluster) -> Result<(LocalAction, &'static str)> {
-    let state = if cluster.ready {
-        "kube.localProvisioned"
-    } else {
-        "kube.localIncomplete"
+    let state = match cluster.state {
+        ClusterState::Ready => "kube.localProvisioned",
+        ClusterState::Incomplete => "kube.localIncomplete",
+        ClusterState::Stopped => "kube.localStopped",
+        ClusterState::Missing => "kube.localMissing",
+        ClusterState::Unreachable => "kube.unreachable",
     };
     let mut title = format!(
         "{} · {} · {}: {}",

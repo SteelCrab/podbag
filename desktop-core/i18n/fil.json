@@ -77,6 +77,8 @@
   "kube.localReset": "I-reset ang cluster",
   "kube.localProvisioned": "Nagawa na ang cluster",
   "kube.localIncomplete": "Hindi kumpleto ang setup",
+  "kube.localStopped": "Nahinto ang cluster",
+  "kube.localMissing": "Nawawala ang cluster",
   "kube.localCreating": "Ginagawa ang cluster…",
   "kube.localResetting": "Nire-reset ang cluster…",
   "kube.localRemoving": "Inaalis ang cluster…",

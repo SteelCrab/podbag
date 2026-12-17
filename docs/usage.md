@@ -1526,6 +1526,10 @@ podbag kube create --runtime podbag     # Experimental: podbag runs the pods
 podbag kube create --help               # Engine, runtime and Kubernetes version options
 ```
 
+`podbag kube status` checks that the cluster's node containers are running on its saved
+engine and that the Kubernetes API server answers `/readyz`. It reports `ready` alongside
+`state` (`ready`, `incomplete`, `stopped`, `missing`, or `unreachable`).
+
 `podbag kube reset` recreates the managed cluster with its saved settings.
 `podbag kube delete` removes it. Both commands erase its workloads and data.
 Pass `--context <managed-context>` to either command to require the exact context

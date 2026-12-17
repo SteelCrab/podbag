@@ -54,6 +54,16 @@ struct Record {
     ready: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusterState {
+    Ready,
+    Incomplete,
+    Stopped,
+    Missing,
+    Unreachable,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalCluster {
@@ -63,17 +73,19 @@ pub struct LocalCluster {
     pub provider: Provider,
     pub runtime: Runtime,
     pub ready: bool,
+    pub state: ClusterState,
 }
 
-impl From<Record> for LocalCluster {
-    fn from(record: Record) -> Self {
+impl LocalCluster {
+    fn from_record(record: Record, state: ClusterState) -> Self {
         Self {
             context: format!("kind-{}", record.name),
             version: record.version,
             nodes: record.nodes,
             provider: record.provider,
             runtime: record.runtime,
-            ready: record.ready,
+            ready: state == ClusterState::Ready,
+            state,
         }
     }
 }
@@ -91,7 +103,86 @@ pub(super) fn kubeconfig() -> Option<PathBuf> {
 }
 
 pub fn status() -> Result<Option<LocalCluster>, String> {
-    Ok(read(&directory()?)?.map(LocalCluster::from))
+    status_in(&directory()?, &run)
+}
+
+fn status_in(
+    dir: &Path,
+    run: &impl Fn(&mut Command) -> Result<String, String>,
+) -> Result<Option<LocalCluster>, String> {
+    let Some(record) = read(dir)? else {
+        return Ok(None);
+    };
+    let state = if !record.ready {
+        ClusterState::Incomplete
+    } else {
+        live_state(dir, &record, run)
+    };
+    Ok(Some(LocalCluster::from_record(record, state)))
+}
+
+/// Probe the saved engine, node containers, and Kubernetes API server without mutating
+/// state or starting the managed VM.
+fn live_state(
+    dir: &Path,
+    record: &Record,
+    run: &impl Fn(&mut Command) -> Result<String, String>,
+) -> ClusterState {
+    let Ok(current) = engine(&record.host, record.provider, run) else {
+        return ClusterState::Unreachable;
+    };
+    if current.id != record.engine_id || current.provider != record.provider {
+        return ClusterState::Unreachable;
+    }
+    let Ok(kind_host) = KindHost::open(&record.host, record.provider) else {
+        return ClusterState::Unreachable;
+    };
+    let Ok(mut ps) = docker_command("docker", &kind_host.socket) else {
+        return ClusterState::Unreachable;
+    };
+    ps.args([
+        "ps",
+        "--all",
+        "--filter",
+        &format!("label=io.x-k8s.kind.cluster={}", record.name),
+        "--format",
+        "{{.State}}",
+    ]);
+    let Ok(output) = run(&mut ps) else {
+        return ClusterState::Unreachable;
+    };
+    let states: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if states.is_empty() || states.len() < usize::from(record.nodes) {
+        return ClusterState::Missing;
+    }
+    if states
+        .iter()
+        .any(|state| !state.eq_ignore_ascii_case("running"))
+    {
+        return ClusterState::Stopped;
+    }
+    let config = dir.join("kubeconfig");
+    if !config.is_file() {
+        return ClusterState::Missing;
+    }
+    let Ok(mut kubectl) = host_command("kubectl") else {
+        return ClusterState::Unreachable;
+    };
+    kubectl.arg("--kubeconfig").arg(&config).args([
+        "--context",
+        &format!("kind-{}", record.name),
+        "get",
+        "--raw=/readyz",
+        "--request-timeout=5s",
+    ]);
+    match run(&mut kubectl) {
+        Ok(response) if response.trim() == "ok" => ClusterState::Ready,
+        _ => ClusterState::Unreachable,
+    }
 }
 
 pub enum LocalAction {
@@ -444,7 +535,7 @@ fn provision(
     }
     record.ready = true;
     save(dir, &record)?;
-    Ok(record.into())
+    Ok(LocalCluster::from_record(record, ClusterState::Ready))
 }
 
 /// What a failed `kind create` means for the user, with the Podbag runtime's two causes
@@ -886,6 +977,224 @@ mod tests {
         }
     }
 
+    fn write_test_record(dir: &Path, name: &str, nodes: u8, ready: bool) {
+        let record = Record {
+            name: name.into(),
+            version: Some("v1.35.8".into()),
+            nodes,
+            host: TEST_HOST.into(),
+            engine_id: "engine-one".into(),
+            provider: Provider::Docker,
+            runtime: Runtime::Containerd,
+            ready,
+        };
+        save(dir, &record).unwrap();
+    }
+
+    #[test]
+    fn status_returns_none_when_no_cluster_record_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let called = Cell::new(false);
+        let run = |_: &mut Command| -> Result<String, String> {
+            called.set(true);
+            Ok(String::new())
+        };
+        assert_eq!(status_in(dir.path(), &run).unwrap(), None);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn status_reports_incomplete_without_probing_when_record_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, false);
+        let called = Cell::new(false);
+        let run = |_: &mut Command| -> Result<String, String> {
+            called.set(true);
+            Ok(String::new())
+        };
+        let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+        assert!(!cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Incomplete);
+        assert_eq!(cluster.context, "kind-podbag-abcdefgh1234");
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn status_reports_ready_when_nodes_run_and_api_answers_readyz() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 2, true);
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+        let calls = RefCell::new(Vec::new());
+        let run = |command: &mut Command| -> Result<String, String> {
+            let program = command.get_program().to_str().unwrap().to_owned();
+            let args: Vec<&str> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            calls.borrow_mut().push(format!("{program} {}", args[0]));
+            match (program.as_str(), args[0]) {
+                ("docker", "info") => {
+                    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+                    assert_eq!(env[std::ffi::OsStr::new("DOCKER_HOST")].unwrap(), TEST_HOST);
+                    Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
+                }
+                ("docker", "ps") => {
+                    assert_eq!(
+                        args,
+                        [
+                            "ps",
+                            "--all",
+                            "--filter",
+                            "label=io.x-k8s.kind.cluster=podbag-abcdefgh1234",
+                            "--format",
+                            "{{.State}}",
+                        ]
+                    );
+                    Ok("running\nrunning\n".into())
+                }
+                ("kubectl", "--kubeconfig") => {
+                    assert_eq!(Path::new(args[1]), dir.path().join("kubeconfig"));
+                    assert_eq!(
+                        &args[2..],
+                        [
+                            "--context",
+                            "kind-podbag-abcdefgh1234",
+                            "get",
+                            "--raw=/readyz",
+                            "--request-timeout=5s",
+                        ]
+                    );
+                    Ok("ok\n".into())
+                }
+                _ => panic!("unexpected command: {program} {args:?}"),
+            }
+        };
+        let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+        assert!(cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Ready);
+        assert_eq!(
+            calls.into_inner(),
+            ["docker info", "docker ps", "kubectl --kubeconfig"]
+        );
+    }
+
+    #[test]
+    fn status_reports_stopped_when_any_node_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+        for (nodes, ps_out) in [(1, "exited\n"), (2, "running\nexited\n"), (1, "paused\n")] {
+            write_test_record(dir.path(), "podbag-abcdefgh1234", nodes, true);
+            let calls = RefCell::new(Vec::new());
+            let run = |command: &mut Command| -> Result<String, String> {
+                let program = command.get_program().to_str().unwrap();
+                let first = command.get_args().next().unwrap().to_str().unwrap();
+                calls.borrow_mut().push(format!("{program} {first}"));
+                match (program, first) {
+                    ("docker", "info") => {
+                        Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
+                    }
+                    ("docker", "ps") => Ok(ps_out.into()),
+                    _ => panic!("unexpected command: {program} {first}"),
+                }
+            };
+            let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+            assert!(!cluster.ready);
+            assert_eq!(cluster.state, ClusterState::Stopped);
+            assert_eq!(calls.into_inner(), ["docker info", "docker ps"]);
+        }
+    }
+
+    #[test]
+    fn status_reports_missing_when_nodes_or_kubeconfig_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+        // No containers left (cluster deleted outside Podbag) and partial missing node (1 of 2).
+        for (nodes, ps_out) in [(1, ""), (2, "running\n")] {
+            write_test_record(dir.path(), "podbag-abcdefgh1234", nodes, true);
+            let run = |command: &mut Command| -> Result<String, String> {
+                match (
+                    command.get_program().to_str().unwrap(),
+                    command.get_args().next().unwrap().to_str().unwrap(),
+                ) {
+                    ("docker", "info") => {
+                        Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
+                    }
+                    ("docker", "ps") => Ok(ps_out.into()),
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            };
+            let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+            assert!(!cluster.ready);
+            assert_eq!(cluster.state, ClusterState::Missing);
+        }
+
+        // Running node container but private kubeconfig was removed.
+        fs::remove_file(dir.path().join("kubeconfig")).unwrap();
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, true);
+        let run = |command: &mut Command| -> Result<String, String> {
+            match (
+                command.get_program().to_str().unwrap(),
+                command.get_args().next().unwrap().to_str().unwrap(),
+            ) {
+                ("docker", "info") => {
+                    Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
+                }
+                ("docker", "ps") => Ok("running\n".into()),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        };
+        let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+        assert!(!cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Missing);
+    }
+
+    #[test]
+    fn status_reports_unreachable_when_engine_or_api_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, true);
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+
+        // Engine unreachable.
+        let down = |_: &mut Command| -> Result<String, String> {
+            Err("docker: cannot connect to daemon".into())
+        };
+        let cluster = status_in(dir.path(), &down).unwrap().unwrap();
+        assert!(!cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Unreachable);
+
+        // Engine ID mismatch.
+        let wrong_engine = |command: &mut Command| -> Result<String, String> {
+            assert_eq!(command.get_args().next().unwrap(), "info");
+            Ok(serde_json::json!({"os": "linux", "id": "engine-two"}).to_string())
+        };
+        let cluster = status_in(dir.path(), &wrong_engine).unwrap().unwrap();
+        assert!(!cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Unreachable);
+
+        // Node running, but /readyz fails or returns non-ok.
+        for readyz_result in [
+            Err("kubectl: connection refused".into()),
+            Ok("[-]etcd failed\n".into()),
+        ] {
+            let run = |command: &mut Command| -> Result<String, String> {
+                match (
+                    command.get_program().to_str().unwrap(),
+                    command.get_args().next().unwrap().to_str().unwrap(),
+                ) {
+                    ("docker", "info") => {
+                        Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
+                    }
+                    ("docker", "ps") => Ok("running\n".into()),
+                    ("kubectl", "--kubeconfig") => readyz_result.clone(),
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            };
+            let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+            assert!(!cluster.ready);
+            assert_eq!(cluster.state, ClusterState::Unreachable);
+        }
+    }
+
     #[test]
     fn interrupted_creation_keeps_a_recoverable_ownership_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -1066,7 +1375,10 @@ mod tests {
         assert!(saved.contains(r#""runtime":"podbag""#), "{saved}");
         let read_back = read(dir.path()).unwrap().unwrap();
         assert_eq!(read_back.runtime, Runtime::Podbag);
-        assert_eq!(LocalCluster::from(read_back).runtime, Runtime::Podbag);
+        assert_eq!(
+            LocalCluster::from_record(read_back, ClusterState::Ready).runtime,
+            Runtime::Podbag
+        );
     }
 
     #[test]
