@@ -108,6 +108,15 @@ pub fn run(cmd: NetworkCmd) -> i32 {
         // Containers need Linux.
         #[cfg(not(unix))]
         NetworkCmd::Connect { .. } | NetworkCmd::Disconnect { .. } => crate::unsupported(),
+        // `host` and `none` have no stored record, but `network ls` lists them.
+        NetworkCmd::Inspect { name } if matches!(name.as_str(), "host" | "none") => {
+            let json = podbag::api::objects::special_network_json(&name);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json).unwrap_or_default()
+            );
+            0
+        }
         NetworkCmd::Inspect { name } => match Network::get(&name) {
             Ok(n) => {
                 println!("{}", serde_json::to_string_pretty(&n).unwrap_or_default());
