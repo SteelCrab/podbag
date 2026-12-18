@@ -75,6 +75,7 @@ struct State {
     stalled: HashSet<String>,
     delays: HashMap<String, Duration>,
     padded: HashMap<String, usize>,
+    search_descriptions: Option<Vec<String>>,
     requests: Vec<String>,
     auth: Auth,
     /// (repository, digest): the blobs each repository holds, for HEAD, mounts and
@@ -254,6 +255,11 @@ impl FakeRegistry {
             .unwrap()
             .padded
             .insert(digest.to_string(), extra);
+    }
+
+    /// The descriptions search results get, in order. Others keep "image N".
+    pub fn set_search_descriptions(&self, descriptions: Vec<String>) {
+        self.state.lock().unwrap().search_descriptions = Some(descriptions);
     }
 
     /// Requests seen so far, as "<METHOD> <path without query>".
@@ -565,10 +571,16 @@ fn serve(stream: TcpStream, state: &Mutex<State>, host: &str) {
     if req.path == "/v1/search" {
         let q = req.param("q").unwrap_or("").to_string();
         let n: usize = req.param("n").and_then(|n| n.parse().ok()).unwrap_or(25);
+        let descriptions = st.search_descriptions.clone();
         let results: Vec<serde_json::Value> = (0..3)
             .map(|i| {
+                let description = descriptions
+                    .as_ref()
+                    .and_then(|d| d.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| format!("image {i}"));
                 serde_json::json!({
-                    "name": format!("{q}-{i}"), "description": format!("image {i}"),
+                    "name": format!("{q}-{i}"), "description": description,
                     "star_count": 10 - i, "is_official": i == 0, "is_automated": false
                 })
             })

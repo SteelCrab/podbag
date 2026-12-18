@@ -238,6 +238,17 @@ pub fn tag(source: &str, target: &str) -> i32 {
     }
 }
 
+/// A search result's description, on one line and at most 45 characters unless the whole
+/// text is asked for.
+fn description_cell(description: &str, no_trunc: bool) -> String {
+    let description = description.replace(['\n', '\r'], " ");
+    if no_trunc || description.chars().count() <= 45 {
+        description
+    } else {
+        format!("{}...", description.chars().take(42).collect::<String>())
+    }
+}
+
 pub fn search(term: &str, limit: u32, no_trunc: bool) -> i32 {
     let found = match registry::search(term, limit) {
         Ok(found) => found,
@@ -246,15 +257,9 @@ pub fn search(term: &str, limit: u32, no_trunc: bool) -> i32 {
     let rows: Vec<[String; 4]> = found
         .iter()
         .map(|r| {
-            let description = r.description.replace(['\n', '\r'], " ");
-            let description = if no_trunc || description.chars().count() <= 45 {
-                description
-            } else {
-                format!("{}...", description.chars().take(42).collect::<String>())
-            };
             [
                 r.name.clone(),
-                description,
+                description_cell(&r.description, no_trunc),
                 r.star_count.to_string(),
                 if r.is_official { "[OK]" } else { "" }.to_string(),
             ]
@@ -262,4 +267,29 @@ pub fn search(term: &str, limit: u32, no_trunc: bool) -> i32 {
         .collect();
     crate::image::print_table(&["NAME", "DESCRIPTION", "STARS", "OFFICIAL"], &rows);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::description_cell;
+
+    #[test]
+    fn keeps_a_description_of_45_characters_whole() {
+        let description = "x".repeat(45);
+        assert_eq!(description_cell(&description, false), description);
+    }
+
+    #[test]
+    fn ends_a_description_of_46_characters_with_three_dots() {
+        let description = "x".repeat(46);
+        let shown = description_cell(&description, false);
+        assert_eq!(shown, format!("{}...", "x".repeat(42)));
+        assert_eq!(shown.chars().count(), 45);
+    }
+
+    #[test]
+    fn no_trunc_keeps_the_whole_description() {
+        let description = "x".repeat(46);
+        assert_eq!(description_cell(&description, true), description);
+    }
 }
