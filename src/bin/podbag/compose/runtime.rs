@@ -157,9 +157,15 @@ impl Project {
         self.resources(client, false, volumes)
     }
 
-    pub fn ps(&self, client: &Client, all: bool, format: Option<&str>) -> Result<()> {
+    pub fn ps(
+        &self,
+        client: &Client,
+        all: bool,
+        format: Option<&str>,
+        mut out: impl Write,
+    ) -> Result<()> {
         let mut rows = Vec::new();
-        let mut out = io::stdout().lock();
+
         for service in &self.services {
             if let Some(current) = self.container(client, service)?
                 && (all || current["State"]["Running"] == true)
@@ -170,6 +176,19 @@ impl Project {
                 let image = current["Config"]["Image"]
                     .as_str()
                     .ok_or("missing container image")?;
+
+                if format == Some("json") {
+                    let row = json!({
+                        "ID": id(&current)?,
+                        "Name": &service.name,
+                        "Service": &service.key,
+                        "Image": image,
+                        "State": status,
+                    });
+
+                    writeln!(out, "{row}")?;
+                    continue;
+                }
                 if let Some(template) = format {
                     let line = template
                         .replace("{{.Name}}", &service.name)
