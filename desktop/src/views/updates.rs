@@ -205,7 +205,7 @@ fn upgrade_result(d: &mut Desktop, ui: &mut Ui, x: f32, y0: f32, w: f32, u: &Upd
     };
     let mut y = y0;
     if r.needs_admin {
-        let windows = d.engine.as_ref().is_some_and(|e| e.platform == "windows");
+        let windows = cfg!(windows);
         let key = if windows {
             "update.needsAdminWindows"
         } else {
