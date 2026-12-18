@@ -64,6 +64,31 @@ fn shell_completions_follow_the_public_cli_without_an_engine() {
 }
 
 #[test]
+fn short_shell_names_generate_the_same_completions_as_the_full_names() {
+    let completions = |shell: &str| {
+        Command::new(BIN)
+            .args(["completions", shell])
+            .output()
+            .unwrap()
+    };
+    for (short, full) in [("nu", "nushell"), ("pwsh", "powershell")] {
+        let short_out = completions(short);
+        assert!(
+            short_out.status.success(),
+            "{short}: {}",
+            String::from_utf8_lossy(&short_out.stderr)
+        );
+        let full_out = completions(full);
+        assert!(
+            full_out.status.success(),
+            "{full}: {}",
+            String::from_utf8_lossy(&full_out.stderr)
+        );
+        assert_eq!(short_out.stdout, full_out.stdout, "{short} != {full}");
+    }
+}
+
+#[test]
 fn version_prints_package_version() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
     assert!(out.status.success());
