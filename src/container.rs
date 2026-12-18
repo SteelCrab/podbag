@@ -1523,8 +1523,8 @@ mod linux_launch {
         }
         let [stdin, stdout, stderr] = io.map(Io::into_stdio);
         let scope = match &spec.cgroup {
-            crate::cgroup::Placement::Scope { slice } => Some(helper::Scope {
-                systemd_run: crate::cgroup::systemd_run().ok_or_else(|| {
+            crate::cgroup::Placement::Scope { slice } => Some(helper::Scope::new(
+                crate::cgroup::systemd_run().ok_or_else(|| {
                     Error::new(
                         ErrorKind::MissingRequirement,
                         "cannot start the container in a systemd scope",
@@ -1532,12 +1532,12 @@ mod linux_launch {
                         "install systemd, or set PODBAG_SYSTEMD_RUN",
                     )
                 })?,
-                slice: slice.clone(),
+                slice.clone(),
                 // A name of this run's own: the last run's scope can still be there for a
                 // moment (systemd removes it after its last process).
-                unit: Some(format!("podbag-{id}-{}", &id::new_id()?[..8])),
-                delegate: true,
-            }),
+                Some(format!("podbag-{id}-{}", &id::new_id()?[..8])),
+                true,
+            )),
             _ => None,
         };
         let mut helper = helper::spawn_shim(
