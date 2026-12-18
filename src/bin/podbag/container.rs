@@ -46,8 +46,8 @@ pub fn ps(all: bool, quiet: bool) -> i32 {
             "NAMES",
         ],
         &rows,
-    );
-    0
+    )
+    .map_or_else(|e| report(&e), |()| 0)
 }
 
 pub fn inspect(target: &str) -> i32 {
@@ -365,6 +365,9 @@ fn human_duration(secs: u64) -> String {
 }
 
 /// The container tables: cells separated by three spaces.
-pub(crate) fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
-    crate::table::print_table(header, rows, "   ");
+pub(crate) fn print_table<const N: usize>(
+    header: &[&str; N],
+    rows: &[[String; N]],
+) -> podbag::Result<()> {
+    crate::table::print_table(header, rows, "   ")
 }

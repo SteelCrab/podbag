@@ -60,12 +60,15 @@ pub(crate) fn print_table<const N: usize>(
     header: &[&str; N],
     rows: &[[String; N]],
     separator: &str,
-) {
-    let stdout = io::stdout();
-    if let Err(err) = write_table(&mut stdout.lock(), header, rows, separator)
-        && err.kind() != io::ErrorKind::BrokenPipe
-    {
-        eprintln!("podbag: cannot write the table: {err}");
+) -> podbag::Result<()> {
+    match write_table(&mut io::stdout().lock(), header, rows, separator) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(podbag::Error::io(
+            "cannot write the table",
+            &err,
+            "check stdout",
+        )),
     }
 }
 
