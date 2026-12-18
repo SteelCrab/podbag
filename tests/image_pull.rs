@@ -308,6 +308,46 @@ fn corrupted_layer_is_rejected() {
 }
 
 #[test]
+fn quiet_images_list_each_digest_once() -> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new();
+    let empty = podbag(&sb, &["images", "--quiet"]);
+    assert_eq!(ok(&empty), "", "an empty store prints nothing");
+    let reg = FakeRegistry::start(false);
+    reg.push("a", "v1", &alpine_with(vec![], serde_json::json!({})));
+    reg.push(
+        "b",
+        "v1",
+        &alpine_with(vec![TarEntry::file("b", b"b")], serde_json::json!({})),
+    );
+    ok(&podbag(&sb, &["pull", &name(&reg, "a")]));
+    ok(&podbag(&sb, &["pull", &name(&reg, "b")]));
+    ok(&podbag(&sb, &["tag", &name(&reg, "a"), "local/a:second"]));
+    let digest = |image: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let info: serde_json::Value = serde_json::from_str(&ok(&podbag(&sb, &["inspect", image])))?;
+        let digest = info["digest"].as_str().ok_or("no digest in inspect")?;
+        Ok(digest.to_string())
+    };
+    let (a, b) = (digest(&name(&reg, "a"))?, digest(&name(&reg, "b"))?);
+    assert_ne!(a, b);
+    let quiet = ok(&podbag(&sb, &["images", "--quiet"]));
+    let mut listed: Vec<&str> = quiet.lines().collect();
+    listed.sort_unstable();
+    let mut expected = vec![a.as_str(), b.as_str()];
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "each image once, {quiet}");
+    assert!(
+        listed
+            .iter()
+            .all(|d| d.len() == 71 && d.starts_with("sha256:")),
+        "full digests: {quiet}"
+    );
+    assert_eq!(ok(&podbag(&sb, &["images", "-q"])), quiet);
+    // The table is still the default: a header and a row per name.
+    assert_eq!(ok(&podbag(&sb, &["images"])).lines().count(), 4);
+    Ok(())
+}
+
+#[test]
 fn token_auth_flow_works() {
     let reg = FakeRegistry::start(true);
     reg.push("p", "v1", &alpine_with(vec![], serde_json::json!({})));
