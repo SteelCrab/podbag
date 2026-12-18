@@ -196,6 +196,19 @@ impl ObjectStore {
         meta: &Meta,
         mtime: Option<u64>,
     ) -> Result<(String, u64)> {
+        let (key, size, _) = self.insert_with_reuse(data, meta, mtime)?;
+        Ok((key, size))
+    }
+
+    /// [`ObjectStore::insert`], and whether the store had the object already, plain or
+    /// compressed. An object cut short by a crash was not there: its contents came from
+    /// `data`.
+    pub fn insert_with_reuse(
+        &self,
+        data: &mut dyn Read,
+        meta: &Meta,
+        mtime: Option<u64>,
+    ) -> Result<(String, u64, bool)> {
         let tmp = self.tmp_path();
         let result = self.write_new(data, meta, mtime, &tmp);
         let _ = std::fs::remove_file(&tmp);
@@ -208,7 +221,7 @@ impl ObjectStore {
         meta: &Meta,
         mtime: Option<u64>,
         tmp: &Path,
-    ) -> Result<(String, u64)> {
+    ) -> Result<(String, u64, bool)> {
         let fail = |e: std::io::Error| io_error(tmp, e);
         // Read back by a repair. A file of the same name is a crash's leftover.
         let mut file = std::fs::OpenOptions::new()
@@ -245,11 +258,11 @@ impl ObjectStore {
         let key = ObjectStore::key(&sha, meta);
         let dest = self.path(&key);
         match std::fs::metadata(&dest) {
-            Ok(stored) if stored.len() == size => return Ok((key, size)),
+            Ok(stored) if stored.len() == size => return Ok((key, size, true)),
             Ok(stored) => {
                 self.repair(&dest, &mut file, size, meta, &stored)
                     .map_err(|e| io_error(&dest, e))?;
-                return Ok((key, size));
+                return Ok((key, size, false));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_error(&dest, e)),
@@ -258,13 +271,16 @@ impl ObjectStore {
         // read does not matter, the contents just hashed are the object.
         let cold = self.cold_path(&key);
         let frozen = cold.exists();
-        let mtime = if frozen {
+        let header = if frozen {
             File::open(&cold)
                 .and_then(|mut f| super::zstd::read_cold_header(&mut f))
-                .map_or(mtime, |header| header.mtime)
+                .ok()
         } else {
-            mtime
+            None
         };
+        let mtime = header.as_ref().map_or(mtime, |header| header.mtime);
+        // Freezing an object cut short by a crash keeps it short.
+        let stored = header.is_some_and(|header| header.size == size);
         if self.set_owner {
             apply_owner(&file, meta).map_err(fail)?;
         }
@@ -295,7 +311,7 @@ impl ObjectStore {
         } else {
             std::fs::rename(tmp, &dest).map_err(fail)?;
         }
-        Ok((key, size))
+        Ok((key, size, stored))
     }
 
     /// A crash can leave an object's name on disk without all of its data: the object is
@@ -981,6 +997,23 @@ mod tests {
         assert_eq!(std::fs::read(store.path(&k1)).unwrap(), b"same");
     }
 
+    /// A pull counts the bytes of files it did not need: the same contents and metadata.
+    #[test]
+    fn insert_with_reuse_tells_whether_the_object_was_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new(tmp.path().join("objects"), false).unwrap();
+        let put = |data: &[u8], m: Meta| {
+            let (_, size, reused) = store
+                .insert_with_reuse(&mut &data[..], &m, Some(1))
+                .unwrap();
+            (size, reused)
+        };
+        assert_eq!(put(b"same", meta(0, 0o644)), (4, false));
+        assert_eq!(put(b"same", meta(0, 0o644)), (4, true));
+        assert_eq!(put(b"same", meta(101, 0o644)), (4, false));
+        assert_eq!(put(b"same", meta(0, 0o755)), (4, false));
+    }
+
     #[test]
     fn different_owner_makes_a_different_object() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1053,10 +1086,12 @@ mod tests {
         set_mtime(&cut, 1_600_000_000).unwrap();
         drop(cut);
 
-        let (again, size) = store
-            .insert(&mut &b"#!/bin/sh\necho hi\n"[..], &m, Some(1_700_000_000))
+        let (again, size, reused) = store
+            .insert_with_reuse(&mut &b"#!/bin/sh\necho hi\n"[..], &m, Some(1_700_000_000))
             .unwrap();
         assert_eq!((again.as_str(), size), (k.as_str(), 18));
+        // Its contents came from this insert, not from the store.
+        assert!(!reused);
         assert_eq!(std::fs::read(&tree_file).unwrap(), b"#!/bin/sh\necho hi\n");
         let after = std::fs::metadata(&object).unwrap();
         assert_eq!(after.ino(), ino);
@@ -1156,10 +1191,10 @@ mod tests {
         let store = ObjectStore::new(tmp.path().join("objects"), false).unwrap();
         let leftover = store.dir.join("tmp").join("12345-0");
         std::fs::write(&leftover, b"from before the crash").unwrap();
-        let (k, size) = store
+        let (k, size, reused) = store
             .write_new(&mut &b"new"[..], &meta(0, 0o644), Some(1), &leftover)
             .unwrap();
-        assert_eq!(size, 3);
+        assert_eq!((size, reused), (3, false));
         assert_eq!(std::fs::read(store.path(&k)).unwrap(), b"new");
     }
 
@@ -1518,12 +1553,40 @@ mod tests {
                 .insert(&mut &compressible()[..], &meta(0o644), Some(1234))
                 .unwrap();
             s.freeze(&key).unwrap();
-            let (again, _) = s
-                .insert(&mut &compressible()[..], &meta(0o644), Some(9999))
+            let (again, _, reused) = s
+                .insert_with_reuse(&mut &compressible()[..], &meta(0o644), Some(9999))
                 .unwrap();
             assert_eq!(again, key);
+            // The compressed copy had the contents.
+            assert!(reused);
             let m = std::fs::metadata(s.path(&key)).unwrap();
             assert_eq!(mtime_of(&m), Some(1234));
+            assert_eq!(std::fs::read(s.path(&key)).unwrap(), compressible());
+            assert!(!s.cold_path(&key).exists());
+        }
+
+        /// Freezing an object cut short by a crash keeps it short: the insert brings back
+        /// the whole contents, which the store did not have.
+        #[test]
+        fn a_frozen_object_cut_short_was_not_stored() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = store(&tmp);
+            let (key, size) = s
+                .insert(&mut &compressible()[..], &meta(0o644), Some(1))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(s.path(&key))
+                .unwrap()
+                .set_len(size / 2)
+                .unwrap();
+            s.freeze(&key).unwrap();
+            assert!(s.is_cold(&key));
+            let (again, _, reused) = s
+                .insert_with_reuse(&mut &compressible()[..], &meta(0o644), Some(1))
+                .unwrap();
+            assert_eq!(again, key);
+            assert!(!reused);
             assert_eq!(std::fs::read(s.path(&key)).unwrap(), compressible());
             assert!(!s.cold_path(&key).exists());
         }
