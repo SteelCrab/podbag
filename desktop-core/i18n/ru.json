@@ -77,6 +77,8 @@
   "kube.localReset": "Сбросить кластер",
   "kube.localProvisioned": "Кластер создан",
   "kube.localIncomplete": "Настройка не завершена",
+  "kube.localStopped": "Кластер остановлен",
+  "kube.localMissing": "Кластер не найден",
   "kube.localCreating": "Создание кластера…",
   "kube.localResetting": "Сброс кластера…",
   "kube.localRemoving": "Удаление кластера…",

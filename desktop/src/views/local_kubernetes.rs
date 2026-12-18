@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use podbag_desktop_core::kubernetes::{
-    LocalAction, LocalCluster, Provider, Runtime, podbag_runtime_possible,
+    ClusterState, LocalAction, LocalCluster, Provider, Runtime, podbag_runtime_possible,
 };
 use podbag_ui::ui::Ui;
 use podbag_ui::widgets::button::{self, Kind};
@@ -73,10 +73,12 @@ impl State {
 }
 
 fn ready_key(cluster: &LocalCluster) -> &'static str {
-    if cluster.ready {
-        "kube.localProvisioned"
-    } else {
-        "kube.localIncomplete"
+    match cluster.state {
+        ClusterState::Ready => "kube.localProvisioned",
+        ClusterState::Incomplete => "kube.localIncomplete",
+        ClusterState::Stopped => "kube.localStopped",
+        ClusterState::Missing => "kube.localMissing",
+        ClusterState::Unreachable => "kube.unreachable",
     }
 }
 
