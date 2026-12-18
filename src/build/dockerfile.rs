@@ -318,6 +318,9 @@ struct Heredoc {
 
 /// The heredoc markers of a `RUN`, `COPY` or `ADD` line.
 fn heredoc_markers(line: &str) -> Vec<Heredoc> {
+    if !line.contains("<<") {
+        return Vec::new();
+    }
     let keyword = line
         .split_whitespace()
         .next()
@@ -327,27 +330,68 @@ fn heredoc_markers(line: &str) -> Vec<Heredoc> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(at) = rest.find("<<") {
-        // Only at the start of a word: `$((1<<2))` is no heredoc.
-        let starts_word = rest[..at].chars().last().is_none_or(char::is_whitespace);
-        let after = &rest[at + 2..];
-        rest = after;
-        if !starts_word {
+    // Scan with shell quoting in mind: a `<<EOF` inside a quoted argument is
+    // literal text, not a heredoc. Quoted delimiters (`<<'EOF'`, `<<"EOF"`)
+    // still count: the marker itself sits outside the quotes.
+    let mut in_single_quotes = false;
+    let mut in_double_quotes = false;
+    let mut escaped = false;
+    // Each `$(` opens a command substitution with its own quoting: the quote
+    // state around it is saved here and restored at the matching `)`, so a
+    // quote inside `$(...)` cannot close the outer quotes.
+    let mut substitutions: Vec<(bool, bool)> = Vec::new();
+    let mut previous_char: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && !in_single_quotes {
+            escaped = true;
+        } else if c == '$' && !in_single_quotes && chars.peek().is_some_and(|&(_, n)| n == '(') {
+            substitutions.push((in_single_quotes, in_double_quotes));
+            in_single_quotes = false;
+            in_double_quotes = false;
+            chars.next();
+            previous_char = Some('(');
+            continue;
+        } else if c == ')' && !in_single_quotes && !in_double_quotes {
+            if let Some((single, double)) = substitutions.pop() {
+                in_single_quotes = single;
+                in_double_quotes = double;
+            }
+        } else if c == '\'' && !in_double_quotes {
+            in_single_quotes = !in_single_quotes;
+        } else if c == '"' && !in_single_quotes {
+            in_double_quotes = !in_double_quotes;
+        } else if c == '<'
+            && !in_single_quotes
+            && !in_double_quotes
+            && chars.peek().is_some_and(|&(_, n)| n == '<')
+        {
+            // Only at the start of a word: `$((1<<2))` is no heredoc.
+            let starts_word = previous_char.is_none_or(char::is_whitespace);
+            chars.next();
+            let after = &line[i + 2..];
+            if !starts_word {
+                previous_char = Some('<');
+                continue;
+            }
+            let (strip_tabs, after) = match after.strip_prefix('-') {
+                Some(a) => (true, a),
+                None => (false, after),
+            };
+            let name = after.trim_start_matches(['"', '\'']);
+            let word: String = name
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                out.push(Heredoc { word, strip_tabs });
+            }
+            previous_char = Some('<');
             continue;
         }
-        let (strip_tabs, after) = match after.strip_prefix('-') {
-            Some(a) => (true, a),
-            None => (false, after),
-        };
-        let name = after.trim_start_matches(['"', '\'']);
-        let word: String = name
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-            out.push(Heredoc { word, strip_tabs });
-        }
+        previous_char = Some(c);
     }
     out
 }
@@ -834,6 +878,68 @@ mod tests {
             one("RUN echo $((1<<2)) <<9").cmd,
             Cmd::Run(Form::Shell("echo $((1<<2)) <<9".into()))
         );
+    }
+
+    #[test]
+    fn heredoc_markers_respect_shell_quoting() -> Result<()> {
+        for command in [
+            r#"printf '%s\n' 'write <<EOF here'"#,
+            r#"echo "write <<EOF here""#,
+            r#"echo "write \" <<EOF here""#,
+        ] {
+            let input = format!("FROM scratch\nRUN {command}\n");
+            let df = parse(&input, "Dockerfile")?;
+            assert_eq!(df.stages.len(), 1);
+            assert_eq!(
+                df.stages[0].instructions[0].cmd,
+                Cmd::Run(Form::Shell(command.into()))
+            );
+        }
+        // A quoted literal does not mask a real heredoc on the same line.
+        let input = concat!(
+            "FROM scratch\n",
+            r#"RUN echo "write <<LITERAL here"; cat <<'EOF'"#,
+            "\nactual body\nEOF\nCMD next\n",
+        );
+        let df = parse(input, "Dockerfile")?;
+        let instructions = &df.stages[0].instructions;
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(
+            instructions[0].cmd,
+            Cmd::Run(Form::Shell(
+                concat!(
+                    r#"echo "write <<LITERAL here"; cat <<'EOF'"#,
+                    "\nactual body\nEOF",
+                )
+                .into()
+            ))
+        );
+        assert_eq!(instructions[1].line, 5);
+        // A real heredoc missing its terminator is still an error.
+        assert!(error("FROM scratch\nRUN <<EOF\necho hi\n").contains("the heredoc EOF has no end"));
+        Ok(())
+    }
+
+    #[test]
+    fn heredoc_markers_ignore_quotes_in_command_substitutions() -> Result<()> {
+        // A quote inside `$(...)` belongs to the substitution: the `"`
+        // in the single-quoted argument must not close the outer double quote,
+        // and the heredoc after the substitution must still be found.
+        for command in [
+            r#"echo "$(printf '%s' '"')"; cat <<EOF"#,
+            r#"MESSAGE="$(echo "it's")"; cat <<EOF"#,
+        ] {
+            let input = format!("FROM scratch\nRUN {command}\nHELLO\nEOF\nCMD next\n");
+            let df = parse(&input, "Dockerfile")?;
+            let instructions = &df.stages[0].instructions;
+            assert_eq!(instructions.len(), 2);
+            assert_eq!(
+                instructions[0].cmd,
+                Cmd::Run(Form::Shell(format!("{command}\nHELLO\nEOF")))
+            );
+            assert_eq!(instructions[1].line, 5);
+        }
+        Ok(())
     }
 
     #[test]
