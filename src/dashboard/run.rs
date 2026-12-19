@@ -1,7 +1,8 @@
 //! Run a container from the form: create and start it, and pull the image first when the
 //! engine does not have it. Tested against fake engines.
 
-use crate::client::{ApiError, Client, RunSpec, Target, split_tag};
+use crate::client::{ApiError, Choice, Client, RunSpec, Target, split_tag};
+use std::borrow::Cow;
 
 /// Pull `reference`, with the login for its registry when there is one and the engine is
 /// local (`auth` gives it; it is a secret and goes nowhere else).
@@ -73,6 +74,21 @@ pub fn pull_reference(image: &str) -> String {
     }
 }
 
+/// Check the form and prepare its bind sources for the selected engine.
+pub fn prepare<'a>(spec: &'a RunSpec, choice: &Choice) -> Result<Cow<'a, RunSpec>, String> {
+    spec.check()?;
+    let mut prepared = Cow::Borrowed(spec);
+    if cfg!(windows) && *choice == Choice::Podbag {
+        for (i, mount) in spec.volumes.iter().enumerate() {
+            let source = mount.source.trim();
+            if crate::wsl::is_drive_path(source) {
+                prepared.to_mut().volumes[i].source = crate::wsl::wsl_path(source)?;
+            }
+        }
+    }
+    Ok(prepared)
+}
+
 /// Create and start the container; gives its id. A missing image is pulled first, with
 /// the login for its registry when the engine is local (`auth`, as in the pull panel).
 pub fn run(
@@ -82,11 +98,11 @@ pub fn run(
     auth: impl Fn(&str) -> Option<String>,
     progress: impl FnMut(&str),
 ) -> Result<String, String> {
-    spec.check()?;
-    match client.run_container(spec) {
+    let spec = prepare(spec, &target.choice)?;
+    match client.run_container(&spec) {
         Err(e) if missing_image(&e) => {
             pull(client, target, &pull_reference(&spec.image), auth, progress)?;
-            client.run_container(spec).map_err(|e| e.message)
+            client.run_container(&spec).map_err(|e| e.message)
         }
         result => result.map_err(|e| e.message),
     }
@@ -95,8 +111,8 @@ pub fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::client::PublishedPort;
     use crate::client::fake::{FakeEngine, json};
-    use crate::client::{Choice, PublishedPort};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
