@@ -2,8 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::kubernetes::host_command;
 
@@ -102,13 +104,24 @@ pub(super) fn kubeconfig() -> Option<PathBuf> {
     (read(&dir).ok()??.ready && config.is_file()).then_some(config)
 }
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub fn status() -> Result<Option<LocalCluster>, String> {
-    status_in(&directory()?, &run)
+    status_in_with(&directory()?, &run_probe, &managed_vm_is_running)
 }
 
+#[cfg(test)]
 fn status_in(
     dir: &Path,
     run: &impl Fn(&mut Command) -> Result<String, String>,
+) -> Result<Option<LocalCluster>, String> {
+    status_in_with(dir, run, &managed_vm_is_running)
+}
+
+fn status_in_with(
+    dir: &Path,
+    run: &impl Fn(&mut Command) -> Result<String, String>,
+    vm_running: &impl Fn() -> bool,
 ) -> Result<Option<LocalCluster>, String> {
     let Some(record) = read(dir)? else {
         return Ok(None);
@@ -116,9 +129,21 @@ fn status_in(
     let state = if !record.ready {
         ClusterState::Incomplete
     } else {
-        live_state(dir, &record, run)
+        live_state(dir, &record, run, vm_running)
     };
     Ok(Some(LocalCluster::from_record(record, state)))
+}
+
+/// Read the managed VM state without connecting, so a standby VM is never woken by a probe.
+fn managed_vm_is_running() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(crate::macos::cli::vm_state(), Ok("running"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 /// Probe the saved engine, node containers, and Kubernetes API server without mutating
@@ -127,7 +152,11 @@ fn live_state(
     dir: &Path,
     record: &Record,
     run: &impl Fn(&mut Command) -> Result<String, String>,
+    vm_running: &impl Fn() -> bool,
 ) -> ClusterState {
+    if record.provider == Provider::PodbagVm && !vm_running() {
+        return ClusterState::Unreachable;
+    }
     let Ok(current) = engine(&record.host, record.provider, run) else {
         return ClusterState::Unreachable;
     };
@@ -840,25 +869,130 @@ fn kind(host: &str) -> Result<Command, String> {
     Ok(command)
 }
 
-fn run(command: &mut Command) -> Result<String, String> {
+fn program_name(command: &Command) -> String {
     let program = command.get_program();
-    let program = Path::new(program)
+    Path::new(program)
         .file_name()
         .unwrap_or(program)
         .to_string_lossy()
-        .into_owned();
-    let output = command.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            format!("Install {program} on the desktop host and try again")
-        } else {
-            format!("{program}: {e}")
-        }
-    })?;
+        .into_owned()
+}
+
+fn spawn_error(program: &str, err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!("Install {program} on the desktop host and try again")
+    } else {
+        format!("{program}: {err}")
+    }
+}
+
+fn run(command: &mut Command) -> Result<String, String> {
+    let program = program_name(command);
+    let output = command.output().map_err(|e| spawn_error(&program, e))?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(format!("{program} ({}): {}", output.status, error.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_probe(command: &mut Command) -> Result<String, String> {
+    run_with_timeout(command, PROBE_TIMEOUT)
+}
+
+/// Run a status probe with a hard deadline, terminating and reaping the child if it hangs.
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, String> {
+    let program = program_name(command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error(&program, e))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{program}: missing stdout pipe"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{program}: missing stderr pipe"))?;
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf).map(|_| buf)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr_pipe.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                if let Err(kill_err) = child.kill() {
+                    if kill_err.kind() != std::io::ErrorKind::InvalidInput {
+                        return Err(format!("{program}: {e} (kill failed: {kill_err})"));
+                    }
+                }
+                if let Err(wait_err) = child.wait() {
+                    return Err(format!("{program}: {e} (wait failed: {wait_err})"));
+                }
+                return Err(format!("{program}: {e}"));
+            }
+        }
+    };
+
+    let Some(status) = status else {
+        let kill_err = match child.kill() {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => None,
+            Err(e) => Some(e),
+        };
+        let wait_res = child.wait();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        if let Err(wait_err) = wait_res {
+            return Err(format!(
+                "{program} timed out after {}ms (wait failed: {wait_err})",
+                timeout.as_millis()
+            ));
+        }
+        if let Some(kill_err) = kill_err {
+            return Err(format!(
+                "{program} timed out after {}ms (kill failed: {kill_err})",
+                timeout.as_millis()
+            ));
+        }
+        return Err(format!(
+            "{program} timed out after {}ms",
+            timeout.as_millis()
+        ));
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| format!("{program}: stdout reader panicked"))?
+        .map_err(|e| format!("{program}: {e}"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| format!("{program}: stderr reader panicked"))?
+        .map_err(|e| format!("{program}: {e}"))?;
+
+    if !status.success() {
+        let error = String::from_utf8_lossy(&stderr);
+        return Err(format!("{program} ({status}): {}", error.trim()));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -1146,6 +1280,58 @@ mod tests {
         let cluster = status_in(dir.path(), &run).unwrap().unwrap();
         assert!(!cluster.ready);
         assert_eq!(cluster.state, ClusterState::Missing);
+    }
+
+    #[test]
+    fn status_skips_probing_when_managed_vm_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = Record {
+            name: "podbag-abcdef123456".into(),
+            version: None,
+            nodes: 1,
+            host: TEST_HOST.into(),
+            engine_id: "podbag".into(),
+            provider: Provider::PodbagVm,
+            runtime: Runtime::Containerd,
+            ready: true,
+        };
+        save(dir.path(), &record).unwrap();
+        fs::write(dir.path().join("kubeconfig"), "cluster config").unwrap();
+
+        let probed = Cell::new(false);
+        let run = |_: &mut Command| -> Result<String, String> {
+            probed.set(true);
+            Err("must not connect to standby VM socket".into())
+        };
+
+        let cluster = status_in_with(dir.path(), &run, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(!probed.get());
+        assert!(!cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Unreachable);
+    }
+
+    #[test]
+    fn run_with_timeout_terminates_and_reaps_unresponsive_command() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+
+        let start = Instant::now();
+        let err = run_with_timeout(&mut command, Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
