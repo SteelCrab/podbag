@@ -119,7 +119,14 @@ if "$podbag" network disconnect standalone "$server" >/dev/null 2>&1; then
     echo "The primary overlay was disconnected" >&2
     exit 1
 fi
-"$podbag" run --rm --network standalone nginx:alpine wget -qO- --timeout=5 http://web-alone/ | grep -q 'Welcome to nginx'
+"$podbag" run --rm --network standalone nginx:alpine sh -ec '
+    if ! timeout 15 sh -c "until getent hosts web-alone >/dev/null; do sleep 0.5; done"; then
+        echo "Failed to resolve web-alone on the standalone overlay within 15 seconds" >&2
+        cat /etc/resolv.conf >&2
+        exit 1
+    fi
+    exec wget -qO- --timeout=5 http://web-alone/
+' | grep 'Welcome to nginx' >/dev/null
 client=$("$podbag" run -d --network none nginx:alpine sleep 300)
 "$podbag" network connect standalone "$client"
 [[ $("$podbag" network inspect standalone --format '{{len .Containers}}') == 2 ]]
