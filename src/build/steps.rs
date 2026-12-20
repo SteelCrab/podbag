@@ -322,17 +322,25 @@ pub fn apply(
                 for p in p.split_whitespace() {
                     let (port, protocol) = p.split_once('/').unwrap_or((p, "tcp"));
                     let protocol = protocol.to_ascii_lowercase();
+                    let protocol = match protocol.as_str() {
+                        "" | "tcp" => "tcp",
+                        "udp" => "udp",
+                        "sctp" => "sctp",
+                        _ => {
+                            return Err(invalid(line, format!("invalid EXPOSE protocol in {p:?}")));
+                        }
+                    };
+                    let endpoint = |value: &str| {
+                        value.parse::<u16>().map_err(|_| {
+                            invalid(
+                                line,
+                                format!(
+                                    "invalid EXPOSE port {p:?}: expected a port from 0 to 65535, got {value:?}"
+                                ),
+                            )
+                        })
+                    };
                     if let Some((first, last)) = port.split_once('-') {
-                        let endpoint = |value: &str| {
-                            value.parse::<u16>().map_err(|_| {
-                                invalid(
-                                    line,
-                                    format!(
-                                        "invalid EXPOSE port range {p:?}: expected a port from 0 to 65535, got {value:?}"
-                                    ),
-                                )
-                            })
-                        };
                         let first = endpoint(first)?;
                         let last = endpoint(last)?;
                         if first > last {
@@ -343,6 +351,7 @@ pub fn apply(
                         }
                         exposed.extend((first..=last).map(|n| format!("{n}/{protocol}")));
                     } else {
+                        let port = endpoint(port)?;
                         exposed.insert(format!("{port}/{protocol}"));
                     }
                 }
@@ -619,12 +628,19 @@ mod tests {
     }
 
     #[test]
-    fn invalid_expose_ranges_report_the_line_and_leave_ports_unchanged() -> Result<()> {
-        for range in ["8000-abc", "8000-70000", "8002-8000", "abc-8000", "8000-"] {
-            let df = parse(
-                &format!("FROM scratch\nEXPOSE 80 {range}/udp\n"),
-                "Dockerfile",
-            )?;
+    fn invalid_expose_ports_report_the_line_and_leave_ports_unchanged() -> Result<()> {
+        for port in [
+            "8000-abc/udp",
+            "8000-70000/udp",
+            "8002-8000/udp",
+            "abc-8000/udp",
+            "8000-/udp",
+            "65536",
+            "abc",
+            "8000-8002/udpp",
+            "80/tcp/udp",
+        ] {
+            let df = parse(&format!("FROM scratch\nEXPOSE 80 {port}\n"), "Dockerfile")?;
             let mut config = ImageConfig::default();
             config.exposed_ports.push("443/tcp".to_string());
             let err = apply(
@@ -634,13 +650,22 @@ mod tests {
                 &mut Args::default(),
                 df.escape,
             )
-            .expect_err("an invalid range must reject the entire EXPOSE instruction");
+            .expect_err("an invalid port must reject the entire EXPOSE instruction");
             assert_eq!(err.kind, ErrorKind::InvalidInput);
             assert!(err.why.contains("line 2:"), "{err}");
-            assert!(err.why.contains(range), "{err}");
+            assert!(err.why.contains(port), "{err}");
             assert_eq!(config.exposed_ports, ["443/tcp"]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn expose_normalizes_ports_and_protocols_before_deduplication() {
+        let (config, _, _, _) = run(&["EXPOSE 8000-8002/UDP 08001/udp"], &[]);
+        assert_eq!(config.exposed_ports, ["8000/udp", "8001/udp", "8002/udp"]);
+
+        let (config, _, _, _) = run(&["EXPOSE 080-081/ 80/TCP 81/SCTP"], &[]);
+        assert_eq!(config.exposed_ports, ["80/tcp", "81/sctp", "81/tcp"]);
     }
 
     #[test]

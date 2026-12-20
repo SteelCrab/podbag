@@ -888,7 +888,7 @@ mod tests {
             store.import(&mut &tar[..], options, u64::MAX, &none)?;
             Ok(store.find(name)?.1.config.exposed_ports)
         };
-        let range = import("range:latest", "EXPOSE 8000-8002/udp")?;
+        let range = import("range:latest", "EXPOSE 8000-8002/UDP 08001/udp")?;
         let explicit = import("explicit:latest", "EXPOSE 8000/udp 8001/udp 8002/udp")?;
         assert_eq!(range, explicit);
         assert_eq!(range, ["8000/udp", "8001/udp", "8002/udp"]);
