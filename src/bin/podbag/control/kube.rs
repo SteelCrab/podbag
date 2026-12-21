@@ -91,7 +91,7 @@ impl Owned {
     fn context(self) -> Result<String> {
         match self.context {
             Some(context) => Ok(context),
-            None => Ok(local::status()?
+            None => Ok(local::saved()?
                 .ok_or("Podbag has no local cluster to manage")?
                 .context),
         }

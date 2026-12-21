@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::kubernetes::host_command;
@@ -105,9 +106,27 @@ pub(super) fn kubeconfig() -> Option<PathBuf> {
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// Read the saved local cluster record without running any live probes.
+pub fn saved() -> Result<Option<LocalCluster>, String> {
+    saved_in(&directory()?)
+}
+
+fn saved_in(dir: &Path) -> Result<Option<LocalCluster>, String> {
+    let Some(record) = read(dir)? else {
+        return Ok(None);
+    };
+    let state = if record.ready {
+        ClusterState::Ready
+    } else {
+        ClusterState::Incomplete
+    };
+    Ok(Some(LocalCluster::from_record(record, state)))
+}
 
 pub fn status() -> Result<Option<LocalCluster>, String> {
-    status_in_with(&directory()?, &run_probe, &managed_vm_is_running)
+    status_in_with(&directory()?, &run_probe, &acquire_managed_vm_probe)
 }
 
 #[cfg(test)]
@@ -115,13 +134,18 @@ fn status_in(
     dir: &Path,
     run: &impl Fn(&mut Command) -> Result<String, String>,
 ) -> Result<Option<LocalCluster>, String> {
-    status_in_with(dir, run, &managed_vm_is_running)
+    status_in_with(dir, run, &acquire_managed_vm_probe)
 }
 
-fn status_in_with(
+#[cfg(target_os = "macos")]
+type VmProbeGuard = crate::macos::cli::ProbeGuard;
+#[cfg(not(target_os = "macos"))]
+type VmProbeGuard = ();
+
+fn status_in_with<G>(
     dir: &Path,
     run: &impl Fn(&mut Command) -> Result<String, String>,
-    vm_running: &impl Fn() -> bool,
+    acquire_vm: &impl Fn() -> Option<G>,
 ) -> Result<Option<LocalCluster>, String> {
     let Some(record) = read(dir)? else {
         return Ok(None);
@@ -129,34 +153,40 @@ fn status_in_with(
     let state = if !record.ready {
         ClusterState::Incomplete
     } else {
-        live_state(dir, &record, run, vm_running)
+        live_state(dir, &record, run, acquire_vm)
     };
     Ok(Some(LocalCluster::from_record(record, state)))
 }
 
-/// Read the managed VM state without connecting, so a standby VM is never woken by a probe.
-fn managed_vm_is_running() -> bool {
+/// Coordinate with the managed VM host so a standby or idle-stopping VM is never woken
+/// by a status probe, and idle shutdown defers while this guard is held.
+fn acquire_managed_vm_probe() -> Option<VmProbeGuard> {
     #[cfg(target_os = "macos")]
     {
-        matches!(crate::macos::cli::vm_state(), Ok("running"))
+        crate::macos::cli::try_probe_running()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        None
     }
 }
 
 /// Probe the saved engine, node containers, and Kubernetes API server without mutating
 /// state or starting the managed VM.
-fn live_state(
+fn live_state<G>(
     dir: &Path,
     record: &Record,
     run: &impl Fn(&mut Command) -> Result<String, String>,
-    vm_running: &impl Fn() -> bool,
+    acquire_vm: &impl Fn() -> Option<G>,
 ) -> ClusterState {
-    if record.provider == Provider::PodbagVm && !vm_running() {
-        return ClusterState::Unreachable;
-    }
+    let _vm_guard = if record.provider == Provider::PodbagVm {
+        match acquire_vm() {
+            Some(guard) => Some(guard),
+            None => return ClusterState::Unreachable,
+        }
+    } else {
+        None
+    };
     let Ok(current) = engine(&record.host, record.provider, run) else {
         return ClusterState::Unreachable;
     };
@@ -900,36 +930,178 @@ fn run_probe(command: &mut Command) -> Result<String, String> {
     run_with_timeout(command, PROBE_TIMEOUT)
 }
 
-/// Run a status probe with a hard deadline, terminating and reaping the child if it hangs.
+struct LimitedOutput {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+fn read_limited(mut pipe: impl Read, limit: usize) -> std::io::Result<LimitedOutput> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut exceeded = false;
+    loop {
+        let n = pipe.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(bytes.len());
+        if n > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            exceeded = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    Ok(LimitedOutput { bytes, exceeded })
+}
+
+fn spawn_limited_reader<R: Read + Send + 'static>(
+    pipe: R,
+    limit: usize,
+) -> mpsc::Receiver<std::io::Result<LimitedOutput>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_limited(pipe, limit));
+    });
+    rx
+}
+
+fn terminate_probe_process(child: &mut Child) -> Option<std::io::Error> {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            // SAFETY: child was placed in its own process group via setpgid(0, 0).
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                return None;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return None;
+            }
+        }
+    }
+    match child.kill() {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn collect_reader(
+    rx: &mpsc::Receiver<std::io::Result<LimitedOutput>>,
+    deadline: Instant,
+    program: &str,
+    stream: &str,
+) -> Result<Option<LimitedOutput>, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(out)) => Ok(Some(out)),
+        Ok(Err(e)) => Err(format!("{program}: failed reading {stream}: {e}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "{program}: {stream} reader terminated unexpectedly"
+        )),
+    }
+}
+
+/// Run a status probe with a hard deadline and output cap, terminating and reaping
+/// the child process tree if it hangs or emits excessive output.
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, String> {
+    run_with_limits(command, timeout, PROBE_OUTPUT_LIMIT)
+}
+
+fn run_with_limits(
+    command: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<String, String> {
     let program = program_name(command);
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| spawn_error(&program, e))?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpgid is async-signal-safe and isolates the probe in its own process group.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
 
-    let mut stdout_pipe = child
+    let mut child = command.spawn().map_err(|e| spawn_error(&program, e))?;
+    let stdout_pipe = child
         .stdout
         .take()
         .ok_or_else(|| format!("{program}: missing stdout pipe"))?;
-    let mut stderr_pipe = child
+    let stderr_pipe = child
         .stderr
         .take()
         .ok_or_else(|| format!("{program}: missing stderr pipe"))?;
 
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        stdout_pipe.read_to_end(&mut buf).map(|_| buf)
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        stderr_pipe.read_to_end(&mut buf).map(|_| buf)
-    });
+    let stdout_rx = spawn_limited_reader(stdout_pipe, output_limit);
+    let stderr_rx = spawn_limited_reader(stderr_pipe, output_limit);
 
     let deadline = Instant::now() + timeout;
+    let mut stdout_done: Option<Result<LimitedOutput, String>> = None;
+    let mut stderr_done: Option<Result<LimitedOutput, String>> = None;
+
     let status = loop {
+        if stdout_done.is_none() {
+            match stdout_rx.try_recv() {
+                Ok(Ok(out)) => {
+                    let exceeded = out.exceeded;
+                    stdout_done = Some(Ok(out));
+                    if exceeded {
+                        let _ = terminate_probe_process(&mut child);
+                        let _ = child.wait();
+                        return Err(format!(
+                            "{program} stdout exceeded {output_limit} byte limit"
+                        ));
+                    }
+                }
+                Ok(Err(e)) => {
+                    stdout_done = Some(Err(format!("{program}: failed reading stdout: {e}")))
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stdout_done = Some(Err(format!(
+                        "{program}: stdout reader terminated unexpectedly"
+                    )));
+                }
+            }
+        }
+        if stderr_done.is_none() {
+            match stderr_rx.try_recv() {
+                Ok(Ok(out)) => {
+                    let exceeded = out.exceeded;
+                    stderr_done = Some(Ok(out));
+                    if exceeded {
+                        let _ = terminate_probe_process(&mut child);
+                        let _ = child.wait();
+                        return Err(format!(
+                            "{program} stderr exceeded {output_limit} byte limit"
+                        ));
+                    }
+                }
+                Ok(Err(e)) => {
+                    stderr_done = Some(Err(format!("{program}: failed reading stderr: {e}")))
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stderr_done = Some(Err(format!(
+                        "{program}: stderr reader terminated unexpectedly"
+                    )));
+                }
+            }
+        }
+
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
@@ -939,28 +1111,20 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, 
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                if let Err(kill_err) = child.kill() {
-                    if kill_err.kind() != std::io::ErrorKind::InvalidInput {
-                        return Err(format!("{program}: {e} (kill failed: {kill_err})"));
-                    }
-                }
-                if let Err(wait_err) = child.wait() {
-                    return Err(format!("{program}: {e} (wait failed: {wait_err})"));
-                }
-                return Err(format!("{program}: {e}"));
+                let kill_err = terminate_probe_process(&mut child);
+                let wait_err = child.wait().err();
+                return match (kill_err, wait_err) {
+                    (Some(k), _) => Err(format!("{program}: {e} (kill failed: {k})")),
+                    (_, Some(w)) => Err(format!("{program}: {e} (wait failed: {w})")),
+                    (None, None) => Err(format!("{program}: {e}")),
+                };
             }
         }
     };
 
     let Some(status) = status else {
-        let kill_err = match child.kill() {
-            Ok(()) => None,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => None,
-            Err(e) => Some(e),
-        };
+        let kill_err = terminate_probe_process(&mut child);
         let wait_res = child.wait();
-        let _ = stdout_reader.join();
-        let _ = stderr_reader.join();
         if let Err(wait_err) = wait_res {
             return Err(format!(
                 "{program} timed out after {}ms (wait failed: {wait_err})",
@@ -979,20 +1143,51 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, 
         ));
     };
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| format!("{program}: stdout reader panicked"))?
-        .map_err(|e| format!("{program}: {e}"))?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| format!("{program}: stderr reader panicked"))?
-        .map_err(|e| format!("{program}: {e}"))?;
+    let stdout = match stdout_done {
+        Some(res) => res?,
+        None => match collect_reader(&stdout_rx, deadline, &program, "stdout")? {
+            Some(out) => out,
+            None => {
+                let _ = terminate_probe_process(&mut child);
+                return Err(format!(
+                    "{program} timed out after {}ms waiting for stdout to close",
+                    timeout.as_millis()
+                ));
+            }
+        },
+    };
+    if stdout.exceeded {
+        let _ = terminate_probe_process(&mut child);
+        return Err(format!(
+            "{program} stdout exceeded {output_limit} byte limit"
+        ));
+    }
+
+    let stderr = match stderr_done {
+        Some(res) => res?,
+        None => match collect_reader(&stderr_rx, deadline, &program, "stderr")? {
+            Some(out) => out,
+            None => {
+                let _ = terminate_probe_process(&mut child);
+                return Err(format!(
+                    "{program} timed out after {}ms waiting for stderr to close",
+                    timeout.as_millis()
+                ));
+            }
+        },
+    };
+    if stderr.exceeded {
+        let _ = terminate_probe_process(&mut child);
+        return Err(format!(
+            "{program} stderr exceeded {output_limit} byte limit"
+        ));
+    }
 
     if !status.success() {
-        let error = String::from_utf8_lossy(&stderr);
+        let error = String::from_utf8_lossy(&stderr.bytes);
         return Err(format!("{program} ({status}): {}", error.trim()));
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout.bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -1111,7 +1306,9 @@ mod tests {
         }
     }
 
-    fn write_test_record(dir: &Path, name: &str, nodes: u8, ready: bool) {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn write_test_record(dir: &Path, name: &str, nodes: u8, ready: bool) -> Result<(), String> {
         let record = Record {
             name: name.into(),
             version: Some("v1.35.8".into()),
@@ -1122,54 +1319,94 @@ mod tests {
             runtime: Runtime::Containerd,
             ready,
         };
-        save(dir, &record).unwrap();
+        save(dir, &record)
+    }
+
+    fn command_program_and_args(command: &Command) -> Result<(String, Vec<String>), String> {
+        let program = command
+            .get_program()
+            .to_str()
+            .ok_or("command program is not valid UTF-8")?
+            .to_owned();
+        let args = command
+            .get_args()
+            .map(|arg| {
+                arg.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "command argument is not valid UTF-8".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((program, args))
     }
 
     #[test]
-    fn status_returns_none_when_no_cluster_record_exists() {
-        let dir = tempfile::tempdir().unwrap();
+    fn saved_reads_cluster_record_without_probing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(saved_in(dir.path())?, None);
+
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 2, true)?;
+        let cluster = saved_in(dir.path())?.ok_or("expected saved local cluster")?;
+        assert_eq!(cluster.context, "kind-podbag-abcdefgh1234");
+        assert_eq!(cluster.nodes, 2);
+        assert!(cluster.ready);
+        assert_eq!(cluster.state, ClusterState::Ready);
+
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, false)?;
+        let incomplete = saved_in(dir.path())?.ok_or("expected incomplete saved cluster")?;
+        assert!(!incomplete.ready);
+        assert_eq!(incomplete.state, ClusterState::Incomplete);
+        Ok(())
+    }
+
+    #[test]
+    fn status_returns_none_when_no_cluster_record_exists() -> TestResult {
+        let dir = tempfile::tempdir()?;
         let called = Cell::new(false);
         let run = |_: &mut Command| -> Result<String, String> {
             called.set(true);
             Ok(String::new())
         };
-        assert_eq!(status_in(dir.path(), &run).unwrap(), None);
+        assert_eq!(status_in(dir.path(), &run)?, None);
         assert!(!called.get());
+        Ok(())
     }
 
     #[test]
-    fn status_reports_incomplete_without_probing_when_record_is_not_ready() {
-        let dir = tempfile::tempdir().unwrap();
-        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, false);
+    fn status_reports_incomplete_without_probing_when_record_is_not_ready() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, false)?;
         let called = Cell::new(false);
         let run = |_: &mut Command| -> Result<String, String> {
             called.set(true);
             Ok(String::new())
         };
-        let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+        let cluster =
+            status_in(dir.path(), &run)?.ok_or("expected incomplete local cluster record")?;
         assert!(!cluster.ready);
         assert_eq!(cluster.state, ClusterState::Incomplete);
         assert_eq!(cluster.context, "kind-podbag-abcdefgh1234");
         assert!(!called.get());
+        Ok(())
     }
 
     #[test]
-    fn status_reports_ready_when_nodes_run_and_api_answers_readyz() {
-        let dir = tempfile::tempdir().unwrap();
-        write_test_record(dir.path(), "podbag-abcdefgh1234", 2, true);
-        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+    fn status_reports_ready_when_nodes_run_and_api_answers_readyz() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 2, true)?;
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig")?;
         let calls = RefCell::new(Vec::new());
         let run = |command: &mut Command| -> Result<String, String> {
-            let program = command.get_program().to_str().unwrap().to_owned();
-            let args: Vec<&str> = command
-                .get_args()
-                .map(|arg| arg.to_str().unwrap())
-                .collect();
-            calls.borrow_mut().push(format!("{program} {}", args[0]));
-            match (program.as_str(), args[0]) {
+            let (program, args) = command_program_and_args(command)?;
+            let first = args.first().ok_or("command has no arguments")?.as_str();
+            calls.borrow_mut().push(format!("{program} {first}"));
+            match (program.as_str(), first) {
                 ("docker", "info") => {
                     let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
-                    assert_eq!(env[std::ffi::OsStr::new("DOCKER_HOST")].unwrap(), TEST_HOST);
+                    let host = env
+                        .get(std::ffi::OsStr::new("DOCKER_HOST"))
+                        .and_then(|v| *v)
+                        .ok_or("missing DOCKER_HOST env")?;
+                    assert_eq!(host, TEST_HOST);
                     Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
                 }
                 ("docker", "ps") => {
@@ -1187,7 +1424,8 @@ mod tests {
                     Ok("running\nrunning\n".into())
                 }
                 ("kubectl", "--kubeconfig") => {
-                    assert_eq!(Path::new(args[1]), dir.path().join("kubeconfig"));
+                    let kubeconfig = args.get(1).ok_or("missing kubeconfig path argument")?;
+                    assert_eq!(Path::new(kubeconfig), dir.path().join("kubeconfig"));
                     assert_eq!(
                         &args[2..],
                         [
@@ -1200,91 +1438,93 @@ mod tests {
                     );
                     Ok("ok\n".into())
                 }
-                _ => panic!("unexpected command: {program} {args:?}"),
+                _ => Err(format!("unexpected command: {program} {args:?}")),
             }
         };
-        let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+        let cluster = status_in(dir.path(), &run)?.ok_or("expected ready local cluster status")?;
         assert!(cluster.ready);
         assert_eq!(cluster.state, ClusterState::Ready);
         assert_eq!(
             calls.into_inner(),
             ["docker info", "docker ps", "kubectl --kubeconfig"]
         );
+        Ok(())
     }
 
     #[test]
-    fn status_reports_stopped_when_any_node_is_not_running() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+    fn status_reports_stopped_when_any_node_is_not_running() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig")?;
         for (nodes, ps_out) in [(1, "exited\n"), (2, "running\nexited\n"), (1, "paused\n")] {
-            write_test_record(dir.path(), "podbag-abcdefgh1234", nodes, true);
+            write_test_record(dir.path(), "podbag-abcdefgh1234", nodes, true)?;
             let calls = RefCell::new(Vec::new());
             let run = |command: &mut Command| -> Result<String, String> {
-                let program = command.get_program().to_str().unwrap();
-                let first = command.get_args().next().unwrap().to_str().unwrap();
+                let (program, args) = command_program_and_args(command)?;
+                let first = args.first().ok_or("command has no arguments")?.as_str();
                 calls.borrow_mut().push(format!("{program} {first}"));
-                match (program, first) {
+                match (program.as_str(), first) {
                     ("docker", "info") => {
                         Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
                     }
                     ("docker", "ps") => Ok(ps_out.into()),
-                    _ => panic!("unexpected command: {program} {first}"),
+                    _ => Err(format!("unexpected command: {program} {first}")),
                 }
             };
-            let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+            let cluster =
+                status_in(dir.path(), &run)?.ok_or("expected stopped local cluster status")?;
             assert!(!cluster.ready);
             assert_eq!(cluster.state, ClusterState::Stopped);
             assert_eq!(calls.into_inner(), ["docker info", "docker ps"]);
         }
+        Ok(())
     }
 
     #[test]
-    fn status_reports_missing_when_nodes_or_kubeconfig_are_gone() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
-        // No containers left (cluster deleted outside Podbag) and partial missing node (1 of 2).
+    fn status_reports_missing_when_nodes_or_kubeconfig_are_gone() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig")?;
         for (nodes, ps_out) in [(1, ""), (2, "running\n")] {
-            write_test_record(dir.path(), "podbag-abcdefgh1234", nodes, true);
+            write_test_record(dir.path(), "podbag-abcdefgh1234", nodes, true)?;
             let run = |command: &mut Command| -> Result<String, String> {
-                match (
-                    command.get_program().to_str().unwrap(),
-                    command.get_args().next().unwrap().to_str().unwrap(),
-                ) {
+                let (program, args) = command_program_and_args(command)?;
+                let first = args.first().ok_or("command has no arguments")?.as_str();
+                match (program.as_str(), first) {
                     ("docker", "info") => {
                         Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
                     }
                     ("docker", "ps") => Ok(ps_out.into()),
-                    other => panic!("unexpected command: {other:?}"),
+                    other => Err(format!("unexpected command: {other:?}")),
                 }
             };
-            let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+            let cluster =
+                status_in(dir.path(), &run)?.ok_or("expected missing local cluster status")?;
             assert!(!cluster.ready);
             assert_eq!(cluster.state, ClusterState::Missing);
         }
 
-        // Running node container but private kubeconfig was removed.
-        fs::remove_file(dir.path().join("kubeconfig")).unwrap();
-        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, true);
+        fs::remove_file(dir.path().join("kubeconfig"))?;
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, true)?;
         let run = |command: &mut Command| -> Result<String, String> {
-            match (
-                command.get_program().to_str().unwrap(),
-                command.get_args().next().unwrap().to_str().unwrap(),
-            ) {
+            let (program, args) = command_program_and_args(command)?;
+            let first = args.first().ok_or("command has no arguments")?.as_str();
+            match (program.as_str(), first) {
                 ("docker", "info") => {
                     Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
                 }
                 ("docker", "ps") => Ok("running\n".into()),
-                other => panic!("unexpected command: {other:?}"),
+                other => Err(format!("unexpected command: {other:?}")),
             }
         };
-        let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+        let cluster = status_in(dir.path(), &run)?
+            .ok_or("expected missing status when kubeconfig is absent")?;
         assert!(!cluster.ready);
         assert_eq!(cluster.state, ClusterState::Missing);
+        Ok(())
     }
 
     #[test]
-    fn status_skips_probing_when_managed_vm_is_not_running() {
-        let dir = tempfile::tempdir().unwrap();
+    fn status_skips_probing_when_managed_vm_is_not_running() -> TestResult {
+        let dir = tempfile::tempdir()?;
         let record = Record {
             name: "podbag-abcdef123456".into(),
             version: None,
@@ -1295,90 +1535,140 @@ mod tests {
             runtime: Runtime::Containerd,
             ready: true,
         };
-        save(dir.path(), &record).unwrap();
-        fs::write(dir.path().join("kubeconfig"), "cluster config").unwrap();
+        save(dir.path(), &record)?;
+        fs::write(dir.path().join("kubeconfig"), "cluster config")?;
 
         let probed = Cell::new(false);
         let run = |_: &mut Command| -> Result<String, String> {
             probed.set(true);
-            Err("must not connect to standby VM socket".into())
+            Err("must not connect to standby or stopping VM socket".into())
         };
 
-        let cluster = status_in_with(dir.path(), &run, &|| false)
-            .unwrap()
-            .unwrap();
+        let cluster = status_in_with(dir.path(), &run, &|| -> Option<()> { None })?
+            .ok_or("expected unreachable status for non-running managed VM")?;
         assert!(!probed.get());
         assert!(!cluster.ready);
         assert_eq!(cluster.state, ClusterState::Unreachable);
+        Ok(())
     }
 
     #[test]
-    fn run_with_timeout_terminates_and_reaps_unresponsive_command() {
+    fn run_with_timeout_terminates_hanging_child_and_descendants() -> TestResult {
         let mut command = if cfg!(windows) {
             let mut cmd = Command::new("powershell");
             cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
             cmd
         } else {
-            let mut cmd = Command::new("sleep");
-            cmd.arg("30");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 9 & wait"]);
             cmd
         };
 
         let start = Instant::now();
-        let err = run_with_timeout(&mut command, Duration::from_millis(150)).unwrap_err();
+        let err = run_with_timeout(&mut command, Duration::from_millis(200))
+            .err()
+            .ok_or("expected hanging command to time out")?;
         assert!(err.contains("timed out"), "unexpected error: {err}");
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "timeout took too long: {:?}",
             start.elapsed()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_bounds_child_exiting_while_descendant_retains_pipes() -> TestResult {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 9 &"]);
+
+        let start = Instant::now();
+        let err = run_with_timeout(&mut command, Duration::from_millis(200))
+            .err()
+            .ok_or("expected open descendant pipe to time out")?;
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "pipe collection took too long: {:?}",
+            start.elapsed()
+        );
+        Ok(())
     }
 
     #[test]
-    fn status_reports_unreachable_when_engine_or_api_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, true);
-        fs::write(dir.path().join("kubeconfig"), "local kubeconfig").unwrap();
+    fn run_with_limits_rejects_excessive_output() -> TestResult {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write('x' * 131072)",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "yes x | head -c 131072 >&2; exit 1"]);
+            cmd
+        };
 
-        // Engine unreachable.
+        let err = run_with_limits(&mut command, Duration::from_secs(5), 4096)
+            .err()
+            .ok_or("expected excessive stderr output to fail")?;
+        assert!(
+            err.contains("exceeded 4096 byte limit"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_reports_unreachable_when_engine_or_api_fails() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        write_test_record(dir.path(), "podbag-abcdefgh1234", 1, true)?;
+        fs::write(dir.path().join("kubeconfig"), "local kubeconfig")?;
+
         let down = |_: &mut Command| -> Result<String, String> {
             Err("docker: cannot connect to daemon".into())
         };
-        let cluster = status_in(dir.path(), &down).unwrap().unwrap();
+        let cluster = status_in(dir.path(), &down)?
+            .ok_or("expected unreachable status when engine is down")?;
         assert!(!cluster.ready);
         assert_eq!(cluster.state, ClusterState::Unreachable);
 
-        // Engine ID mismatch.
         let wrong_engine = |command: &mut Command| -> Result<String, String> {
-            assert_eq!(command.get_args().next().unwrap(), "info");
+            let (_, args) = command_program_and_args(command)?;
+            let first = args.first().ok_or("missing docker subcommand")?;
+            assert_eq!(first, "info");
             Ok(serde_json::json!({"os": "linux", "id": "engine-two"}).to_string())
         };
-        let cluster = status_in(dir.path(), &wrong_engine).unwrap().unwrap();
+        let cluster = status_in(dir.path(), &wrong_engine)?
+            .ok_or("expected unreachable status on engine ID mismatch")?;
         assert!(!cluster.ready);
         assert_eq!(cluster.state, ClusterState::Unreachable);
 
-        // Node running, but /readyz fails or returns non-ok.
         for readyz_result in [
             Err("kubectl: connection refused".into()),
             Ok("[-]etcd failed\n".into()),
         ] {
             let run = |command: &mut Command| -> Result<String, String> {
-                match (
-                    command.get_program().to_str().unwrap(),
-                    command.get_args().next().unwrap().to_str().unwrap(),
-                ) {
+                let (program, args) = command_program_and_args(command)?;
+                let first = args.first().ok_or("missing command argument")?.as_str();
+                match (program.as_str(), first) {
                     ("docker", "info") => {
                         Ok(serde_json::json!({"os": "linux", "id": "engine-one"}).to_string())
                     }
                     ("docker", "ps") => Ok("running\n".into()),
                     ("kubectl", "--kubeconfig") => readyz_result.clone(),
-                    other => panic!("unexpected command: {other:?}"),
+                    other => Err(format!("unexpected command: {other:?}")),
                 }
             };
-            let cluster = status_in(dir.path(), &run).unwrap().unwrap();
+            let cluster = status_in(dir.path(), &run)?
+                .ok_or("expected unreachable status when /readyz fails")?;
             assert!(!cluster.ready);
             assert_eq!(cluster.state, ClusterState::Unreachable);
         }
+        Ok(())
     }
 
     #[test]

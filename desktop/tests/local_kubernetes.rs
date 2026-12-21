@@ -340,7 +340,7 @@ fn ready_cluster_reloads_resources_when_the_selected_context_is_unchanged() {
 }
 
 #[test]
-fn stopped_and_missing_local_clusters_show_their_live_state() {
+fn stopped_and_missing_local_clusters_show_their_live_state() -> Result<(), String> {
     use podbag_desktop::views::kubernetes as kube;
     use podbag_desktop_core::kubernetes::{ClusterState, LocalAction};
 
@@ -358,14 +358,12 @@ fn stopped_and_missing_local_clusters_show_their_live_state() {
             },
             || {},
         );
-        backend
-            .local_kube_change(LocalAction::Create {
-                version: None,
-                nodes: 1,
-                managed_vm: false,
-                runtime: Runtime::Containerd,
-            })
-            .unwrap();
+        backend.local_kube_change(LocalAction::Create {
+            version: None,
+            nodes: 1,
+            managed_vm: false,
+            runtime: Runtime::Containerd,
+        })?;
         let mut w = Harness::new(
             UiView::new(Desktop::new(backend, events, Options::inline())),
             1200.,
@@ -374,10 +372,16 @@ fn stopped_and_missing_local_clusters_show_their_live_state() {
         w.view_mut().app.go(Page::Kubernetes);
         settle(&mut w);
 
-        let cluster = app(&w).local_kube.cluster().unwrap();
+        let cluster = app(&w)
+            .local_kube
+            .cluster()
+            .ok_or_else(|| format!("missing local cluster for state {live_state:?}"))?;
         assert!(!cluster.ready);
         assert_eq!(cluster.state, live_state);
-        let row = &kube::clusters(app(&w))[0];
+        let rows = kube::clusters(app(&w));
+        let row = rows
+            .first()
+            .ok_or_else(|| format!("missing Kubernetes cluster row for state {live_state:?}"))?;
         assert!(row.local);
         assert!(!row.ready);
         assert_eq!(row.state, expected_label);
@@ -388,4 +392,5 @@ fn stopped_and_missing_local_clusters_show_their_live_state() {
         assert!(w.hitbox(local::RESET).is_some());
         assert!(w.hitbox(local::REMOVE).is_some());
     }
+    Ok(())
 }
