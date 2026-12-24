@@ -233,6 +233,48 @@ impl Drop for Frozen {
     }
 }
 
+/// Freeze the container at a moment when CRIU can stop each of its threads: none waits in
+/// `vfork` (see [`freezer::in_vfork`]). That wait is short, so let the container run on for a
+/// moment and freeze it again, for at most `limit`.
+fn freeze(cgroup: &Path, name: &str, limit: Duration) -> Result<Frozen> {
+    let started = std::time::Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        freezer::set(cgroup, true, freezer::LIMIT)
+            .map_err(|e| Error::io(format!("cannot freeze container {name}"), &e, "try again"))?;
+        let mut frozen = Frozen(Some(cgroup.to_path_buf()));
+        if !waits_in_vfork(cgroup, name)? {
+            return Ok(frozen);
+        }
+        frozen.thaw()?;
+        if started.elapsed() >= limit {
+            return Err(in_vfork(name, "try again"));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+fn waits_in_vfork(cgroup: &Path, name: &str) -> Result<bool> {
+    freezer::in_vfork(cgroup).map_err(|e| {
+        Error::io(
+            format!("cannot read the processes of container {name}"),
+            &e,
+            "check that the container is still running",
+        )
+    })
+}
+
+/// Why CRIU cannot save the container as it is frozen now.
+fn in_vfork(name: &str, fix: &str) -> Error {
+    Error::new(
+        ErrorKind::Conflict,
+        format!("cannot checkpoint container {name}"),
+        "one of its processes waits for a child that has not started its program yet (vfork)",
+        fix,
+    )
+}
+
 fn run(id: &str, json: &str) -> Result<()> {
     let started = std::time::Instant::now();
     crate::id::check(id)?;
@@ -349,17 +391,15 @@ fn run(id: &str, json: &str) -> Result<()> {
 
     // 4. Freeze, unless it is frozen already (paused).
     let cgroup = PathBuf::from(cgroup);
-    let mut frozen = Frozen(None);
-    if !st.paused && freezer::frozen(&cgroup) != Some(true) {
-        freezer::set(&cgroup, true, freezer::LIMIT).map_err(|e| {
-            Error::io(
-                format!("cannot freeze container {}", spec.name),
-                &e,
-                "try again",
-            )
-        })?;
-        frozen.0 = Some(cgroup.clone());
-    }
+    let mut frozen = if st.paused || freezer::frozen(&cgroup) == Some(true) {
+        if waits_in_vfork(&cgroup, &spec.name)? {
+            return Err(in_vfork(&spec.name, "unpause the container, and try again"));
+        }
+        Frozen(None)
+    } else {
+        let left = limit(request.timeout).saturating_sub(started.elapsed());
+        freeze(&cgroup, &spec.name, left.min(freezer::LIMIT))?
+    };
 
     // 5. CRIU's dump.
     let open_dir = |p: &Path| {
@@ -534,6 +574,115 @@ mod tests {
             run_with_deadline(quick.id(), Duration::from_secs(10), || quick.wait());
         assert!(!fired);
         assert!(status.unwrap().success());
+    }
+
+    /// A process in a cgroup of its own, in `vfork`: its child starts no program for a while.
+    struct InVfork {
+        cgroup: PathBuf,
+        pid: libc::pid_t,
+    }
+
+    impl InVfork {
+        fn start(name: &str, wait: Duration) -> std::io::Result<InVfork> {
+            use std::io::{Error, Write};
+            let cgroup = Path::new(crate::cgroup::ROOT)
+                .join(format!("podbag-test-{name}-{}", std::process::id()));
+            let wait = libc::timespec {
+                tv_sec: wait.as_secs() as libc::time_t,
+                tv_nsec: wait.subsec_nanos().into(),
+            };
+            let (go, mut tell) = std::io::pipe()?;
+            // SAFETY: the child and its own child make only system calls, and never return.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: as above; the pointers are to values that live on this stack.
+                unsafe {
+                    // Not before this process is in its cgroup.
+                    let mut byte = 0u8;
+                    libc::read(go.as_raw_fd(), (&raw mut byte).cast(), 1);
+                    let flags = libc::CLONE_VFORK | libc::SIGCHLD;
+                    if libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) == 0 {
+                        libc::nanosleep(&wait, std::ptr::null_mut());
+                        libc::_exit(0);
+                    }
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            if pid < 0 {
+                return Err(Error::last_os_error());
+            }
+            let started = InVfork { cgroup, pid };
+            std::fs::create_dir(&started.cgroup)?;
+            std::fs::write(started.cgroup.join("cgroup.procs"), pid.to_string())?;
+            tell.write_all(b"1")?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !freezer::in_vfork(&started.cgroup)? {
+                if std::time::Instant::now() >= deadline {
+                    return Err(Error::other("the process did not get to vfork"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(started)
+        }
+    }
+
+    impl Drop for InVfork {
+        fn drop(&mut self) {
+            // SAFETY: signals and waits for the child this value started, once.
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+            }
+            // Its own child can still be there.
+            if let Err(e) = std::fs::write(self.cgroup.join("cgroup.kill"), "1") {
+                eprintln!("cannot kill {}: {e}", self.cgroup.display());
+            }
+            for _ in 0..500 {
+                if std::fs::remove_dir(&self.cgroup).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            eprintln!("cannot remove {}", self.cgroup.display());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root: dev/root-lib-tests.sh"]
+    fn a_freeze_waits_until_no_process_is_in_vfork_as_root() -> Result<()> {
+        let io = |e: std::io::Error| Error::io("cannot test the freezer", &e, "run it as root");
+        let wait = Duration::from_millis(200);
+        let test = InVfork::start("vfork", wait).map_err(io)?;
+        // Frozen now, it stays in vfork for good: its child cannot go on.
+        freezer::set(&test.cgroup, true, freezer::LIMIT).map_err(io)?;
+        std::thread::sleep(wait * 2);
+        assert!(freezer::in_vfork(&test.cgroup).map_err(io)?);
+        freezer::set(&test.cgroup, false, freezer::LIMIT).map_err(io)?;
+
+        let mut frozen = freeze(&test.cgroup, "web", freezer::LIMIT)?;
+        assert_eq!(freezer::frozen(&test.cgroup), Some(true));
+        assert!(!freezer::in_vfork(&test.cgroup).map_err(io)?);
+        frozen.thaw()?;
+        assert_eq!(freezer::frozen(&test.cgroup), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs root: dev/root-lib-tests.sh"]
+    fn a_freeze_gives_up_on_a_long_vfork_and_thaws_as_root() -> Result<()> {
+        let io = |e: std::io::Error| Error::io("cannot test the freezer", &e, "run it as root");
+        let test = InVfork::start("long-vfork", Duration::from_secs(60)).map_err(io)?;
+        let started = std::time::Instant::now();
+        let Err(e) = freeze(&test.cgroup, "web", Duration::from_millis(100)) else {
+            panic!("froze a container that is in vfork");
+        };
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(e.kind, ErrorKind::Conflict);
+        assert!(e.why.contains("vfork"), "{e}");
+        assert_eq!(freezer::frozen(&test.cgroup), Some(false));
+        Ok(())
     }
 
     #[test]

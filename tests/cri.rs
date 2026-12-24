@@ -3643,6 +3643,33 @@ fn host_pid(socket: &str, ctr: &str) -> u64 {
     info["info"]["pid"].as_u64().unwrap()
 }
 
+/// A shell waits in `vfork` for each program it starts, and CRIU cannot stop a process that
+/// waits there while its child is frozen. With shells that do nothing else, about every
+/// second freeze meets one: each checkpoint must find a moment without.
+#[test]
+fn crictl_checkpoints_a_container_that_keeps_starting_programs() {
+    if !ready() || !criu_found() {
+        return;
+    }
+    let setup = start();
+    let busy = "for n in 1 2 3; do while :; do /bin/true; done & done; \
+                i=0; while :; do echo $i; i=$((i+1)); sleep 0.1; done";
+    let c = checkpointed_counter(
+        &setup,
+        "busy",
+        serde_json::json!({"command": ["sh", "-c", busy]}),
+        None,
+    );
+    for n in 1..=4 {
+        if let Err((error, took)) = checkpoint(&setup, &c.ctr, &format!("busy-{n}")) {
+            panic!("checkpoint {n} failed after {took:?}: {error}");
+        }
+    }
+    // It still runs.
+    let lines = log_lines(&setup.serve.socket, &c.ctr).len();
+    log_grows_past(&setup.serve.socket, &c.ctr, lines);
+}
+
 /// Checkpoints of containers under podbag's default seccomp filter and AppArmor profile
 /// (what every pod gets on an AppArmor host with the kubelet's seccompDefault), and under
 /// a `Localhost` seccomp profile: the restored processes keep their profiles, whatever the
