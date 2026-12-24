@@ -4,9 +4,9 @@
 //! The helper freezes the container's cgroup, has CRIU dump its processes (leaving them
 //! running), writes the changes of its root filesystem and the metadata files, thaws it,
 //! and tars it all to the location. A failure at any step thaws the container and leaves
-//! nothing at the location.
+//! what was at the location as it was.
 
-use super::archive::{self, ConfigDump, Kind, Namespaces, PodbagDump};
+use super::archive::{self, ConfigDump, Kind, Namespaces, NetworkAddress, PodbagDump};
 use super::criu::{self, Spawn, Swrk};
 use super::mounts::{self, ExternalMount};
 use super::rpc::{CriuCgMode, CriuNetworkLockMethod, CriuOpts, CriuReq, CriuReqType, ExtMountMap};
@@ -18,9 +18,9 @@ use crate::volume::MountSource;
 use crate::{Error, ErrorKind, Result, paths};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What `__checkpoint` receives on its command line.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub struct DumpRequest {
     pub timeout: u32,
     /// When the container was created (nanoseconds since 1970).
     pub created_ns: i64,
-    /// The image as the kubelet named it, and its ID.
+    /// The image as the user or the kubelet named it, and its ID.
     pub rootfs_image: String,
     pub rootfs_image_ref: String,
     /// The annotations of `spec.dump`.
@@ -40,16 +40,19 @@ pub struct DumpRequest {
 
 /// Refuse what podbag cannot checkpoint and restore.
 pub fn supported(spec: &ContainerSpec, rootless: bool) -> Result<()> {
-    let refuse = |why: &str| {
+    let refuse = |why: &str, next: &str| {
         Err(Error::new(
             ErrorKind::Unsupported,
             format!("cannot checkpoint container {}", spec.name),
             why,
-            "see `podbag cri` limits in docs/usage.md",
+            next,
         ))
     };
     if rootless {
-        return refuse("podbag checkpoints containers only as root");
+        return refuse(
+            "podbag checkpoints containers only as root, and this is a rootless container",
+            "run the container as root (`sudo podbag run`), then use `sudo podbag checkpoint`",
+        );
     }
     if let Some(rt) = &spec.oci {
         return Err(Error::new(
@@ -68,27 +71,40 @@ pub fn supported(spec: &ContainerSpec, rootless: bool) -> Result<()> {
             "its pod has a user namespace of its own (hostUsers: false): CRIU would restore \
              it as a new user namespace, without the pod's, and its idmapped mounts as plain \
              binds",
+            "run the pod with hostUsers: true",
         );
     }
     if matches!(spec.rootfs, Rootfs::Dir { .. }) {
-        return refuse("its root filesystem is a folder, not an image");
+        return refuse(
+            "its root filesystem is a folder, not an image",
+            "make an image of the folder (`podbag image import`) and run the container from it",
+        );
     }
     if spec.namespaces.pid != Namespace::Own {
-        return refuse("it shares a PID namespace");
+        return refuse(
+            "it shares a PID namespace",
+            "run the pod without shareProcessNamespace and hostPID",
+        );
     }
     if spec.stdin_fifo.is_some() || (spec.interactive && !spec.tty) {
-        return refuse("it reads input (stdin)");
+        return refuse(
+            "it reads input (stdin)",
+            "run it with a terminal (`-it`), or without `-i` (in a pod: without stdin)",
+        );
     }
     for m in &spec.mounts {
         match &m.source {
             MountSource::Bind { propagation, .. } if !propagation.is_private() => {
-                return refuse(&format!("its mount at {} has propagation", m.target));
+                return refuse(
+                    &format!("its mount at {} has propagation", m.target),
+                    "leave mountPropagation out of the container",
+                );
             }
             MountSource::Nfs { .. } | MountSource::Driver { .. } => {
-                return refuse(&format!(
-                    "its mount at {} is an NFS or driver volume",
-                    m.target
-                ));
+                return refuse(
+                    &format!("its mount at {} is an NFS or driver volume", m.target),
+                    "keep the data in a local volume or a bind mount",
+                );
             }
             _ => {}
         }
@@ -96,8 +112,90 @@ pub fn supported(spec: &ContainerSpec, rootless: bool) -> Result<()> {
     Ok(())
 }
 
+/// Signals that end the command that started the helper. The terminal sends them to the
+/// helper and to CRIU too, where they must not end anything half-way: the container would
+/// stay frozen, or go on with CRIU's code in its processes. They are held (CRIU inherits
+/// that). The helper looks for them between its steps ([`check_stopped`]), and while CRIU
+/// works ([`stop_signal`]).
+const HELD: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// Hold the [`HELD`] signals, but not one that the caller ignores (`nohup`): that one must
+/// not stop the helper either.
+fn hold_signals() {
+    // SAFETY: ignoring a signal has no memory effects. CRIU inherits it: a dump that is
+    // given up ends with a failed write (see `Swrk::fail_dump`), not with this signal.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let ignored = |signal: i32| {
+        // SAFETY: sigaction only fills the zeroed action, which is read after that.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let held: Vec<i32> = HELD.into_iter().filter(|s| !ignored(*s)).collect();
+    crate::signals::block(&held);
+}
+
+/// A descriptor that is readable while one of the [`HELD`] signals waits.
+fn stop_signal() -> Result<OwnedFd> {
+    // SAFETY: the set is made by sigemptyset; signalfd reads it and gives a new descriptor
+    // that nothing else owns, or -1.
+    let fd = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in HELD {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::signalfd(-1, &set, libc::SFD_CLOEXEC)
+    };
+    if fd < 0 {
+        return Err(Error::io(
+            "cannot watch for signals",
+            &std::io::Error::last_os_error(),
+            "check the open file limit (`ulimit -n`)",
+        ));
+    }
+    // SAFETY: the descriptor made above.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// An error when one of the [`HELD`] signals has come.
+fn check_stopped(name: &str) -> Result<()> {
+    // SAFETY: sigpending fills the set, which is only read after that.
+    let stopped = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut set) == 0 && HELD.iter().any(|s| libc::sigismember(&set, *s) == 1)
+    };
+    if !stopped {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Runtime,
+        format!("cannot checkpoint container {name}"),
+        "it was interrupted",
+        "try again: the container is as it was, and so is an older checkpoint",
+    ))
+}
+
+/// An error when the save of container `name` must end now: one of the [`HELD`] signals has
+/// come, or its time is over. (CRIU has a watch of its own, see [`Swrk::set_deadline`].)
+fn check_time(name: &str, until: Instant) -> Result<()> {
+    check_stopped(name)?;
+    if Instant::now() < until {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Runtime,
+        criu::TOO_SLOW,
+        format!("the files of container {name} were not written in the time allowed"),
+        "give it a longer timeout",
+    ))
+}
+
 /// The helper's entry point: reports `done` or `failed` on the status channel.
 pub fn dump_main(id: &str, json: &str) -> i32 {
+    hold_signals();
     let mut status = StatusChannel::take();
     match run(id, json) {
         Ok(()) => {
@@ -106,10 +204,7 @@ pub fn dump_main(id: &str, json: &str) -> i32 {
             });
             0
         }
-        Err(e) => {
-            eprintln!("podbag: {e}");
-            status.fail(e)
-        }
+        Err(e) => status.fail(e),
     }
 }
 
@@ -122,13 +217,13 @@ impl Drop for Staging {
     }
 }
 
-/// Seconds a checkpoint may take when the CRI gives no timeout.
+/// Seconds a checkpoint may take when no timeout is given.
 pub const DEFAULT_TIMEOUT: u32 = 120;
 
-/// How long the server waits beyond the helper's own limit before it stops the helper.
+/// How long the caller waits beyond the helper's own limit before it stops the helper.
 pub const MARGIN: Duration = Duration::from_secs(30);
 
-/// How long CRIU and the rest of the dump may take, for the CRI's `timeout` (seconds; 0:
+/// How long CRIU and the rest of the dump may take, for a request's `timeout` (seconds; 0:
 /// the default).
 pub fn limit(timeout: u32) -> Duration {
     Duration::from_secs(u64::from(if timeout > 0 {
@@ -141,12 +236,11 @@ pub fn limit(timeout: u32) -> Duration {
 /// Run `wait` (which returns when the process `pid` has ended) with a watchdog that kills
 /// the process after `limit`. Returns what `wait` returned, and whether it was killed.
 pub fn run_with_deadline<T>(pid: u32, limit: Duration, wait: impl FnOnce() -> T) -> (T, bool) {
-    use std::os::fd::FromRawFd;
     // A pidfd names this process even after it was reaped: no other gets the signal.
     // SAFETY: pidfd_open has no memory arguments; a new descriptor or -1 comes back.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     // SAFETY: a fresh descriptor that nothing else owns.
-    let pidfd = (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) });
+    let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
     let (done, ended) = std::sync::mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
         let late = matches!(
@@ -173,7 +267,7 @@ pub fn run_with_deadline<T>(pid: u32, limit: Duration, wait: impl FnOnce() -> T)
 }
 
 /// The CRIU dump log still staged by a stopped helper, as a bounded excerpt for the
-/// failure report. Read it before [`clean_after_timeout`] removes the work folder:
+/// failure report. Read it before [`clean_after_helper`] removes the work folder:
 /// afterwards the log is gone. Returns `Ok("")` when the file exists and is empty,
 /// or `Err` when the data directory or log file cannot be read.
 pub fn staged_dump_log(id: &str) -> std::result::Result<String, String> {
@@ -185,28 +279,37 @@ pub fn staged_dump_log(id: &str) -> std::result::Result<String, String> {
     criu::read_log_excerpt(&log).map_err(|err| format!("could not read {}: {err}", log.display()))
 }
 
-/// After a helper was stopped at its deadline: thaw the container (unless it was paused),
-/// and remove the half-written archive and the work folder.
-pub fn clean_after_timeout(id: &str, location: &str) {
+/// After a helper that did not clean up (stopped at its deadline, or killed): thaw the
+/// container (or freeze it again when it is paused), and remove the half-written archive and
+/// the work folder.
+pub fn clean_after_helper(id: &str, location: &str) {
     let Ok(dirs) = paths::dirs() else { return };
+    // The helper is gone, so a lock that is held is a new save's, which starts afresh.
+    let Ok(Some(_lock)) = super::try_lock(&dirs, id) else {
+        return;
+    };
     if let Ok(st) = state::read_state(&dirs, id)
         && let Some(cgroup) = &st.cgroup
     {
-        let _ = thaw_unless_paused(Path::new(cgroup), st.paused);
+        let _ = settle(Path::new(cgroup), st.paused);
     }
     let _ = std::fs::remove_file(format!("{location}.part"));
     let _ = std::fs::remove_dir_all(dirs.container_dir(id).join("checkpoint.work"));
 }
 
-/// A helper killed in the middle of a freeze leaves `cgroup.freeze` at 1 before the
-/// kernel says `frozen 1`: either one means the group must be thawed.
-fn thaw_unless_paused(cgroup: &Path, paused: bool) -> std::io::Result<()> {
+/// Freeze the group when the container is `paused`, else thaw it. CRIU thaws the group while
+/// it works, and freezes it again only when it ends in order: a CRIU that crashed or was
+/// killed leaves a paused container running. A helper killed in the middle of a freeze leaves
+/// `cgroup.freeze` at 1 before the kernel says `frozen 1`: both must be right.
+fn settle(cgroup: &Path, paused: bool) -> std::io::Result<()> {
     let asked =
         std::fs::read_to_string(cgroup.join("cgroup.freeze")).is_ok_and(|v| v.trim() == "1");
-    if paused || !(asked || freezer::frozen(cgroup) == Some(true)) {
-        return Ok(());
+    match freezer::frozen(cgroup) {
+        // The container has ended, and its group went with it.
+        None => Ok(()),
+        Some(frozen) if frozen == paused && asked == paused => Ok(()),
+        Some(_) => freezer::set(cgroup, paused, freezer::LIMIT),
     }
-    freezer::set(cgroup, false, freezer::LIMIT)
 }
 
 /// Thaws the container when the dump ends, if this helper froze it.
@@ -275,8 +378,31 @@ fn in_vfork(name: &str, fix: &str) -> Error {
     )
 }
 
+/// The run of the container that is saved.
+struct Running {
+    pid: u32,
+    /// Readable once the process `pid` has ended.
+    process: OwnedFd,
+    cgroup: PathBuf,
+    paused: bool,
+}
+
+impl Running {
+    /// Whether it has ended, or does so in a moment: its last processes can still be on
+    /// their way when CRIU misses the first one.
+    fn ended(&self) -> bool {
+        let mut watch = libc::pollfd {
+            fd: self.process.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, which lives for the call.
+        unsafe { libc::poll(&mut watch, 1, 200) == 1 }
+    }
+}
+
 fn run(id: &str, json: &str) -> Result<()> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     crate::id::check(id)?;
     let dirs = paths::dirs()?;
     let request: DumpRequest = serde_json::from_str(json).map_err(|e| {
@@ -288,29 +414,101 @@ fn run(id: &str, json: &str) -> Result<()> {
         )
     })?;
     let spec = state::read_config(&dirs, id)?;
+    let Some(_lock) = super::try_lock(&dirs, id)? else {
+        return Err(Error::new(
+            ErrorKind::Conflict,
+            format!("cannot checkpoint container {}", spec.name),
+            "another podbag command is saving, pausing or stopping it",
+            "try again when that command has ended",
+        ));
+    };
     let st = state::read_state(&dirs, id)?;
     let not_running = || {
         Error::new(
             ErrorKind::Conflict,
-            format!("container {id} is not running"),
-            "only a running container has processes to checkpoint",
+            format!("cannot checkpoint container {}", spec.name),
+            "it is not running: only a running container has processes to save",
             "start it first",
         )
     };
-    let (Status::Running, Some(pid), Some(cgroup)) = (st.status, st.pid, st.cgroup.clone()) else {
+    let (Status::Running, Some(pid)) = (st.status, st.pid) else {
         return Err(not_running());
     };
     // SAFETY: geteuid has no preconditions.
     let rootless = unsafe { libc::geteuid() } != 0;
     supported(&spec, rootless)?;
+    let Some(cgroup) = &st.cgroup else {
+        return Err(Error::new(
+            ErrorKind::MissingRequirement,
+            format!("cannot checkpoint container {}", spec.name),
+            format!(
+                "it runs without a cgroup ({}), and podbag must freeze it to save it",
+                crate::containers::pause::no_cgroup_reason(&dirs, id)
+            ),
+            "see README \"Requirements\"",
+        ));
+    };
     criu::binary()?;
+    let process = rustix::process::Pid::from_raw(pid as i32)
+        .ok_or(rustix::io::Errno::SRCH)
+        .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()));
+    let running = Running {
+        pid,
+        process: match process {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => return Err(not_running()),
+            Err(e) => {
+                return Err(Error::io(
+                    format!("cannot watch container {}", spec.name),
+                    &e.into(),
+                    "check the open file limit (`ulimit -n`)",
+                ));
+            }
+        },
+        cgroup: PathBuf::from(cgroup),
+        paused: st.paused,
+    };
+    let kept_log = dirs.container_dir(id).join(FAILED_LOG);
+    match save(&dirs, &spec, &running, &request, started, &kept_log) {
+        // Whatever failed: this is why, and CRIU's log says nothing about it.
+        Err(_) if running.ended() => {
+            let _ = std::fs::remove_file(&kept_log);
+            Err(Error::new(
+                ErrorKind::Conflict,
+                format!("cannot checkpoint container {}", spec.name),
+                "it ended while it was saved",
+                "start it, then try again",
+            ))
+        }
+        saved => saved,
+    }
+}
+
+/// Save the container to the location of `request`. CRIU's log of a failed dump goes to
+/// `kept_log`.
+fn save(
+    dirs: &paths::Dirs,
+    spec: &ContainerSpec,
+    running: &Running,
+    request: &DumpRequest,
+    started: Instant,
+    kept_log: &Path,
+) -> Result<()> {
+    let (id, pid, cgroup) = (spec.id.as_str(), running.pid, running.cgroup.as_path());
     let Rootfs::Overlay { upper, lower, .. } = &spec.rootfs else {
         unreachable!("supported() refuses a folder rootfs");
     };
+    let until = started + limit(request.timeout);
+    let check = || check_time(&spec.name, until);
 
     // 2. The staging directory.
     let work = dirs.container_dir(id).join("checkpoint.work");
     let _ = std::fs::remove_dir_all(&work);
+    // What a crash of the host left of the container's own archive: this helper has the
+    // lock, so nobody writes it.
+    if Path::new(&request.location) == super::archive_path(dirs, id) {
+        let _ = std::fs::remove_file(format!("{}.part", request.location));
+    }
     let staging = Staging(work);
     let io_fail = |what: &str| {
         let what = what.to_string();
@@ -371,34 +569,40 @@ fn run(id: &str, json: &str) -> Result<()> {
                 source,
             })
             .collect();
-    let kind = |ns: &Namespace| match ns {
-        Namespace::Join { .. } => Kind::Pod,
-        _ => Kind::Host,
-    };
-    let namespaces = Namespaces {
-        net: kind(&spec.namespaces.net),
-        ipc: kind(&spec.namespaces.ipc),
-        uts: kind(&spec.namespaces.uts),
-    };
-    let net_inode = match &spec.namespaces.net {
-        Namespace::Join { path } => Some(
-            rustix::fs::stat(path.as_str())
-                .map_err(|e| gone(e.into()))?
-                .st_ino,
-        ),
+    let namespaces = Namespaces::of(spec);
+    // A pod's network namespace, or the container's own: CRIU must not save its links and
+    // addresses, which come from outside. (The host's is CRIU's own too.)
+    let net_inode = match (&spec.namespaces.net, namespaces.net) {
+        (Namespace::Join { path }, _) => Some(path.clone()),
+        (_, Kind::Own) => Some(format!("/proc/{pid}/ns/net")),
         _ => None,
-    };
+    }
+    .map(|path| rustix::fs::stat(path.as_str()).map(|s| s.st_ino))
+    .transpose()
+    .map_err(|e| gone(e.into()))?;
+    let networks = addresses(dirs, spec)?;
 
-    // 4. Freeze, unless it is frozen already (paused).
-    let cgroup = PathBuf::from(cgroup);
-    let mut frozen = if st.paused || freezer::frozen(&cgroup) == Some(true) {
-        if waits_in_vfork(&cgroup, &spec.name)? {
+    // 4. Freeze. A paused container is frozen already, unless a save of it was killed. (A
+    // killed save can also leave a running container frozen: this one thaws it.)
+    check()?;
+    let stay_paused = || {
+        settle(cgroup, true).map_err(|e| {
+            Error::io(
+                format!("cannot keep container {} paused", spec.name),
+                &e,
+                "run `podbag unpause`, then `podbag pause`",
+            )
+        })
+    };
+    let mut frozen = if running.paused {
+        stay_paused()?;
+        if waits_in_vfork(cgroup, &spec.name)? {
             return Err(in_vfork(&spec.name, "unpause the container, and try again"));
         }
         Frozen(None)
     } else {
-        let left = limit(request.timeout).saturating_sub(started.elapsed());
-        freeze(&cgroup, &spec.name, left.min(freezer::LIMIT))?
+        let left = until.saturating_duration_since(Instant::now());
+        freeze(cgroup, &spec.name, left.min(freezer::LIMIT))?
     };
 
     // 5. CRIU's dump.
@@ -440,7 +644,8 @@ fn run(id: &str, json: &str) -> Result<()> {
         cgroup: None,
         inherit: Vec::new(),
     })?;
-    swrk.set_deadline(started + limit(request.timeout));
+    swrk.set_deadline(until);
+    swrk.stop_on(stop_signal()?);
     let dumped = swrk.call(
         &CriuReq {
             r#type: CriuReqType::Dump as i32,
@@ -451,7 +656,16 @@ fn run(id: &str, json: &str) -> Result<()> {
         &mut |_, _| Ok(()),
     );
     swrk.end();
-    dumped?;
+    if running.paused {
+        stay_paused()?;
+    }
+    check_stopped(&spec.name)?;
+    if let Err(e) = dumped {
+        // The staging directory goes with its log: keep that one for the user.
+        let kept = std::fs::rename(staging.0.join(archive::DUMP_LOG), kept_log).is_ok();
+        return Err(explained(e, spec, kept.then_some(kept_log)));
+    }
+    let _ = std::fs::remove_file(kept_log);
 
     // 6. The container's log so far.
     if let Some(log) = spec.cri_log.as_deref().filter(|l| Path::new(l).is_file()) {
@@ -462,7 +676,10 @@ fn run(id: &str, json: &str) -> Result<()> {
     // 7. The changes of its root filesystem.
     let diff = std::fs::File::create(staging.0.join(archive::ROOTFS_DIFF))
         .map_err(io_fail("cannot write the root filesystem's changes"))?;
-    let mut diff = std::io::BufWriter::new(diff);
+    let mut diff = std::io::BufWriter::new(archive::Checked {
+        out: diff,
+        check: &check,
+    });
     let deleted = crate::build::layer::write_diff(
         Path::new(upper),
         Path::new(&format!("/proc/{pid}/root")),
@@ -471,7 +688,10 @@ fn run(id: &str, json: &str) -> Result<()> {
         &mut diff,
     )
     .and_then(|d| std::io::Write::flush(&mut diff).map(|()| d))
-    .map_err(io_fail("cannot write the root filesystem's changes"))?;
+    .map_err(|e| {
+        let failed = io_fail("cannot write the root filesystem's changes");
+        check().err().unwrap_or_else(|| failed(e))
+    })?;
     drop(diff);
     if !deleted.is_empty() {
         write_json(&staging.0.join(archive::DELETED_FILES), &deleted)?;
@@ -479,6 +699,7 @@ fn run(id: &str, json: &str) -> Result<()> {
 
     // 8. Thaw.
     frozen.thaw()?;
+    check()?;
 
     // 9. The metadata.
     let config = ConfigDump {
@@ -496,7 +717,7 @@ fn run(id: &str, json: &str) -> Result<()> {
     write_json(&staging.0.join(archive::CONFIG_DUMP), &config)?;
     write_json(
         &staging.0.join(archive::SPEC_DUMP),
-        &archive::spec_dump(&spec, &request.annotations),
+        &archive::spec_dump(spec, &request.annotations),
     )?;
     let podbag = PodbagDump {
         version: 1,
@@ -504,11 +725,70 @@ fn run(id: &str, json: &str) -> Result<()> {
         descriptors,
         namespaces,
         mounts: externals,
+        networks,
     };
     write_json(&staging.0.join(archive::PODBAG_DUMP), &podbag)?;
 
     // 10. The archive.
-    archive::write(&staging.0, Path::new(&request.location))
+    archive::write(&staging.0, Path::new(&request.location), &check)
+}
+
+/// CRIU's log of the last dump that failed, in the container's folder.
+const FAILED_LOG: &str = "checkpoint.log";
+
+/// A failed dump's error for the user: a known cause in words, or where CRIU's log (`kept`)
+/// is now.
+fn explained(e: Error, spec: &ContainerSpec, kept: Option<&Path>) -> Error {
+    if e.why.contains("External socket is used") {
+        return Error::new(
+            ErrorKind::Conflict,
+            format!("cannot checkpoint container {}", spec.name),
+            "a process outside the container is connected to a Unix socket of a process in \
+             it: a `podbag exec` session (such as an attached tmux), or a program of the host",
+            "end that session or connection, then try again",
+        );
+    }
+    if e.why.contains("ctty inheritance detected") {
+        return Error::new(
+            ErrorKind::Unsupported,
+            format!("cannot checkpoint container {}", spec.name),
+            "a shell in it has opened /dev/tty, and CRIU cannot save that while the shell runs \
+             a program in the foreground, or runs in tmux or screen. Alpine's `sh` is such a \
+             shell",
+            "end the program in the foreground, or use `bash` as that shell, then try again",
+        );
+    }
+    match kept {
+        // The caller tells a timeout by its words.
+        Some(log) if e.what != criu::TOO_SLOW => Error {
+            next: format!("see {}", log.display()),
+            ..e
+        },
+        _ => e,
+    }
+}
+
+/// The container's address on each of its bridge networks, its primary network first.
+fn addresses(dirs: &paths::Dirs, spec: &ContainerSpec) -> Result<Vec<NetworkAddress>> {
+    let address = |network: &str| {
+        crate::network::endpoints(dirs, network)?
+            .into_iter()
+            .find(|(id, _, _)| *id == spec.id)
+            .map(|(_, _, ip)| NetworkAddress {
+                network: network.to_string(),
+                ipv4: ip.ipv4,
+                ipv6: ip.ipv6,
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Conflict,
+                    format!("cannot checkpoint container {}", spec.name),
+                    format!("it has no address on its network {network}"),
+                    "try again, or restart the container",
+                )
+            })
+    };
+    spec.bridge_networks().into_iter().map(address).collect()
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -686,16 +966,77 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_dump_says_why_or_where_the_log_is() {
+        let spec = cri_like();
+        let failed = |what: &str, why: &str| Error::new(ErrorKind::Runtime, what, why, "see /w");
+        let log = Path::new("/c/checkpoint.log");
+        for (line, words) in [
+            (
+                "Error (criu/sk-unix.c:927): unix: External socket is used",
+                "exec",
+            ),
+            (
+                "tty: ctty inheritance detected sid/pgrp 1, no PTY",
+                "/dev/tty",
+            ),
+        ] {
+            let e = explained(failed("CRIU failed", line), &spec, Some(log));
+            assert!(e.why.contains(words), "{e:?}");
+        }
+        let e = explained(failed("CRIU failed", "Error: other"), &spec, Some(log));
+        assert_eq!(
+            (e.why.as_str(), e.next.as_str()),
+            ("Error: other", "see /c/checkpoint.log")
+        );
+        // The caller looks for these words.
+        let late = failed(criu::TOO_SLOW, "late");
+        assert_eq!(explained(late, &spec, Some(log)).next, "see /w");
+    }
+
+    #[test]
     fn a_helper_killed_mid_freeze_leaves_no_freeze_behind() {
         let tmp = tempfile::tempdir().unwrap();
         let cg = tmp.path();
         // The freeze was asked for, and the kernel has not finished it.
         std::fs::write(cg.join("cgroup.freeze"), "1\n").unwrap();
         std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
-        thaw_unless_paused(cg, false).unwrap();
+        settle(cg, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),
             "0"
+        );
+    }
+
+    #[test]
+    fn a_save_ends_when_its_time_is_over() {
+        let now = Instant::now();
+        assert!(check_time("web", now + Duration::from_secs(60)).is_ok());
+        let e = check_time("web", now).unwrap_err();
+        // The caller tells a timeout by these words.
+        assert_eq!(e.what, criu::TOO_SLOW);
+    }
+
+    #[test]
+    fn a_paused_container_is_frozen_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        // Its group is gone: the container has ended.
+        settle(cg, true).unwrap();
+        assert!(!cg.join("cgroup.freeze").exists());
+        // A CRIU that was killed left it running. A thread plays the kernel, as below.
+        std::fs::write(cg.join("cgroup.freeze"), "0").unwrap();
+        std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let (events, next) = (cg.join("cgroup.events"), cg.join("next"));
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(&next, "populated 1\nfrozen 1\n").unwrap();
+            std::fs::rename(next, events).unwrap();
+        });
+        settle(cg, true).unwrap();
+        flip.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),
+            "1"
         );
     }
 
@@ -706,7 +1047,7 @@ mod tests {
         // A fake frozen group. Paused by the user: it stays frozen.
         std::fs::write(cg.join("cgroup.freeze"), "1").unwrap();
         std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
-        thaw_unless_paused(cg, true).unwrap();
+        settle(cg, true).unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),
             "1"
@@ -719,7 +1060,7 @@ mod tests {
             std::fs::write(&next, "populated 1\nfrozen 0\n").unwrap();
             std::fs::rename(next, events).unwrap();
         });
-        thaw_unless_paused(cg, false).unwrap();
+        settle(cg, false).unwrap();
         flip.join().unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),

@@ -1,6 +1,6 @@
-//! `stats`, `top`, `pause`, `unpause`, `rename`, `update`.
+//! `stats`, `top`, `checkpoint`, `pause`, `unpause`, `rename`, `update`.
 
-use crate::args::UpdateArgs;
+use crate::args::{CheckpointArgs, UpdateArgs};
 use crate::image::report;
 use podbag::stats::{Row, Sample, table};
 use podbag::update::Update;
@@ -24,6 +24,16 @@ fn each(targets: &[String], f: impl Fn(&ContainerHandle) -> podbag::Result<()>) 
         }
     }
     code
+}
+
+pub fn checkpoint(a: &CheckpointArgs) -> i32 {
+    match ContainerHandle::get(&a.container).and_then(|h| h.save_checkpoint(a.timeout)) {
+        Ok(()) => {
+            println!("{}", a.container);
+            0
+        }
+        Err(e) => report(&e),
+    }
 }
 
 pub fn pause(targets: &[String]) -> i32 {

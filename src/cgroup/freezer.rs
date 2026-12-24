@@ -25,14 +25,15 @@ fn frozen_in(events: &str) -> Option<bool> {
 /// (also `posix_spawn`) for a child that has not started its program yet. The kernel counts
 /// that thread as frozen, but it cannot stop for ptrace before its child goes on, and the
 /// child is frozen too: CRIU would wait for it in vain. Every other thread of a frozen group
-/// sleeps or is stopped, so the state `D` tells this one.
+/// sleeps or is stopped, so the state `D` tells this one. For a moment before that wait the
+/// kernel counts it as frozen already, and it is still in the state `R` (on a busy host).
 #[cfg(target_os = "linux")]
 pub fn in_vfork(dir: &Path) -> std::io::Result<bool> {
     for tid in std::fs::read_to_string(dir.join("cgroup.threads"))?.lines() {
         // The file in `task` is about this thread alone: `/proc/<tid>/stat` adds up all the
         // threads of its process, for each of them. Bytes, not text: a name can hold any.
         match std::fs::read(format!("/proc/{tid}/task/{tid}/stat")) {
-            Ok(stat) if state_in(&stat) == Some(b'D') => return Ok(true),
+            Ok(stat) if matches!(state_in(&stat), Some(b'D' | b'R')) => return Ok(true),
             Ok(_) => {}
             // Killed since the list was read (a frozen process can be).
             Err(e) if ended(&e) => {}
@@ -120,6 +121,31 @@ mod tests {
         assert_eq!(state_in(b"12 (\xff\xfe) D 1 12 12 0"), Some(b'D'));
         assert_eq!(state_in(b"12 (sh)"), None);
         assert_eq!(state_in(b""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_that_still_runs_is_on_its_way_into_vfork() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner)?;
+        // A group whose thread sleeps, and one in it with this thread, which runs.
+        let mut sleeper = std::process::Command::new("sleep").arg("60").spawn()?;
+        std::fs::write(tmp.path().join("cgroup.threads"), sleeper.id().to_string())?;
+        std::fs::write(inner.join("cgroup.threads"), "")?;
+        let deadline = Instant::now() + LIMIT;
+        while in_vfork(tmp.path())? && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let asleep = in_vfork(tmp.path());
+        let me = rustix::thread::gettid().as_raw_nonzero().to_string();
+        std::fs::write(inner.join("cgroup.threads"), me)?;
+        let awake = in_vfork(tmp.path());
+        sleeper.kill()?;
+        sleeper.wait()?;
+        assert!(!asleep?);
+        assert!(awake?);
+        Ok(())
     }
 
     #[test]

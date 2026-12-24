@@ -2,7 +2,7 @@
 //! namespaces and mounts must fit the archive), and on Linux the CRIU restore that takes
 //! the place of its command on the first start.
 
-use super::archive::{Kind, PodbagDump};
+use super::archive::{Kind, Namespaces, PodbagDump};
 use crate::spec::{ContainerSpec, Namespace};
 use crate::volume::MountSource;
 use crate::{Error, ErrorKind, Result};
@@ -204,48 +204,40 @@ fn trusted(regular: bool, uid: u32, mode: u32) -> std::result::Result<(), String
     Ok(())
 }
 
-/// Whose namespace this is: None for one of its own.
-fn kind_of(ns: &Namespace, host_network: bool) -> Option<Kind> {
-    match ns {
-        Namespace::Join { .. } => Some(Kind::Pod),
-        Namespace::Host => Some(Kind::Host),
-        Namespace::Own if host_network => Some(Kind::Host),
-        Namespace::Own => None,
-    }
-}
-
-fn kind_name(kind: Option<Kind>) -> &'static str {
+fn kind_name(kind: Kind) -> &'static str {
     match kind {
-        Some(Kind::Pod) => "pod's",
-        Some(Kind::Host) => "host's",
-        None => "own",
+        Kind::Pod => "the pod's",
+        Kind::Host => "the host's",
+        Kind::Own => "its own",
     }
 }
 
 /// The new container must use the same kinds of network, IPC and UTS namespaces as the
-/// checkpointed one (the pod's or the host's), and a PID namespace of its own.
+/// checkpointed one (the pod's or the host's), and a PID namespace of its own. A container
+/// of a pod has no network, IPC or UTS namespace of its own: a checkpoint of a container
+/// with one (`podbag checkpoint`) does not fit a pod.
 pub fn check_namespaces(dump: &PodbagDump, spec: &ContainerSpec) -> Result<()> {
-    let host_network = spec.network == crate::network::NetworkMode::Host;
-    let wanted = &dump.namespaces;
+    let (wanted, given) = (&dump.namespaces, Namespaces::of(spec));
     for (what, was, is) in [
-        (
-            "network",
-            wanted.net,
-            kind_of(&spec.namespaces.net, host_network),
-        ),
-        ("IPC", wanted.ipc, kind_of(&spec.namespaces.ipc, false)),
-        ("UTS", wanted.uts, kind_of(&spec.namespaces.uts, false)),
+        ("network", wanted.net, given.net),
+        ("IPC", wanted.ipc, given.ipc),
+        ("UTS", wanted.uts, given.uts),
     ] {
-        if Some(was) != is {
+        if was != is {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "cannot restore into this pod",
                 format!(
-                    "the checkpoint used the {} {what} namespace, this container the {}",
-                    kind_name(Some(was)),
+                    "the checkpointed container used {} {what} namespace, this container \
+                     uses {}",
+                    kind_name(was),
                     kind_name(is)
                 ),
-                "restore into a pod of the same kind (host network or not, host IPC or not)",
+                if was == Kind::Own {
+                    "restore a checkpoint that `crictl checkpoint` made of a pod's container"
+                } else {
+                    "restore into a pod of the same kind (host network or not, host IPC or not)"
+                },
             ));
         }
     }
@@ -724,6 +716,7 @@ mod tests {
                 uts: Kind::Host,
             },
             mounts,
+            networks: Vec::new(),
         }
     }
 
@@ -776,6 +769,18 @@ mod tests {
         host_ipc.namespaces.ipc = Namespace::Host;
         let err = check_namespaces(&d, &host_ipc).unwrap_err();
         assert!(err.why.contains("IPC"), "{err:?}");
+        // A checkpoint of an ordinary container does not fit a pod.
+        for own in [
+            |n: &mut Namespaces| n.net = Kind::Own,
+            |n: &mut Namespaces| n.ipc = Kind::Own,
+            |n: &mut Namespaces| n.uts = Kind::Own,
+        ] {
+            let mut d = dump(Vec::new());
+            own(&mut d.namespaces);
+            let err = check_namespaces(&d, &spec()).unwrap_err();
+            assert!(err.why.contains("used its own"), "{err:?}");
+            assert!(err.next.contains("crictl checkpoint"), "{err:?}");
+        }
         let mut shared_pid = spec();
         shared_pid.namespaces.pid = Namespace::Join {
             path: "/run/ns/pid".into(),

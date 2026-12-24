@@ -252,7 +252,7 @@ jobs:
 
   # podbag as a Kubernetes runtime: the crictl tests, the CRI validation suite (critest), and
   # a k3s node whose pods podbag runs. With them, the tests that kill the keeper: a node's
-  # pods must end with it.
+  # pods must end with it; and the tests of `podbag checkpoint`: CRIU is installed here.
   cri:
     name: CRI ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
@@ -281,6 +281,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: cargo test --locked --test keeper
+      - name: Checkpoint tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: cargo test --locked --test checkpoint
       - name: CRI validation suite (critest)
         if: ${{ !cancelled() }}
         timeout-minutes: 20
