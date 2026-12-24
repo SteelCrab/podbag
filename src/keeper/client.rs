@@ -243,14 +243,16 @@ fn spawn(dirs: &Dirs) -> crate::Result<()> {
     let scope = rootless
         .then(|| crate::cgroup::systemd_run().filter(|_| crate::cgroup::user_manager()))
         .flatten()
-        .map(|systemd_run| crate::helper::Scope {
-            systemd_run,
-            slice: format!(
-                "{}.slice",
-                crate::cgroup::parent_name().unwrap_or_else(|_| "podbag".into())
-            ),
-            unit: None,
-            delegate: true,
+        .map(|systemd_run| {
+            crate::helper::Scope::new(
+                systemd_run,
+                format!(
+                    "{}.slice",
+                    crate::cgroup::parent_name().unwrap_or_else(|_| "podbag".into())
+                ),
+                None,
+                true,
+            )
         });
     let runtime = dirs.runtime.to_string_lossy();
     // Only this client's settings for podbag: the keeper lives on with what it gets.

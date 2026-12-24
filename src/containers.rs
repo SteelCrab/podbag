@@ -566,19 +566,21 @@ impl ContainerHandle {
             &state::read_config(&paths::dirs()?, &self.id)?.cgroup,
             &info.state.cgroup,
         ) {
-            (crate::cgroup::Placement::Scope { slice }, Some(_)) => Some(crate::helper::Scope {
-                systemd_run: crate::cgroup::systemd_run().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::MissingRequirement,
-                        "cannot run the command in the container's cgroup",
-                        "systemd-run was not found",
-                        "install systemd, or set PODBAG_SYSTEMD_RUN",
-                    )
-                })?,
-                slice: slice.clone(),
-                unit: None,
-                delegate: false,
-            }),
+            (crate::cgroup::Placement::Scope { slice }, Some(_)) => {
+                Some(crate::helper::Scope::new(
+                    crate::cgroup::systemd_run().ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::MissingRequirement,
+                            "cannot run the command in the container's cgroup",
+                            "systemd-run was not found",
+                            "install systemd, or set PODBAG_SYSTEMD_RUN",
+                        )
+                    })?,
+                    slice.clone(),
+                    None,
+                    false,
+                ))
+            }
             _ => None,
         };
         let mut helper = crate::helper::spawn_with_fd(

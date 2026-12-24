@@ -187,14 +187,16 @@ fn start() -> Result<u32> {
     // user's service manager); otherwise as a plain child, like the containers.
     let scope = crate::cgroup::systemd_run()
         .filter(|_| crate::cgroup::user_manager())
-        .map(|systemd_run| crate::helper::Scope {
-            systemd_run,
-            slice: format!(
-                "{}.slice",
-                crate::cgroup::parent_name().unwrap_or_else(|_| "podbag".into())
-            ),
-            unit: None,
-            delegate: false,
+        .map(|systemd_run| {
+            crate::helper::Scope::new(
+                systemd_run,
+                format!(
+                    "{}.slice",
+                    crate::cgroup::parent_name().unwrap_or_else(|_| "podbag".into())
+                ),
+                None,
+                false,
+            )
         });
     use std::process::Stdio;
     let mut helper = crate::helper::spawn_with_args(
