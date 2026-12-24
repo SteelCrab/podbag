@@ -208,6 +208,32 @@ fn search_lists_a_registry_index() {
 }
 
 #[test]
+fn search_keeps_45_characters_and_truncates_longer_descriptions() {
+    let reg = FakeRegistry::start(false);
+    let boundary = "a".repeat(45);
+    let longer = "b".repeat(46);
+    reg.set_search_descriptions(vec![boundary.clone(), longer.clone(), "third".to_string()]);
+    let sb = sandbox();
+    let query = format!("{}/web", reg.host);
+
+    let out = podbag(&sb, &["search", "--limit", "2", &query]);
+    let table = ok(&out);
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines[1].contains(&boundary), "{table}");
+    assert!(
+        lines[2].contains(&format!("{}...", "b".repeat(42))),
+        "{table}"
+    );
+    assert!(!lines[2].contains(&longer), "{table}");
+
+    let out = podbag(&sb, &["search", "--limit", "2", "--no-trunc", &query]);
+    let table = ok(&out);
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines[1].contains(&boundary), "{table}");
+    assert!(lines[2].contains(&longer), "{table}");
+}
+
+#[test]
 fn login_needs_a_user_and_a_password_without_a_terminal() {
     let sb = sandbox();
     let out = with_stdin(&sb, &["login", "127.0.0.1:1", "--password-stdin"], "x");
