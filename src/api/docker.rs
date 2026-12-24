@@ -188,4 +188,13 @@ mod tests {
         assert_eq!(epoch_of("900000000000000000-01-01T00:00:00Z"), None);
         assert_eq!(epoch_of("nonsense"), None);
     }
+
+    #[test]
+    fn calendar_dates_need_a_day_the_month_has() {
+        assert_eq!(epoch_of("2024-04-31T00:00:00Z"), None);
+        assert_eq!(epoch_of("2023-02-29T00:00:00Z"), None);
+        assert_eq!(epoch_of("2024-02-29T00:00:00Z"), Some(1_709_164_800.0));
+        assert_eq!(epoch_of("1900-02-29T00:00:00Z"), None);
+        assert_eq!(epoch_of("2000-02-29T00:00:00Z"), Some(951_782_400.0));
+    }
 }
