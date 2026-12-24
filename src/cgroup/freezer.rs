@@ -21,6 +21,47 @@ fn frozen_in(events: &str) -> Option<bool> {
         .map(|v| v.trim() == "1")
 }
 
+/// Whether a thread of the frozen group at `dir`, or of a group below it, waits in `vfork`
+/// (also `posix_spawn`) for a child that has not started its program yet. The kernel counts
+/// that thread as frozen, but it cannot stop for ptrace before its child goes on, and the
+/// child is frozen too: CRIU would wait for it in vain. Every other thread of a frozen group
+/// sleeps or is stopped, so the state `D` tells this one.
+#[cfg(target_os = "linux")]
+pub fn in_vfork(dir: &Path) -> std::io::Result<bool> {
+    for tid in std::fs::read_to_string(dir.join("cgroup.threads"))?.lines() {
+        // The file in `task` is about this thread alone: `/proc/<tid>/stat` adds up all the
+        // threads of its process, for each of them. Bytes, not text: a name can hold any.
+        match std::fs::read(format!("/proc/{tid}/task/{tid}/stat")) {
+            Ok(stat) if state_in(&stat) == Some(b'D') => return Ok(true),
+            Ok(_) => {}
+            // Killed since the list was read (a frozen process can be).
+            Err(e) if ended(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && in_vfork(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether reading a file of `/proc/<tid>` failed because the thread is gone.
+#[cfg(target_os = "linux")]
+fn ended(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The state letter of a `stat` line: the field after the name, which is in
+/// brackets and can hold brackets and spaces itself.
+#[cfg(target_os = "linux")]
+fn state_in(stat: &[u8]) -> Option<u8> {
+    let end = stat.iter().rposition(|b| *b == b')')?;
+    stat.get(end + 2).copied()
+}
+
 /// Freeze (`true`) or thaw the group, and wait until the kernel says it is done. A
 /// freeze that does not finish within `limit` is undone.
 pub fn set(dir: &Path, freeze: bool, limit: Duration) -> std::io::Result<()> {
@@ -68,6 +109,17 @@ mod tests {
         assert_eq!(frozen_in("populated 1\nfrozen 1\n"), Some(true));
         assert_eq!(frozen_in("populated 1\nfrozen 0\n"), Some(false));
         assert_eq!(frozen_in("populated 1\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_state_of_a_thread_comes_after_its_name() {
+        assert_eq!(state_in(b"12 (sh) D 1 12 12 0"), Some(b'D'));
+        assert_eq!(state_in(b"12 (a) S (b) D 1 12 12 0"), Some(b'D'));
+        assert_eq!(state_in(b"12 (a) D (b) S 1 12 12 0"), Some(b'S'));
+        assert_eq!(state_in(b"12 (\xff\xfe) D 1 12 12 0"), Some(b'D'));
+        assert_eq!(state_in(b"12 (sh)"), None);
+        assert_eq!(state_in(b""), None);
     }
 
     #[test]
