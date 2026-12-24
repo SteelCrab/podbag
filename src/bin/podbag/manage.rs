@@ -1,6 +1,6 @@
 //! `stats`, `top`, `checkpoint`, `pause`, `unpause`, `rename`, `update`.
 
-use crate::args::{CheckpointArgs, UpdateArgs};
+use crate::args::{CheckpointArgs, CheckpointCmd, UpdateArgs};
 use crate::image::report;
 use podbag::stats::{Row, Sample, table};
 use podbag::update::Update;
@@ -27,9 +27,16 @@ fn each(targets: &[String], f: impl Fn(&ContainerHandle) -> podbag::Result<()>) 
 }
 
 pub fn checkpoint(a: &CheckpointArgs) -> i32 {
-    match ContainerHandle::get(&a.container).and_then(|h| h.save_checkpoint(a.timeout)) {
+    let container = match (&a.cmd, &a.container) {
+        (Some(CheckpointCmd::Check { container }), _) => {
+            return crate::check::checkpoint(container.as_deref());
+        }
+        (None, Some(container)) => container,
+        (None, None) => unreachable!("clap asks for a container"),
+    };
+    match ContainerHandle::get(container).and_then(|h| h.save_checkpoint(a.timeout)) {
         Ok(()) => {
-            println!("{}", a.container);
+            println!("{container}");
             0
         }
         Err(e) => report(&e),
@@ -247,6 +254,45 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], format!("{:<20}{:<20}CMD", "UID", "PID"));
         assert_eq!(lines[1], format!("{:<20}{:<20}sleep 1d", "root", "4242"));
+    }
+
+    #[test]
+    fn checkpoint_takes_a_container_or_a_subcommand() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let args = ["podbag", "checkpoint"].iter().chain(args).copied();
+            match crate::args::Cli::try_parse_from(args) {
+                Ok(cli) => match cli.cmd {
+                    crate::args::Cmd::Checkpoint(a) => Ok(a),
+                    _ => unreachable!(),
+                },
+                Err(e) => Err(e.kind()),
+            }
+        };
+        let save = |args: &[&str]| {
+            let a = parse(args).unwrap();
+            assert!(a.cmd.is_none(), "{args:?}");
+            (a.container.unwrap(), a.timeout)
+        };
+        assert_eq!(save(&["web"]), ("web".into(), 120));
+        assert_eq!(save(&["--timeout", "5", "web"]), ("web".into(), 5));
+        assert_eq!(save(&["web", "--timeout", "5"]), ("web".into(), 5));
+        // Containers with these names.
+        assert_eq!(save(&["--", "check"]), ("check".into(), 120));
+        assert_eq!(save(&["help"]), ("help".into(), 120));
+        let check = |args: &[&str]| match parse(args).unwrap().cmd {
+            Some(CheckpointCmd::Check { container }) => container,
+            None => panic!("{args:?} is no check"),
+        };
+        assert_eq!(check(&["check"]), None);
+        assert_eq!(check(&["check", "web"]), Some("web".into()));
+        assert_eq!(check(&["check", "check"]), Some("check".into()));
+        let missing = clap::error::ErrorKind::MissingRequiredArgument;
+        assert_eq!(parse(&[]).err(), Some(missing));
+        assert_eq!(parse(&["--timeout", "5"]).err(), Some(missing));
+        assert!(parse(&["web", "api"]).is_err());
+        assert!(parse(&["check", "web", "api"]).is_err());
+        assert!(parse(&["check", "--timeout", "5"]).is_err());
     }
 
     #[test]

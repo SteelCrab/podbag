@@ -57,6 +57,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [update](#update)
 - [Checkpoints and restore of containers](#checkpoints-and-restore-of-containers)
   - [Save a container](#save-a-container)
+  - [Check the system](#check-the-system)
   - [What a checkpoint holds](#what-a-checkpoint-holds)
   - [What cannot be saved](#what-cannot-be-saved)
 - [Networks](#networks)
@@ -149,6 +150,7 @@ podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes
 podbag pause web && podbag unpause web       # freeze and continue
 sudo podbag checkpoint web                   # save the running container with its memory
+sudo podbag checkpoint check                 # can this system save containers? (exit code 1 if not)
 podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
@@ -1010,6 +1012,8 @@ sudo podbag checkpoint web                   # prints web
   and their connections stay open.
 - Files in tmpfs mounts (`--tmpfs`) are saved too, and take much longer than memory,
   because CRIU compresses them: 500 MB took about 20 seconds in a test.
+- CRIU packs these files with GNU `tar` and `gzip`. Both must be installed, also for
+  containers without `--tmpfs`: each container has a tmpfs at `/dev`.
 - A paused container is saved, too, and stays paused.
 - `--timeout SECONDS` limits the save (default: 120). Use more for a container with a lot
   of memory, changed files or tmpfs files.
@@ -1022,6 +1026,31 @@ sudo podbag checkpoint web                   # prints web
   `network connect` and `network disconnect` wait for it. The time that `stop` gives the
   container to end starts after the save. `kill` and `rm -f` end the container at once, and
   the save fails; `kill` with a signal other than `KILL` waits.
+
+### Check the system
+
+```sh
+sudo podbag checkpoint check                 # this system
+sudo podbag checkpoint check web             # this system, and the container web
+```
+
+- Lists what a checkpoint needs, one line each, as [`podbag check`](#podbag-check) does:
+  - podbag runs as root, and cgroup v2,
+  - CRIU, version 4 or later,
+  - GNU `tar` and `gzip`, which CRIU runs. BusyBox `tar` does not work,
+  - the kernel: `CONFIG_CHECKPOINT_RESTORE`, and CRIU's own check (`criu check`),
+  - the kernel's lists of open sockets: `CONFIG_UNIX_DIAG`, `CONFIG_INET_TCP_DIAG`,
+    `CONFIG_INET_UDP_DIAG`, `CONFIG_PACKET_DIAG` and `CONFIG_NETLINK_DIAG`. CRIU's own
+    check passes without them.
+- Each problem comes with its fix.
+- The exit code is 1 when a checkpoint cannot work.
+- With a container, it also names the setting that blocks this container, or says that the
+  container is not running. It does not save or stop the container.
+- Without the lists of sockets, only containers with `--network host` can be saved. A missing
+  `CONFIG_NETLINK_DIAG` is only a warning: the container is saved, but a program that listens
+  to network changes (a netlink socket) can miss them after a restore.
+- `memory tracking` is for information: podbag saves all memory each time.
+- A container with the name `check`: `podbag checkpoint -- check`.
 
 ### What a checkpoint holds
 
@@ -1047,7 +1076,10 @@ podbag refuses these containers and says why:
 - rootless containers,
 - containers that are not running, or were started with `--rm`,
 - containers with `-i` and no terminal (`-it` works),
-- containers of a folder (`--rootfs`), and containers with an NFS or driver volume.
+- containers of a folder (`--rootfs`), and containers with an NFS or driver volume,
+- containers with `--gpus`: CRIU cannot save what is in a GPU without a plugin of its vendor.
+
+`podbag checkpoint check CONTAINER` tells you before you save.
 
 CRIU also cannot save some states. The container runs on, and a later try can work:
 

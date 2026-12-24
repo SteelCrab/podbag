@@ -1,7 +1,8 @@
 //! A client for `criu swrk`: CRIU as a child process that takes RPC requests (CRIU's
 //! `rpc.proto` messages) over a socket pair, as runc and libcriu use it.
 
-use super::rpc::{CriuReq, CriuReqType, CriuResp};
+use super::check::Kernel;
+use super::rpc::{CriuFeatures, CriuOpts, CriuReq, CriuReqType, CriuResp};
 use crate::linux::Parent;
 use crate::{Error, ErrorKind, Result};
 use prost::Message;
@@ -654,22 +655,106 @@ fn child(
     }
 }
 
-/// The CRIU version, `major.minor[.sublevel]`.
-pub fn version() -> Result<String> {
+/// Send one request to a CRIU that ends after it. `log`: where the request has CRIU write
+/// its log.
+fn ask(request: &CriuReq, log: &Path) -> Result<CriuResp> {
     let mut swrk = Swrk::start(Spawn {
         parent: Parent::Caller,
         cgroup: None,
         inherit: Vec::new(),
     })?;
-    let answer = swrk.call(
+    let answer = swrk.call(request, log, &mut |_, _| Ok(()));
+    swrk.end();
+    answer
+}
+
+/// CRIU's own check of this kernel (`criu check`). An error: CRIU was not asked.
+pub fn check() -> Result<Kernel> {
+    const LOG: &str = "check.log";
+    let failed = |e: std::io::Error| {
+        Error::io(
+            "cannot make a folder for CRIU's log",
+            &e,
+            "check the free disk space, or set TMPDIR to another folder",
+        )
+    };
+    let folder = tempfile::tempdir().map_err(failed)?;
+    let dir = std::fs::File::open(folder.path()).map_err(failed)?;
+    let log = folder.path().join(LOG);
+    let checked = ask(
+        &CriuReq {
+            r#type: CriuReqType::Check as i32,
+            opts: Some(CriuOpts {
+                // Not used for a check, but some versions want it.
+                images_dir_fd: dir.as_raw_fd(),
+                work_dir_fd: Some(dir.as_raw_fd()),
+                log_file: Some(LOG.to_string()),
+                log_level: Some(4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &log,
+    );
+    // Without a log the answer has to do: a version that writes none is no error.
+    let log = std::fs::read(&log).unwrap_or_default();
+    Ok(Kernel::from_answer(
+        checked.map(drop),
+        &String::from_utf8_lossy(&log),
+    ))
+}
+
+/// Run `tar` as CRIU does to pack a tmpfs, but without files. This also runs `gzip`, and fails
+/// with another tar than GNU tar. An error says why.
+pub fn packs() -> std::result::Result<(), String> {
+    use std::process::{Command, Stdio};
+    // From `tmpfs_dump` in CRIU 4.2.
+    const OPTIONS: &str = "--create --gzip --no-unquote --no-wildcards --one-file-system \
+                           --check-links --preserve-permissions --sparse --numeric-owner";
+    let out = Command::new("tar")
+        .args(OPTIONS.split(' '))
+        .args(["--files-from", "/dev/null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "no `tar` in PATH".to_string(),
+            _ => format!("cannot run `tar`: {e}"),
+        })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    // The first line has the reason, `gzip: not found` for example.
+    let said = String::from_utf8_lossy(&out.stderr);
+    Err(match said.lines().next() {
+        Some(line) => format!("`tar` failed: {}", line.trim()),
+        None => format!("`tar` failed: {}", out.status),
+    })
+}
+
+/// Whether CRIU can ask this kernel which memory has changed since an earlier dump.
+pub fn tracks_memory() -> Result<bool> {
+    let request = CriuReq {
+        r#type: CriuReqType::FeatureCheck as i32,
+        features: Some(CriuFeatures {
+            mem_track: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let answer = ask(&request, Path::new("/dev/null"))?;
+    Ok(answer.features.is_some_and(|f| f.mem_track()))
+}
+
+/// The CRIU version, `major.minor[.sublevel]`.
+pub fn version() -> Result<String> {
+    let answer = ask(
         &CriuReq {
             r#type: CriuReqType::Version as i32,
             ..Default::default()
         },
         Path::new("/dev/null"),
-        &mut |_, _| Ok(()),
     );
-    swrk.end();
     let v = answer?.version.ok_or_else(|| {
         Error::new(
             ErrorKind::Runtime,

@@ -1,6 +1,7 @@
 //! netlink messages, built here on any OS and sent on Linux: links, addresses and routes
 //! (rtnetlink) and the nftables rules podbag needs. No `ip` or `nft` program is used.
 
+pub mod diag;
 pub mod nft;
 pub mod route;
 pub mod service_nat;
@@ -11,6 +12,8 @@ pub use socket::Socket;
 
 pub const NLM_F_REQUEST: u16 = 0x1;
 pub const NLM_F_ACK: u16 = 0x4;
+/// `NLM_F_ROOT | NLM_F_MATCH`: a listing.
+pub const NLM_F_DUMP: u16 = 0x300;
 pub const NLM_F_EXCL: u16 = 0x200;
 pub const NLM_F_CREATE: u16 = 0x400;
 pub const NLMSG_ERROR: u16 = 2;
