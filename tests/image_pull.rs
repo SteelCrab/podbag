@@ -347,6 +347,40 @@ fn quiet_images_list_each_digest_once() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn quiet_images_report_output_failures_but_allow_closed_pipes() -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+
+    let sb = Sandbox::new();
+    let reg = FakeRegistry::start(false);
+    reg.push("a", "v1", &alpine_with(vec![], serde_json::json!({})));
+    ok(&podbag(&sb, &["pull", &name(&reg, "a")]));
+
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let out = sb.podbag().args(["images", "-q"]).stdout(full).output()?;
+    let error = stderr(&out);
+    assert_eq!(out.status.code(), Some(125), "{error}");
+    assert!(error.contains("cannot write the image digests"), "{error}");
+
+    // `podbag images -q > /dev/full 2>&1`: the error cannot be printed, the status stays.
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let out = sb
+        .podbag()
+        .args(["images", "-q"])
+        .stdout(full.try_clone()?)
+        .stderr(full)
+        .output()?;
+    assert_eq!(out.status.code(), Some(125));
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let out = sb.podbag().args(["images", "-q"]).stdout(writer).output()?;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+    Ok(())
+}
+
 #[test]
 fn token_auth_flow_works() {
     let reg = FakeRegistry::start(true);

@@ -8,8 +8,18 @@ use std::io::Write;
 
 /// Print an error the CLI way and return its exit code.
 pub fn report(e: &Error) -> i32 {
-    eprintln!("podbag: {e}");
+    match write_report(&mut std::io::stderr().lock(), e) {
+        Ok(()) => {}
+        // stderr cannot be written either (`2>/dev/full`): the exit code still tells the
+        // caller that the command failed.
+        Err(_unwritable_stderr) => {}
+    }
     e.exit_code()
+}
+
+/// The line `report` prints for an error.
+fn write_report(error_stream: &mut impl Write, e: &Error) -> std::io::Result<()> {
+    writeln!(error_stream, "podbag: {e}")
 }
 
 pub fn load(input: Option<&std::path::Path>, quiet: bool) -> i32 {
@@ -159,18 +169,16 @@ pub fn check_image(name: &str) -> i32 {
 
 pub fn images(quiet: bool) -> i32 {
     match Image::list() {
-        Ok(list) if quiet => {
-            let stdout = std::io::stdout();
-            match write_digests(&mut stdout.lock(), &list) {
-                Ok(()) => 0,
-                // The reader is gone (`podbag images -q | head -1`): nothing more to do.
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
-                Err(e) => {
-                    eprintln!("podbag: cannot write the image digests: {e}");
-                    1
-                }
-            }
-        }
+        Ok(list) if quiet => match write_digests(&mut std::io::stdout().lock(), &list) {
+            Ok(()) => 0,
+            // The reader is gone (`podbag images -q | head -1`): nothing more to do.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => 0,
+            Err(err) => report(&Error::io(
+                "cannot write the image digests",
+                &err,
+                "check stdout",
+            )),
+        },
         Ok(list) => {
             let rows: Vec<[String; 3]> = list
                 .iter()
@@ -480,21 +488,42 @@ mod tests {
         Ok(())
     }
 
+    /// A stream that refuses every write, like `/dev/full`.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn quiet_images_return_write_errors() {
-        struct Full;
-        impl Write for Full {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let result = write_digests(&mut Full, &[image("localhost/app:1", "sha256:a")]);
         assert!(
             matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn reports_return_write_errors() -> std::io::Result<()> {
+        let error = Error::new(ErrorKind::NotFound, "no such image", "app", "pull it first");
+        let mut error_stream = Vec::new();
+        write_report(&mut error_stream, &error)?;
+        assert_eq!(
+            String::from_utf8_lossy(&error_stream),
+            format!("podbag: {error}\n")
+        );
+
+        let result = write_report(&mut Full, &error);
+        assert!(
+            matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
+            "{result:?}"
+        );
+        Ok(())
     }
 }
