@@ -157,6 +157,7 @@ podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
 podbag pull alpine | podbag images | podbag rmi alpine
+podbag images -q                             # only the full digests, one per image
 podbag save -o app.tar myapp:1 && podbag load -i app.tar   # image archives
 podbag login ghcr.io                         # log in to a registry (shared with docker login)
 podbag tag myapp:1 ghcr.io/me/myapp:1 && podbag push ghcr.io/me/myapp:1

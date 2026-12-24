@@ -18,7 +18,7 @@ pub fn cli_activity(cmd: &crate::args::Cmd) -> Option<std::fs::File> {
             | Cmd::Pull { .. }
             | Cmd::Push { .. }
             | Cmd::Tag { .. }
-            | Cmd::Images
+            | Cmd::Images { .. }
             | Cmd::Info { .. }
             | Cmd::Load { .. }
             | Cmd::Image { .. }

@@ -85,6 +85,12 @@ fn images_reports_output_failures_but_allows_closed_pipes() -> std::io::Result<(
     assert_eq!(out.status.code(), Some(125), "{error}");
     assert!(error.contains("cannot write the table"), "{error}");
 
+    // With stderr unwritable as well there is nowhere to print the error, but the exit
+    // status still reports it instead of a panic (101).
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let out = images().stdout(full.try_clone()?).stderr(full).output()?;
+    assert_eq!(out.status.code(), Some(125));
+
     let (reader, writer) = std::io::pipe()?;
     drop(reader);
     let out = images().stdout(writer).output()?;
