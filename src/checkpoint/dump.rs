@@ -916,7 +916,9 @@ mod tests {
             std::fs::write(started.cgroup.join("cgroup.procs"), pid.to_string())?;
             tell.write_all(b"1")?;
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !freezer::in_vfork(&started.cgroup)? {
+            // Not `in_vfork`: that is for a frozen group, and this process still runs.
+            let stat = format!("/proc/{pid}/stat");
+            while !std::fs::read_to_string(&stat)?.contains(") D ") {
                 if std::time::Instant::now() >= deadline {
                     return Err(Error::other("the process did not get to vfork"));
                 }
