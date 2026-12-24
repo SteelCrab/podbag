@@ -33,6 +33,11 @@ pub struct LogLine {
     pub log: String,
     pub stream: Stream,
     pub time: String,
+    /// The line goes on in the next record of its stream: it was split at [`MAX_LINE`].
+    /// A record without a newline that is not split ends the output of a run. Written only
+    /// when set, so other records keep Docker's keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// Appends output to `log.json`, a line at a time. When the file passes the limit it
@@ -165,12 +170,12 @@ impl LogWriter {
     }
 
     fn emit(&mut self, stream: Stream, line: &[u8]) -> Result<()> {
+        // A line that reached the length limit without its end goes on in the next.
+        let full = line.last() == Some(&b'\n');
         if self.cri.is_some() {
-            // A line that reached the length limit without its end goes on in the next.
-            let full = line.last() == Some(&b'\n');
             return self.emit_cri(stream, line, full);
         }
-        self.emit_json(stream, line)
+        self.emit_json(stream, line, !full)
     }
 
     /// The last output of a stream, without its newline: a complete line for the kubelet
@@ -179,7 +184,7 @@ impl LogWriter {
         if self.cri.is_some() {
             return self.emit_cri(stream, line, true);
         }
-        self.emit_json(stream, line)
+        self.emit_json(stream, line, false)
     }
 
     fn emit_cri(&mut self, stream: Stream, line: &[u8], full: bool) -> Result<()> {
@@ -199,12 +204,13 @@ impl LogWriter {
         self.file.write_all(&text).map_err(|e| log_error(&path, e))
     }
 
-    fn emit_json(&mut self, stream: Stream, line: &[u8]) -> Result<()> {
+    fn emit_json(&mut self, stream: Stream, line: &[u8], partial: bool) -> Result<()> {
         let (secs, nanos) = now();
         let entry = LogLine {
             log: String::from_utf8_lossy(line).into_owned(),
             stream,
             time: rfc3339(secs, nanos),
+            partial,
         };
         let mut json = serde_json::to_string(&entry).unwrap_or_default();
         json.push('\n');
@@ -533,6 +539,33 @@ mod tests {
             .collect();
         assert!(actual == String::from_utf8_lossy(&bytes));
         assert_eq!(w.pending(Stream::Stdout), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn only_records_split_at_the_limit_are_partial()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
+        let mut long = vec![b'x'; MAX_LINE + 2];
+        long.push(b'\n');
+        w.write(Stream::Stdout, &long)?;
+        // The last output of a run, without its newline (`printf ready`).
+        w.write(Stream::Stdout, b"ready")?;
+        w.flush_partial()?;
+        let records: Vec<(usize, bool)> = read_logs(tmp.path())?
+            .iter()
+            .map(|l| (l.log.len(), l.partial))
+            .collect();
+        assert_eq!(records, [(MAX_LINE, true), (3, false), (5, false)]);
+
+        // Other records keep Docker's keys.
+        let text = std::fs::read_to_string(tmp.path().join(CURRENT))?;
+        let keys: Vec<usize> = text
+            .lines()
+            .map(|l| l.matches("\"partial\"").count())
+            .collect();
+        assert_eq!(keys, [1, 0, 0], "{text}");
         Ok(())
     }
 

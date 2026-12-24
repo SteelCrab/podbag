@@ -222,6 +222,239 @@ fn logs_follow_ends_when_the_container_exits() {
     assert!(t.elapsed() < Duration::from_secs(10));
 }
 
+/// A stored time, `2026-12-11T00:00:00.123456789Z`, and the text after it.
+fn split_time(line: &str) -> Result<(&str, &str), String> {
+    let (time, text) = line
+        .split_once(' ')
+        .ok_or_else(|| format!("no time in {line:?}"))?;
+    let rfc3339 = time.len() >= 20 && time.as_bytes()[10] == b'T' && time.ends_with('Z');
+    if !rfc3339 {
+        return Err(format!("{time:?} is not an RFC 3339 UTC time"));
+    }
+    Ok((time, text))
+}
+
+/// A running `podbag logs -f`, its stdout and stderr read line by line on threads of their
+/// own, so that the test can give up at a deadline instead of waiting forever.
+struct Follower {
+    child: std::process::Child,
+    output_lines: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    error_lines: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    deadline: Instant,
+}
+
+/// Send the lines read from `stream` until it ends.
+fn read_lines(
+    stream: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    use std::io::BufRead;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stream).lines() {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+impl Follower {
+    fn spawn(sb: &Sandbox, args: &[&str], timeout: Duration) -> std::io::Result<Follower> {
+        let mut child = sb
+            .podbag()
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let missing = || std::io::Error::other("the child has no pipe");
+        let output_lines = read_lines(child.stdout.take().ok_or_else(missing)?);
+        let error_lines = read_lines(child.stderr.take().ok_or_else(missing)?);
+        Ok(Follower {
+            child,
+            output_lines,
+            error_lines,
+            deadline: Instant::now() + timeout,
+        })
+    }
+
+    /// Stop the follower and wait for it to end, then fail with what was missing.
+    fn give_up(&mut self, missing: &str) -> String {
+        let killed = self.child.kill();
+        let waited = self.child.wait();
+        format!("no {missing} from podbag logs -f in time (kill: {killed:?}, wait: {waited:?})")
+    }
+
+    /// The next stdout line; `what` names it in the failure.
+    fn output_line(&mut self, what: &str) -> Result<String, String> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        match self.output_lines.recv_timeout(left) {
+            Ok(line) => line.map_err(|e| format!("reading {what}: {e}")),
+            Err(_) => Err(self.give_up(what)),
+        }
+    }
+
+    /// Every line still to come on stdout and stderr, and the exit status, once the
+    /// follower ends by itself.
+    fn finish(mut self) -> Result<(Vec<String>, Vec<String>, Option<i32>), String> {
+        let mut streams = [Vec::new(), Vec::new()];
+        for (index, name) in [(0, "end of stdout"), (1, "end of stderr")] {
+            loop {
+                let left = self.deadline.saturating_duration_since(Instant::now());
+                let lines = if index == 0 {
+                    &self.output_lines
+                } else {
+                    &self.error_lines
+                };
+                match lines.recv_timeout(left) {
+                    Ok(line) => streams[index].push(line.map_err(|e| e.to_string())?),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let got = format!("{:?}", streams);
+                        return Err(format!("{}; got {got}", self.give_up(name)));
+                    }
+                }
+            }
+        }
+        let code = loop {
+            match self.child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => break status.code(),
+                None if Instant::now() >= self.deadline => return Err(self.give_up("exit")),
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let [output, errors] = streams;
+        Ok((output, errors, code))
+    }
+}
+
+#[test]
+fn logs_timestamps_start_each_line_with_its_time() -> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new();
+    // A line longer than one 16 KiB log record, one on stderr, then a line written only
+    // once `logs -f` has printed what came before.
+    // (The file goes to a tmpfs: the shared root filesystem must not keep it.)
+    let id = start(
+        &sb,
+        &["--tmpfs", "/mnt"],
+        &[
+            "sh",
+            "-c",
+            "head -c 20000 /dev/zero | tr '\\0' x; echo; echo b >&2; \
+             while [ ! -e /mnt/go ]; do sleep 0.05; done; echo c",
+        ],
+    );
+    let mut logs = Follower::spawn(
+        &sb,
+        &["logs", "-f", "--timestamps", &id],
+        Duration::from_secs(30),
+    )?;
+    let long_line = logs.output_line("first line (20000 x)")?;
+    let (first_time, text) = split_time(&long_line)?;
+    assert_eq!(text, "x".repeat(20000), "one time for the whole line");
+
+    // Output comes before the state says running, and exec needs that state.
+    wait_for_status(&sb, &id, "running");
+    ok(&podbag(&sb, &["exec", &id, "touch", "/mnt/go"]));
+    let (rest, error_lines, code) = logs.finish()?;
+    assert_eq!(code, Some(0), "{error_lines:?}");
+    let later: Vec<_> = rest
+        .iter()
+        .map(|l| split_time(l))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(later.len(), 1, "{rest:?}");
+    assert_eq!(later[0].1, "c");
+    assert!(first_time < later[0].0, "{first_time} then {}", later[0].0);
+    let errors: Vec<_> = error_lines
+        .iter()
+        .map(|l| split_time(l))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(errors.len(), 1, "{error_lines:?}");
+    assert_eq!(errors[0].1, "b");
+
+    // Without the option the text is as the container wrote it.
+    assert_eq!(
+        stdout(&podbag(&sb, &["logs", &id])),
+        format!("{}\nc", "x".repeat(20000))
+    );
+    Ok(())
+}
+
+#[test]
+fn logs_timestamps_give_each_run_its_time() -> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new();
+    // The output of each run ends without a newline.
+    let rootfs = rootfs();
+    ok(&podbag(
+        &sb,
+        &["run", "--name", "r", "--rootfs", &rootfs, "printf", "ready"],
+    ));
+    assert_eq!(ok(&podbag(&sb, &["start", "-a", "r"])), "ready");
+    wait_for_status(&sb, "r", "exited");
+
+    assert_eq!(ok(&podbag(&sb, &["logs", "r"])), "readyready");
+    let stamped = ok(&podbag(&sb, &["logs", "-t", "r"]));
+    let times: Vec<&str> = stamped
+        .split_terminator("ready")
+        .map(|time| time.strip_suffix(' ').ok_or(format!("{stamped:?}")))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(times.len(), 2, "a time for each run: {stamped:?}");
+    for time in &times {
+        split_time(&format!("{time} ready"))?;
+    }
+    assert!(times[0] < times[1], "{stamped:?}");
+    Ok(())
+}
+
+#[test]
+fn logs_report_write_failures_but_allow_closed_pipes() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs::OpenOptions;
+    let sb = Sandbox::new();
+    let rootfs = rootfs();
+    ok(&podbag(
+        &sb,
+        &[
+            "run",
+            "--name",
+            "w",
+            "--rootfs",
+            &rootfs,
+            "sh",
+            "-c",
+            "echo out; echo err >&2",
+        ],
+    ));
+    let full = || OpenOptions::new().write(true).open("/dev/full");
+    for options in [&["logs"][..], &["logs", "-t"][..]] {
+        let args: Vec<&str> = options.iter().copied().chain(["w"]).collect();
+        // stdout fails: the message goes to stderr.
+        let out = sb.podbag().args(&args).stdout(full()?).output()?;
+        let error_text = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {error_text}");
+        assert!(
+            error_text.contains("podbag: cannot write the logs"),
+            "{args:?}: {error_text}"
+        );
+        // stderr fails: the message cannot be written either, the status stays.
+        let out = sb.podbag().args(&args).stderr(full()?).output()?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        // Both fail.
+        let out = sb
+            .podbag()
+            .args(&args)
+            .stdout(full()?)
+            .stderr(full()?)
+            .output()?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        // The reader is gone.
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let out = sb.podbag().args(&args).stdout(writer).output()?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+    }
+    Ok(())
+}
+
 fn exit_code(sb: &Sandbox, c: &str) -> serde_json::Value {
     wait_for_status(sb, c, "exited")["state"]["exit_code"].clone()
 }
