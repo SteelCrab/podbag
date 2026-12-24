@@ -84,6 +84,14 @@ podbag --version
 
 The installer checks the release’s SHA-256 checksum and installs the CLI in `/usr/local/bin`. Run it again to update.
 
+To keep a specific release alongside your regular CLI, install it under your home directory:
+
+```sh
+curl -fsSL https://podbag.dev/install.sh | \
+  PODBAG_VERSION=v0.6.0 PODBAG_INSTALL_DIR="$HOME/.local/podbag-0.6.0/bin" sh
+"$HOME/.local/podbag-0.6.0/bin/podbag" --version
+```
+
 Linux needs kernel 5.12 or later and cgroup v2. Run `podbag check` to see which prerequisites are missing. For rootless bridge networking, check the `uidmap` and `passt` packages. [Linux requirements](docs/usage.md#requirements-on-linux)
 
 | Linux CLI | x86-64 | ARM64 |
