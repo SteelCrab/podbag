@@ -130,6 +130,8 @@ pub fn parse(text: &str, file: &str) -> Result<Dockerfile> {
             "fix the Dockerfile",
         )
     };
+    // An editor may save the file with a UTF-8 byte order mark; BuildKit drops it too.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
     let (escape, first) = directives(&lines).map_err(|(n, why)| fail(n, why))?;
     let logical = join_lines(&lines, first, escape).map_err(|(n, why)| fail(n, why))?;
@@ -669,6 +671,30 @@ mod tests {
         assert_eq!(df.stages[0].line, 3);
         assert_eq!(df.stages[1].instructions[0].flag("from"), Some("build"));
         assert_eq!(df.stages[1].instructions[0].line, 6);
+    }
+
+    #[test]
+    fn leading_byte_order_mark() -> Result<()> {
+        let df = parse("\u{feff}FROM scratch\n", "Dockerfile")?;
+        assert_eq!(df.stages.len(), 1);
+        assert_eq!(df.stages[0].base, "scratch");
+        assert_eq!(df.stages[0].line, 1);
+
+        let df = parse(
+            "\u{feff}# syntax=docker/dockerfile:1\n# escape=`\nFROM scratch\n",
+            "Dockerfile",
+        )?;
+        assert_eq!(df.escape, '`');
+        assert_eq!(df.stages[0].base, "scratch");
+        assert_eq!(df.stages[0].line, 3);
+
+        // A mark anywhere else is part of the text.
+        let df = parse("FROM alpine\nRUN echo \"\u{feff}a\"\n", "Dockerfile")?;
+        assert_eq!(
+            df.stages[0].instructions[0].cmd,
+            Cmd::Run(Form::Shell("echo \"\u{feff}a\"".into()))
+        );
+        Ok(())
     }
 
     #[test]
