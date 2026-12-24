@@ -180,3 +180,40 @@ exec terraform "$@""#
     log.push_str(&output(cmd)?);
     Ok(Reply { log, usage })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(project_file_bytes: u64, allocated_bytes: u64) -> MirrorUsage {
+        MirrorUsage {
+            project_file_bytes,
+            allocated_bytes,
+        }
+    }
+
+    #[test]
+    fn percent_change_text() {
+        let cases = [
+            ("zero baseline", usage(0, 4096), None),
+            ("zero baseline and zero allocation", usage(0, 0), None),
+            ("equal sizes", usage(1_000_000, 1_000_000), Some("0.0%")),
+            (
+                "change below 0.1% (up)",
+                usage(1_000_000, 1_000_999),
+                Some("<0.1%"),
+            ),
+            (
+                "change below 0.1% (down)",
+                usage(1_000_000, 999_001),
+                Some("<0.1%"),
+            ),
+            ("exactly 0.1%", usage(1_000, 1_001), Some("0.1%")),
+            ("50% larger", usage(1_000_000, 1_500_000), Some("50.0%")),
+            ("50% smaller", usage(1_000_000, 500_000), Some("50.0%")),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(input.percent_change().as_deref(), expected, "{name}");
+        }
+    }
+}
