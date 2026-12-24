@@ -93,7 +93,15 @@ pub fn logs(target: &str, follow: bool, timestamps: bool) -> i32 {
             // The reader is gone (`podbag logs web | head`): nothing more to do.
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return 0,
             Err(e) => {
-                eprintln!("podbag: cannot write the logs: {e}");
+                // Let go of both streams first, so the message is not held behind their
+                // buffers.
+                drop((output_stream, error_stream));
+                match write_log_failure(&mut std::io::stderr().lock(), &e) {
+                    Ok(()) => {}
+                    // stderr is the stream that failed (`2>/dev/full`): the exit status
+                    // still reports the failure.
+                    Err(_unwritable_stderr) => {}
+                }
                 return 1;
             }
         }
@@ -104,13 +112,21 @@ pub fn logs(target: &str, follow: bool, timestamps: bool) -> i32 {
     }
 }
 
+/// Say why the logs could not be written. The message goes to stderr, which may be the
+/// stream that failed, so this write can fail too.
+fn write_log_failure(error_stream: &mut impl Write, e: &std::io::Error) -> std::io::Result<()> {
+    writeln!(error_stream, "podbag: cannot write the logs: {e}")?;
+    error_stream.flush()
+}
+
 /// Writes stored log records to the stream each came from, after the record's time when
 /// `timestamps` is set.
 struct LogPrinter {
     timestamps: bool,
-    /// For stdout and stderr: whether the next record starts a line. The log splits a line
-    /// longer than [`podbag::shim::logbook::MAX_LINE`] into several records, and only the
-    /// first of them gets the time, so the text of the line stays as it was.
+    /// For stdout and stderr: whether the next record gets a time. The log splits a line
+    /// longer than [`podbag::shim::logbook::MAX_LINE`] into records marked `partial`, and
+    /// only the first of them gets the time, so the text of the line stays as it was.
+    /// Every other record gets its own, also one without a newline that ended a run.
     at_line_start: [bool; 2],
 }
 
@@ -150,7 +166,7 @@ impl LogPrinter {
                 target.write_all(b" ")?;
             }
             target.write_all(line.log.as_bytes())?;
-            self.at_line_start[index] = line.log.ends_with('\n');
+            self.at_line_start[index] = !line.partial;
         }
         output_stream.flush()?;
         error_stream.flush()
@@ -442,6 +458,27 @@ mod tests {
             log: log.into(),
             stream,
             time: time.into(),
+            partial: false,
+        }
+    }
+
+    /// The first records of a line split at the log's record limit.
+    fn split(stream: Stream, time: &str, log: &str) -> LogLine {
+        LogLine {
+            partial: true,
+            ..line(stream, time, log)
+        }
+    }
+
+    /// A stream that refuses every write, like `/dev/full`.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
@@ -490,7 +527,7 @@ mod tests {
         // stderr the line goes on between them, and under --follow across batches.
         let head = "x".repeat(podbag::shim::logbook::MAX_LINE);
         let first = [
-            line(Stream::Stdout, "2026-12-11T00:00:00Z", &head),
+            split(Stream::Stdout, "2026-12-11T00:00:00Z", &head),
             line(Stream::Stderr, "2026-12-11T00:00:01Z", "between\n"),
         ];
         let second = [
@@ -506,20 +543,56 @@ mod tests {
     }
 
     #[test]
+    fn output_without_a_newline_from_each_run_gets_its_own_time() -> std::io::Result<()> {
+        // `printf ready`, run twice: each run's last output is a record of its own.
+        let runs = [
+            line(Stream::Stdout, "2026-12-11T00:00:00Z", "ready"),
+            line(Stream::Stdout, "2026-12-11T00:00:05Z", "ready"),
+        ];
+        let (output_stream, _) = written(&mut LogPrinter::new(true), &[&runs])?;
+        assert_eq!(
+            output_stream,
+            b"2026-12-11T00:00:00Z ready2026-12-11T00:00:05Z ready"
+        );
+        let (output_stream, _) = written(&mut LogPrinter::new(false), &[&runs])?;
+        assert_eq!(output_stream, b"readyready");
+        Ok(())
+    }
+
+    #[test]
     fn write_errors_reach_the_caller() {
-        struct Full;
-        impl Write for Full {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let records = [line(stream, "2026-12-11T00:00:00Z", "ready\n")];
+            let (mut output_stream, mut error_stream) = (Vec::new(), Vec::new());
+            let result = match stream {
+                Stream::Stdout => {
+                    LogPrinter::new(true).write(&mut Full, &mut error_stream, &records)
+                }
+                Stream::Stderr => {
+                    LogPrinter::new(true).write(&mut output_stream, &mut Full, &records)
+                }
+            };
+            assert!(
+                matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
+                "{stream:?}: {result:?}"
+            );
         }
-        let result = LogPrinter::new(true).write(&mut Full, &mut Vec::new(), &sample());
+    }
+
+    #[test]
+    fn the_failure_message_returns_its_own_write_error() -> std::io::Result<()> {
+        let failure = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let mut error_stream = Vec::new();
+        write_log_failure(&mut error_stream, &failure)?;
+        assert_eq!(
+            String::from_utf8_lossy(&error_stream),
+            format!("podbag: cannot write the logs: {failure}\n")
+        );
+        let result = write_log_failure(&mut Full, &failure);
         assert!(
             matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
             "{result:?}"
         );
+        Ok(())
     }
 }
