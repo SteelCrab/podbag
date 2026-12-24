@@ -357,6 +357,7 @@ mod tests {
             log: "tcp-probe\n".into(),
             stream: Stream::Stdout,
             time: "2026-11-27T01:02:03.123456789Z".into(),
+            partial: false,
         });
         let (stream, _) = listener.accept().unwrap();
         stream
