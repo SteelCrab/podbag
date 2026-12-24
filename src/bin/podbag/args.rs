@@ -789,7 +789,8 @@ pub enum DockerCmd {
     Restore,
 }
 
-/// `podbag checkpoint CONTAINER` saves a container.
+/// `podbag checkpoint CONTAINER` saves a container; the commands are for the checkpoints that
+/// are there. A container whose name is one of a command comes after `--`.
 #[derive(Args)]
 #[command(
     args_conflicts_with_subcommands = true,
@@ -807,7 +808,7 @@ pub struct CheckpointArgs {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub timeout: u32,
-    /// The container to save (write `-- check` for one with the name `check`)
+    /// The container to save (after `--` when its name is also a command)
     #[arg(required = true)]
     pub container: Option<String>,
 }
@@ -816,6 +817,20 @@ pub struct CheckpointArgs {
 pub enum CheckpointCmd {
     /// Check that this system can save containers, and one container if you name it
     Check { container: Option<String> },
+    /// List the checkpoints of the containers, newest first
+    Ls {
+        /// Show only the names of the containers
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Remove the checkpoints of containers
+    Rm {
+        /// Also when a container is not running: its memory is lost then
+        #[arg(short, long)]
+        force: bool,
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -1215,6 +1230,49 @@ mod tests {
         assert_eq!(parse_signal("9"), Some(9));
         assert_eq!(parse_signal("NOPE"), None);
         assert_eq!(parse_signal("0"), None);
+    }
+
+    #[test]
+    fn checkpoint_takes_a_container_or_a_command() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let args = ["podbag", "checkpoint"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|cli| cli.cmd) {
+                Ok(Cmd::Checkpoint(a)) => Some((a.cmd, a.container, a.timeout)),
+                Ok(_) => panic!("another command"),
+                Err(_) => None,
+            }
+        };
+        let saves = |args: &[&str], name: &str, seconds: u32| {
+            let (cmd, container, timeout) = parse(args).unwrap();
+            assert!(cmd.is_none(), "{args:?}");
+            assert_eq!((container.as_deref(), timeout), (Some(name), seconds));
+        };
+        saves(&["web"], "web", 120);
+        saves(&["--timeout", "5", "web"], "web", 5);
+        // Containers with the name of a command.
+        saves(&["--", "ls"], "ls", 120);
+        saves(&["--timeout", "5", "--", "rm"], "rm", 5);
+        assert!(matches!(
+            parse(&["ls", "-q"]),
+            Some((Some(CheckpointCmd::Ls { quiet: true }), None, _))
+        ));
+        let Some((Some(CheckpointCmd::Rm { force, containers }), None, _)) =
+            parse(&["rm", "-f", "a", "b"])
+        else {
+            panic!("not a removal");
+        };
+        assert!(force);
+        assert_eq!(containers, ["a", "b"]);
+        for wrong in [
+            &[][..],
+            &["rm"],
+            &["web", "db"],
+            &["web", "ls"],
+            &["web", "rm"],
+        ] {
+            assert!(parse(wrong).is_none(), "{wrong:?}");
+        }
     }
 
     #[test]

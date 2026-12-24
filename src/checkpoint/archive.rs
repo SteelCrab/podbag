@@ -242,6 +242,17 @@ impl<W: Write> Write for Checked<'_, W> {
 /// `<out>.part` (mode 0600, made new) and renamed over `out`. An error of `check` stops it,
 /// and `out` is as it was.
 pub fn write(staging: &Path, out: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    write_then(staging, out, check, &|_| Ok(()))
+}
+
+/// [`write`], with a last step before the rename: `complete` sees the whole new archive. An
+/// error of it, too, leaves `out` as it was.
+pub fn write_then(
+    staging: &Path,
+    out: &Path,
+    check: &dyn Fn() -> Result<()>,
+    complete: &dyn Fn(&std::fs::Metadata) -> std::io::Result<()>,
+) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let failed = |e: &std::io::Error| {
         Error::io(
@@ -269,12 +280,14 @@ pub fn write(staging: &Path, out: &Path, check: &dyn Fn() -> Result<()>) -> Resu
         for rel in &entries {
             tar.append_path_with_name(staging.join(rel), rel)?;
         }
-        tar.into_inner()?
+        let file = tar
+            .into_inner()?
             .into_inner()
             .map_err(|e| e.into_error())?
-            .out
-            .sync_all()?;
+            .out;
+        file.sync_all()?;
         check().map_err(std::io::Error::other)?;
+        complete(&file.metadata()?)?;
         std::fs::rename(&part, out)
     })();
     written.map_err(|e| {
@@ -608,8 +621,25 @@ mod tests {
             assert_eq!(e.what, "stopped");
             assert_eq!(std::fs::read(&out).unwrap(), before);
         }
+        // So does one whose last step fails; that step sees the whole new one.
+        let before = std::fs::read(&out).unwrap();
+        std::fs::write(staging.join("checkpoint/inventory.img"), b"newer").unwrap();
+        let seen = std::cell::Cell::new(0);
+        let fail = |archive: &std::fs::Metadata| {
+            seen.set(archive.len());
+            Err(std::io::Error::other("no record"))
+        };
+        let failed = write_then(&staging, &out, &|| Ok(()), &fail).unwrap_err();
+        assert!(failed.why.contains("no record"), "{failed:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), before);
+        assert!(!tmp.path().join("ck.tar.part").exists());
         std::fs::write(staging.join("checkpoint/inventory.img"), b"img").unwrap();
-        write(&staging, &out, &|| Ok(())).unwrap();
+        write_then(&staging, &out, &|| Ok(()), &|archive| {
+            assert_eq!(archive.len(), seen.get());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), seen.get());
         let file = std::fs::File::open(&out).unwrap();
         let dest = tmp.path().join("unpacked");
         unpack(&file, &out, &dest).unwrap();

@@ -1,11 +1,11 @@
 //! Container checkpoints with CRIU, for `podbag checkpoint` and `podbag cri`: the CRIU RPC
-//! messages, the archive in CRI-O's layout, the dump of a running container and its restore
-//! into a new one.
+//! messages, the archive in CRI-O's layout, the record beside it, the dump of a running
+//! container and its restore into a new one.
 
 use crate::paths::Dirs;
 use crate::{Error, Result};
 use std::fs::{File, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod archive;
 pub mod check;
@@ -14,6 +14,7 @@ pub mod criu;
 #[cfg(target_os = "linux")]
 pub mod dump;
 pub mod mounts;
+pub mod record;
 pub mod restore;
 #[allow(missing_docs)]
 pub mod rpc;
@@ -22,6 +23,34 @@ pub mod rpc;
 /// container's folder, which goes with it.
 pub fn archive_path(dirs: &Dirs, id: &str) -> PathBuf {
     dirs.container_dir(id).join("checkpoint.tar")
+}
+
+/// Where a save of container `id` collects its files. The folder goes when the save ends.
+fn work_path(dirs: &Dirs, id: &str) -> PathBuf {
+    dirs.container_dir(id).join("checkpoint.work")
+}
+
+/// Remove what a save that was killed left, which can be as big as the container's memory:
+/// its work folder, and an archive that is not complete. False when there was nothing. The
+/// caller holds the checkpoint's lock, so no save needs them.
+pub fn remove_unfinished(dirs: &Dirs, id: &str) -> Result<bool> {
+    let part = dirs.container_dir(id).join("checkpoint.tar.part");
+    let work = work_path(dirs, id);
+    let archive = removed(&part, std::fs::remove_file(&part))?;
+    Ok(removed(&work, std::fs::remove_dir_all(&work))? || archive)
+}
+
+/// Whether `result`, of a removal of `path`, says that something was there.
+fn removed(path: &Path, result: std::io::Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io(
+            format!("cannot remove {}", path.display()),
+            &e,
+            "check the permissions of the podbag data directory",
+        )),
+    }
 }
 
 const LOCK: &str = "checkpoint.lock";
@@ -108,6 +137,39 @@ mod tests {
         assert_eq!(
             archive_path(&dirs, &id),
             dirs.container_dir(&id).join("checkpoint.tar")
+        );
+    }
+
+    #[test]
+    fn what_a_killed_save_left_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            data: tmp.path().join("data"),
+            runtime: tmp.path().join("run"),
+            config: tmp.path().join("cfg"),
+        };
+        let id = "c".repeat(64);
+        let folder = dirs.container_dir(&id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(archive_path(&dirs, &id), "complete").unwrap();
+        assert!(!remove_unfinished(&dirs, &id).unwrap());
+        let part = folder.join("checkpoint.tar.part");
+        let work = work_path(&dirs, &id);
+        for (with_part, with_work) in [(true, true), (true, false), (false, true)] {
+            if with_part {
+                std::fs::write(&part, "cut sho").unwrap();
+            }
+            if with_work {
+                std::fs::create_dir_all(work.join("checkpoint")).unwrap();
+                std::fs::write(work.join("checkpoint/pages-1.img"), "memory").unwrap();
+            }
+            assert!(remove_unfinished(&dirs, &id).unwrap());
+            assert!(!part.exists() && !work.exists());
+            assert!(!remove_unfinished(&dirs, &id).unwrap());
+        }
+        assert_eq!(
+            std::fs::read(archive_path(&dirs, &id)).unwrap(),
+            b"complete"
         );
     }
 

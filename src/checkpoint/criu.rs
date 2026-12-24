@@ -196,6 +196,20 @@ pub fn read_log_excerpt(path: &Path) -> std::io::Result<String> {
     Ok(log_excerpt(slice))
 }
 
+/// The version of the CRIU that wrote this log: one of its first lines says it, so a save
+/// does not start one more CRIU for [`version`]. None when the log does not have it.
+pub fn logged_version(log: &Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let start = std::fs::File::open(log).ok()?.take(MAX_LOG_EXCERPT_BYTES);
+    std::io::BufReader::new(start)
+        .lines()
+        .map_while(std::io::Result::ok)
+        .find_map(|line| {
+            let (_, version) = line.split_once(" Version: ")?;
+            version.split_whitespace().next().map(String::from)
+        })
+}
+
 /// How to start `criu swrk`.
 pub struct Spawn<'a> {
     /// Whose child CRIU is: ours, or our parent's (`CLONE_PARENT`, for a restored process
@@ -793,6 +807,28 @@ mod tests {
         lines[7] = "(00.1) Error (criu/mount.c:1): no mapping for /etc/hosts".to_string();
         let out = log_errors(&lines.join("\n"));
         assert_eq!(out, lines[2..8].join("\n"));
+    }
+
+    #[test]
+    fn the_log_says_which_criu_wrote_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("dump.log");
+        let version_in = |text: &str| {
+            std::fs::write(&log, text).unwrap();
+            logged_version(&log)
+        };
+        let id = "(00.000000) CRIU run id = d5ad5454-274e-4fea-8d40-d624c88c0f9b\n";
+        let of = |version: &str| format!("{id}(00.000058) Version: {version}\n(00.000064) Running");
+        assert_eq!(version_in(&of("4.2 (gitid 0)")).as_deref(), Some("4.2"));
+        assert_eq!(
+            version_in(&of("4.1.1 (gitid v4.1.1)")).as_deref(),
+            Some("4.1.1")
+        );
+        for unknown in ["", id, &of("")] {
+            assert_eq!(version_in(unknown), None);
+        }
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(logged_version(&log), None);
     }
 
     #[test]

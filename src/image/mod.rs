@@ -550,6 +550,12 @@ pub struct DiskUsage {
     /// What the compressed objects would take as plain files.
     #[serde(default)]
     pub original_bytes: u64,
+    /// How many containers have a checkpoint.
+    #[serde(default)]
+    pub checkpoints: u64,
+    /// What the checkpoints take on disk.
+    #[serde(default)]
+    pub checkpoint_bytes: u64,
 }
 
 /// What `prune` removed.
