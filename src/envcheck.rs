@@ -99,7 +99,7 @@ pub struct Item {
 const MIN_KERNEL: (u32, u32) = (5, 12);
 const MIN_SUBIDS: u64 = 65536;
 
-fn item(name: &str, level: Level, detail: impl Into<String>, fix: Option<&str>) -> Item {
+pub(crate) fn item(name: &str, level: Level, detail: impl Into<String>, fix: Option<&str>) -> Item {
     Item {
         name: name.to_string(),
         level,

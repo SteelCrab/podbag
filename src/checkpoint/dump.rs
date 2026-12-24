@@ -92,6 +92,13 @@ pub fn supported(spec: &ContainerSpec, rootless: bool) -> Result<()> {
             "run it with a terminal (`-it`), or without `-i` (in a pod: without stdin)",
         );
     }
+    if !spec.gpu_requests.is_empty() {
+        return refuse(
+            "it uses GPUs (--gpus): CRIU cannot save what is in a GPU without a plugin of its \
+             vendor",
+            "run it without --gpus",
+        );
+    }
     for m in &spec.mounts {
         match &m.source {
             MountSource::Bind { propagation, .. } if !propagation.is_private() => {
@@ -110,6 +117,55 @@ pub fn supported(spec: &ContainerSpec, rootless: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a container that is removed when it ends, for a checkpoint in its folder.
+pub fn stays(spec: &ContainerSpec) -> Result<()> {
+    if !spec.auto_remove {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        format!("cannot checkpoint container {}", spec.name),
+        "it was started with --rm: its checkpoint would go with it when it ends",
+        "run the container without --rm",
+    ))
+}
+
+/// The process and the cgroup of a container that can be saved now, or why it cannot:
+/// because of its settings, or because of its state.
+pub fn ready(
+    dirs: &paths::Dirs,
+    spec: &ContainerSpec,
+    st: &state::State,
+) -> Result<(u32, PathBuf)> {
+    // SAFETY: geteuid has no preconditions.
+    let rootless = unsafe { libc::geteuid() } != 0;
+    supported(spec, rootless)?;
+    let (Status::Running, Some(pid)) = (st.status, st.pid) else {
+        return Err(not_running(spec));
+    };
+    let Some(cgroup) = &st.cgroup else {
+        return Err(Error::new(
+            ErrorKind::MissingRequirement,
+            format!("cannot checkpoint container {}", spec.name),
+            format!(
+                "it runs without a cgroup ({}), and podbag must freeze it to save it",
+                crate::containers::pause::no_cgroup_reason(dirs, &spec.id)
+            ),
+            "see README \"Requirements\"",
+        ));
+    };
+    Ok((pid, PathBuf::from(cgroup)))
+}
+
+fn not_running(spec: &ContainerSpec) -> Error {
+    Error::new(
+        ErrorKind::Conflict,
+        format!("cannot checkpoint container {}", spec.name),
+        "it is not running: only a running container has processes to save",
+        "start it first",
+    )
 }
 
 /// Signals that end the command that started the helper. The terminal sends them to the
@@ -441,31 +497,7 @@ fn run(id: &str, json: &str) -> Result<()> {
     // Again: a network can have been connected before the lock was taken, and none can be now.
     let spec = state::read_config(&dirs, id)?;
     let st = state::read_state(&dirs, id)?;
-    let not_running = || {
-        Error::new(
-            ErrorKind::Conflict,
-            format!("cannot checkpoint container {}", spec.name),
-            "it is not running: only a running container has processes to save",
-            "start it first",
-        )
-    };
-    let (Status::Running, Some(pid)) = (st.status, st.pid) else {
-        return Err(not_running());
-    };
-    // SAFETY: geteuid has no preconditions.
-    let rootless = unsafe { libc::geteuid() } != 0;
-    supported(&spec, rootless)?;
-    let Some(cgroup) = &st.cgroup else {
-        return Err(Error::new(
-            ErrorKind::MissingRequirement,
-            format!("cannot checkpoint container {}", spec.name),
-            format!(
-                "it runs without a cgroup ({}), and podbag must freeze it to save it",
-                crate::containers::pause::no_cgroup_reason(&dirs, id)
-            ),
-            "see README \"Requirements\"",
-        ));
-    };
+    let (pid, cgroup) = ready(&dirs, &spec, &st)?;
     criu::binary()?;
     let process = rustix::process::Pid::from_raw(pid as i32)
         .ok_or(rustix::io::Errno::SRCH)
@@ -474,7 +506,7 @@ fn run(id: &str, json: &str) -> Result<()> {
         pid,
         process: match process {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::SRCH) => return Err(not_running()),
+            Err(rustix::io::Errno::SRCH) => return Err(not_running(&spec)),
             Err(e) => {
                 return Err(Error::io(
                     format!("cannot watch container {}", spec.name),
@@ -483,7 +515,7 @@ fn run(id: &str, json: &str) -> Result<()> {
                 ));
             }
         },
-        cgroup: PathBuf::from(cgroup),
+        cgroup,
         paused: st.paused,
     };
     let kept_log = dirs.container_dir(id).join(FAILED_LOG);
@@ -1117,6 +1149,10 @@ mod tests {
             no
         );
         assert_eq!(refused(&|s| s.interactive = true, false), no);
+        assert_eq!(
+            refused(&|s| s.gpu_requests = vec!["all".parse().unwrap()], false),
+            no
+        );
         assert_eq!(
             refused(
                 &|s| s.mounts[0].source = MountSource::Bind {

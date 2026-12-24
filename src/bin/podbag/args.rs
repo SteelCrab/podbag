@@ -791,7 +791,14 @@ pub enum DockerCmd {
 
 /// `podbag checkpoint CONTAINER` saves a container.
 #[derive(Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true
+)]
 pub struct CheckpointArgs {
+    #[command(subcommand)]
+    pub cmd: Option<CheckpointCmd>,
     /// Seconds that the save may take before it is given up
     #[arg(
         long,
@@ -800,7 +807,15 @@ pub struct CheckpointArgs {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub timeout: u32,
-    pub container: String,
+    /// The container to save (write `-- check` for one with the name `check`)
+    #[arg(required = true)]
+    pub container: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum CheckpointCmd {
+    /// Check that this system can save containers, and one container if you name it
+    Check { container: Option<String> },
 }
 
 #[derive(Args)]

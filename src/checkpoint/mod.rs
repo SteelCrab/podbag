@@ -8,6 +8,7 @@ use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 
 pub mod archive;
+pub mod check;
 #[cfg(target_os = "linux")]
 pub mod criu;
 #[cfg(target_os = "linux")]

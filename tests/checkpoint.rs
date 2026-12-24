@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
-//! `podbag checkpoint`: a running container is saved, and goes on. The saves need root and
-//! CRIU (`dev/ci/setup-cri.sh` installs it).
+//! `podbag checkpoint`: a running container is saved, and goes on. And `podbag checkpoint
+//! check`. The saves need root and CRIU (`dev/ci/setup-cri.sh` installs it).
 
 mod common;
 use common::*;
@@ -167,11 +167,16 @@ fn held_criu(sb: &Sandbox) -> (String, PathBuf) {
 
 /// `podbag checkpoint <args...>` with this CRIU.
 fn checkpoint_with(sb: &Sandbox, criu: &str, args: &[&str]) -> Command {
+    checkpoint_in(sb, &format!("PODBAG_CRIU={criu}"), args)
+}
+
+/// `podbag checkpoint <args...>` with this variable (`NAME=value`) in its environment.
+fn checkpoint_in(sb: &Sandbox, variable: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("sudo");
     cmd.args(["-n", "env"])
         .arg(format!("PODBAG_DATA_DIR={}", sb.data().display()))
         .arg(format!("PODBAG_RUNTIME_DIR={}", sb.runtime().display()))
-        .arg(format!("PODBAG_CRIU={criu}"))
+        .arg(variable)
         .args([BIN, "checkpoint"])
         .args(args)
         .stdout(Stdio::piped())
@@ -625,6 +630,224 @@ fn a_rootless_container_is_refused() {
         assert!(said.contains("only as root"), "{c}: {said}");
         assert!(said.contains("sudo podbag checkpoint"), "{c}: {said}");
     }
+}
+
+/// What `podbag checkpoint check` prints for an item: its level, its text and its fix.
+fn verdict<'a>(text: &'a str, name: &str) -> (&'a str, &'a str, &'a str) {
+    let mut lines = text.lines();
+    for line in lines.by_ref() {
+        let (level, rest) = line.split_once(' ').unwrap();
+        if let Some(detail) = rest.trim_start().strip_prefix(name) {
+            let fix = lines.next().unwrap_or_default().trim_start();
+            return (
+                level,
+                detail.trim_start(),
+                fix.strip_prefix("fix: ").unwrap_or_default(),
+            );
+        }
+    }
+    panic!("no {name} in:\n{text}")
+}
+
+const KERNEL_ITEMS: [&str; 5] = [
+    "kernel",
+    "unix sockets",
+    "tcp sockets",
+    "udp sockets",
+    "packet sockets",
+];
+
+#[test]
+fn the_check_passes_where_containers_are_saved() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    let text = ok(&podbag(&sb, &["checkpoint", "check"]));
+    let programs = ["root", "cgroup v2", "criu", "tar and gzip"];
+    for name in programs.iter().chain(&KERNEL_ITEMS) {
+        assert_eq!(verdict(&text, name).0, "ok", "{name}: {text}");
+    }
+    assert!(text.ends_with("podbag can save containers here"), "{text}");
+
+    start(&sb, "web", &[], COUNT);
+    let text = ok(&podbag(&sb, &["checkpoint", "check", "web"]));
+    assert_eq!(
+        verdict(&text, "container"),
+        ("ok", "web runs, and no setting blocks a save", "")
+    );
+    assert!(text.ends_with("podbag can save web"), "{text}");
+    // It only looks.
+    is_running(&sb, "web");
+    assert!(saved(&folder(&sb, "web")).is_empty());
+    ok(&podbag(&sb, &["checkpoint", "web"]));
+
+    // Without a folder for CRIU's log podbag cannot ask CRIU. A save has a folder of its own.
+    let run = |args: &[&str]| {
+        checkpoint_in(&sb, "TMPDIR=/nowhere", args)
+            .output()
+            .unwrap()
+    };
+    let text = ok(&run(&["check", "web"]));
+    let (level, detail, fix) = verdict(&text, "kernel");
+    assert_eq!(level, "warn", "{text}");
+    assert!(
+        detail.contains("cannot make a folder for CRIU's log"),
+        "{text}"
+    );
+    assert!(fix.contains("set TMPDIR"), "{text}");
+    ok(&run(&["web"]));
+}
+
+/// CRIU packs the tmpfs that each container has with GNU `tar` and `gzip`.
+#[test]
+fn the_check_finds_that_tar_or_gzip_is_missing() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    start(&sb, "web", &[], COUNT);
+    let bin = sb.tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = format!("PATH={}", bin.display());
+    let add = |program: &str| {
+        let real = ok(&sudo(&["sh", "-c", "command -v \"$0\"", program]));
+        std::os::unix::fs::symlink(real, bin.join(program)).unwrap();
+    };
+    let run = |args: &[&str]| checkpoint_in(&sb, &path, args).output().unwrap();
+    for (program, why) in [("criu", "no `tar` in PATH"), ("tar", "gzip")] {
+        add(program);
+        let out = run(&["check", "web"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let text = stdout(&out);
+        let (level, detail, fix) = verdict(&text, "tar and gzip");
+        assert_eq!(level, "fail", "{text}");
+        assert!(detail.contains(why), "{text}");
+        assert!(fix.contains("install GNU tar and gzip"), "{text}");
+        assert_eq!(verdict(&text, "kernel").0, "ok", "{text}");
+        // It is right: the container has no --tmpfs, and the save fails.
+        assert_eq!(run(&["web"]).status.code(), Some(125));
+        is_running(&sb, "web");
+    }
+    add("gzip");
+    let text = ok(&run(&["check", "web"]));
+    assert_eq!(verdict(&text, "tar and gzip").0, "ok", "{text}");
+    ok(&run(&["web"]));
+}
+
+/// The check and the save must give the same reason.
+#[test]
+fn the_check_says_what_blocks_a_container() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    start(&sb, "input", &["-i"], COUNT);
+    start(&sb, "temporary", &["--rm"], COUNT);
+    ok(&podbag(&sb, &["create", "--name", "new", IMAGE, "true"]));
+    let rootfs = rootfs();
+    ok(&podbag(
+        &sb,
+        &[
+            "run", "-d", "--name", "files", "--rootfs", &rootfs, "sleep", "300",
+        ],
+    ));
+    for (c, why, next) in [
+        ("input", "it reads input (stdin)", "without `-i`"),
+        ("temporary", "it was started with --rm", "without --rm"),
+        ("new", "it is not running", "start it"),
+        ("files", "its root filesystem is a folder", "image import"),
+    ] {
+        let out = podbag(&sb, &["checkpoint", "check", c]);
+        assert_eq!(out.status.code(), Some(1), "{c}: {}", stderr(&out));
+        let text = stdout(&out);
+        let (level, detail, fix) = verdict(&text, "container");
+        assert_eq!(level, "fail", "{text}");
+        assert!(detail.starts_with(&format!("{c}: {why}")), "{text}");
+        assert!(fix.contains(next), "{text}");
+        assert_eq!(verdict(&text, "kernel").0, "ok", "{text}");
+        assert!(text.contains(&format!("podbag cannot save {c} until")));
+        let said = stderr(&podbag(&sb, &["checkpoint", c]));
+        assert!(said.contains(why), "{c}: {said}");
+    }
+    let out = podbag(&sb, &["checkpoint", "check", "nobody"]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(stderr(&out).contains("nobody"));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn the_check_says_what_the_system_lacks() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    let failed = |criu: &str| {
+        let out = checkpoint_with(&sb, criu, &["check"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let text = failed("/nowhere/criu");
+    let (level, detail, fix) = verdict(&text, "criu");
+    assert_eq!(level, "fail", "{text}");
+    assert!(detail.contains("PODBAG_CRIU is /nowhere/criu"), "{text}");
+    assert!(fix.contains("apt install criu"), "{text}");
+    assert_eq!(verdict(&text, "kernel").0, "n/a", "{text}");
+    // The kernel's own answers need no CRIU.
+    for name in &KERNEL_ITEMS[1..] {
+        assert_eq!(verdict(&text, name).0, "ok", "{text}");
+    }
+    assert!(text.contains("podbag cannot save containers here until"));
+
+    // A CRIU that answers a request with version 3.19 (a `criu_resp` message).
+    let answer = r"\010\012\020\001\122\004\010\003\020\023";
+    let old = format!("dd bs=4096 count=1 <&3 >/dev/null 2>&1; printf '{answer}' >&3; exit");
+    let text = failed(&criu_after(&sb, "old", &old));
+    let (level, detail, fix) = verdict(&text, "criu");
+    assert_eq!(level, "fail", "{text}");
+    assert!(detail.starts_with("3.19 ("), "{text}");
+    assert!(detail.ends_with("podbag needs 4 or later"), "{text}");
+    assert!(fix.contains("criu 4"), "{text}");
+    // A program that is not CRIU.
+    let text = failed(&criu_after(&sb, "other", "exit"));
+    assert_eq!(verdict(&text, "criu").0, "fail", "{text}");
+
+    // CRIU's own check fails where /proc/sys is read-only: it says what it needs.
+    let run = "mount --bind /proc/sys /proc/sys && mount -o remount,ro,bind /proc/sys && \
+               exec \"$0\" checkpoint check";
+    let out = Command::new("sudo")
+        .args(["-n", "env"])
+        .arg(format!("PODBAG_DATA_DIR={}", sb.data().display()))
+        .arg(format!("PODBAG_RUNTIME_DIR={}", sb.runtime().display()))
+        .args(["unshare", "-m", "sh", "-c", run, BIN])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(verdict(&text, "criu").0, "ok", "{text}");
+    let (level, detail, fix) = verdict(&text, "kernel");
+    assert_eq!(level, "fail", "{text}");
+    assert!(detail.starts_with("CRIU's check failed: "), "{text}");
+    assert!(detail.contains("ns_last_pid"), "{text}");
+    assert!(fix.contains("criu check"), "{text}");
+}
+
+#[test]
+fn the_check_without_root() {
+    if root_mode() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let out = sb.podbag().args(["checkpoint", "check"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let text = stdout(&out);
+    let (level, detail, fix) = verdict(&text, "root");
+    assert_eq!(level, "fail", "{text}");
+    assert!(detail.contains("only as root"), "{text}");
+    assert!(fix.contains("sudo podbag checkpoint"), "{text}");
+    // CRIU answers only to root, and the kernel answers to all.
+    assert_eq!(verdict(&text, "memory tracking").0, "n/a", "{text}");
+    assert_eq!(verdict(&text, "unix sockets").0, "ok", "{text}");
 }
 
 #[test]

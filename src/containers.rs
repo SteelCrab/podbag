@@ -719,14 +719,7 @@ impl ContainerHandle {
             let dirs = paths::dirs()?;
             let created = self.info()?.state.created;
             let spec = state::read_config(&dirs, &self.id)?;
-            if spec.auto_remove {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    format!("cannot checkpoint container {}", spec.name),
-                    "it was started with --rm: its checkpoint would go with it when it ends",
-                    "run the container without --rm",
-                ));
-            }
+            crate::checkpoint::dump::stays(&spec)?;
             self.checkpoint(&crate::checkpoint::dump::DumpRequest {
                 location: crate::checkpoint::archive_path(&dirs, &self.id)
                     .display()
