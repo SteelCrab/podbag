@@ -55,6 +55,10 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [pause and unpause](#pause-and-unpause)
   - [rename](#rename)
   - [update](#update)
+- [Checkpoints and restore of containers](#checkpoints-and-restore-of-containers)
+  - [Save a container](#save-a-container)
+  - [What a checkpoint holds](#what-a-checkpoint-holds)
+  - [What cannot be saved](#what-cannot-be-saved)
 - [Networks](#networks)
   - [Options](#options-1)
   - [Names and addresses](#names-and-addresses)
@@ -144,6 +148,7 @@ podbag exec -it web sh
 podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes
 podbag pause web && podbag unpause web       # freeze and continue
+sudo podbag checkpoint web                   # save the running container with its memory
 podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
@@ -986,6 +991,74 @@ image still supplies the application and CUDA runtime it needs.
   converts them.
 - Values are checked like Docker checks them.
 - A container without a cgroup can change its restart policy only.
+
+## Checkpoints and restore of containers
+
+### Save a container
+
+```sh
+sudo podbag run -d --name web nginx:alpine
+sudo podbag checkpoint web                   # prints web
+```
+
+- `podbag checkpoint CONTAINER` saves a running container with its processes and their
+  memory. The container keeps running.
+- It needs root and [CRIU](https://criu.org) 4 on Linux (`apt install criu`).
+  `PODBAG_CRIU` names another CRIU program. podbag's VM on macOS has no CRIU.
+- The container is frozen while podbag saves its memory and files. More memory takes
+  longer: 1 GiB took less than one second in a test. Clients of a published port wait,
+  and their connections stay open.
+- Files in tmpfs mounts (`--tmpfs`) are saved too, and take much longer than memory,
+  because CRIU compresses them: 500 MB took about 20 seconds in a test.
+- A paused container is saved, too, and stays paused.
+- `--timeout SECONDS` limits the save (default: 120). Use more for a container with a lot
+  of memory, changed files or tmpfs files.
+- Each container has one checkpoint. A new one replaces it only when the new one is
+  complete. After an error, a timeout or Ctrl+C the container runs on, and the old
+  checkpoint is still there.
+- When CRIU cannot save the container, its log is in the container's folder
+  (`checkpoint.log`). The error says where.
+- Only one save of a container runs at a time. `pause`, `unpause`, `stop`, `restart`,
+  `network connect` and `network disconnect` wait for it. The time that `stop` gives the
+  container to end starts after the save. `kill` and `rm -f` end the container at once, and
+  the save fails; `kill` with a signal other than `KILL` waits.
+
+### What a checkpoint holds
+
+- The checkpoint is one file, `checkpoint.tar`, in the container's folder:
+  `/var/lib/podbag/containers/<ID>/`. `podbag rm` removes it with the container.
+- It holds:
+  - the processes with their memory and open files,
+  - the files in tmpfs mounts,
+  - the files that the container changed in its image,
+  - the container's addresses on its networks, and its settings.
+- **The memory can hold passwords, tokens and keys.** Only root can read the file
+  (mode 0600). Keep copies of it as safe as those secrets.
+- Volumes and bind mounts are not in it. Back them up separately.
+- It needs about as much disk space as the container uses memory, and twice that during
+  the save.
+- The layout is CRI-O's, as for the [checkpoints of Kubernetes](#checkpoints):
+  `checkpointctl show` reads it.
+
+### What cannot be saved
+
+podbag refuses these containers and says why:
+
+- rootless containers,
+- containers that are not running, or were started with `--rm`,
+- containers with `-i` and no terminal (`-it` works),
+- containers of a folder (`--rootfs`), and containers with an NFS or driver volume.
+
+CRIU also cannot save some states. The container runs on, and a later try can work:
+
+- A program outside the container is connected to a Unix socket in it. An open
+  `podbag exec` with `tmux attach` does this: detach first.
+- Alpine's `sh` (BusyBox) on a terminal while it runs a program in the foreground, or
+  inside tmux or screen. `bash` and `zsh` work there.
+- The container was paused at the moment when a process in it started a program. Unpause
+  it first.
+
+Other `podbag exec` sessions stop during the save, like the container, and go on after it.
 
 ## Networks
 

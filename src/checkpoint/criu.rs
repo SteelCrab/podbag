@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The largest message CRIU sends (its own receive buffer is the same size).
 const MAX_MESSAGE: usize = 40960;
@@ -36,14 +37,25 @@ pub fn labelled_log(path: &Path, label: Option<&str>) -> Result<()> {
 pub fn binary() -> Result<PathBuf> {
     let env = std::env::var("PODBAG_CRIU").ok();
     let path = std::env::var("PATH").ok();
-    find_binary(env.as_deref(), path.as_deref(), &|p: &Path| p.is_file()).ok_or_else(|| {
+    let missing = |why: String| {
         Error::new(
             ErrorKind::MissingRequirement,
             "cannot find CRIU",
-            "no `criu` in PATH, /usr/sbin or /usr/local/sbin",
+            why,
             "install criu 4 (`apt install criu`), or set PODBAG_CRIU to its path",
         )
-    })
+    };
+    let exists = |p: &Path| p.is_file();
+    match find_binary(env.as_deref(), path.as_deref(), &exists) {
+        Some(found) if exists(&found) => Ok(found),
+        Some(set) => Err(missing(format!(
+            "PODBAG_CRIU is {}, and there is no such file",
+            set.display()
+        ))),
+        None => Err(missing(
+            "no `criu` in PATH, /usr/sbin or /usr/local/sbin".to_string(),
+        )),
+    }
 }
 
 fn find_binary(
@@ -197,13 +209,31 @@ pub struct Spawn<'a> {
 /// What an error says when CRIU, or a checkpoint, took longer than allowed.
 pub const TOO_SLOW: &str = "the checkpoint did not finish in time";
 
+/// How long CRIU may take to undo a dump that is given up, before it is killed. Less than
+/// `dump::MARGIN`: the caller waits for this.
+const UNDO: Duration = Duration::from_secs(10);
+
 /// A running `criu swrk`.
 pub struct Swrk {
     socket: OwnedFd,
     pid: u32,
     parent: Parent,
-    /// When CRIU must have answered; past it, CRIU is killed.
-    deadline: Option<std::time::Instant>,
+    /// When CRIU must have answered; past it, the request is given up.
+    deadline: Option<Instant>,
+    /// The request is given up when this turns readable.
+    stop: Option<OwnedFd>,
+    undo: Duration,
+}
+
+/// What [`Swrk::call`] waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    /// CRIU sent something, or ended.
+    Message,
+    /// The deadline has passed.
+    Late,
+    /// The caller wants it to stop.
+    Stopped,
 }
 
 impl Swrk {
@@ -251,24 +281,108 @@ impl Swrk {
                 "report this bug",
             ));
         }
+        let env = environment();
+        let mut env: Vec<_> = env.iter().map(|v| v.as_ptr()).collect();
+        env.push(std::ptr::null());
         let die_with = (how.parent == Parent::Caller).then(std::process::id);
         let pid = crate::linux::fork_as(how.cgroup, how.parent)
             .map_err(|e| Error::io("cannot start CRIU", &e, "check the process limit"))?;
         if pid == 0 {
-            // The child: only async-signal-safe calls until execv.
-            child(&program, null.as_raw_fd(), &places, die_with);
+            // The child: only async-signal-safe calls until execve.
+            child(&program, &env, null.as_raw_fd(), &places, die_with);
         }
         Ok(Swrk {
             socket: ours,
             pid,
             parent: how.parent,
             deadline: None,
+            stop: None,
+            undo: UNDO,
         })
     }
 
-    /// From now on, kill CRIU and fail when it has not answered by `at`.
-    pub fn set_deadline(&mut self, at: std::time::Instant) {
+    /// From now on, give a request up when CRIU has not answered by `at`.
+    pub fn set_deadline(&mut self, at: Instant) {
         self.deadline = Some(at);
+    }
+
+    /// From now on, give a request up when `stop` turns readable.
+    pub fn stop_on(&mut self, stop: OwnedFd) {
+        self.stop = Some(stop);
+    }
+
+    /// Make CRIU's next write to a file fail, and end the program that it waits for. A dump
+    /// then ends with an error, and CRIU takes its code out of the processes it dumps and
+    /// lets them go on. A killed CRIU does not: its code could stay in a process, which then
+    /// crashes. (The caller of a dump ignores SIGXFSZ, and so does CRIU: the write fails, and
+    /// no signal ends CRIU.)
+    fn fail_dump(&self) {
+        let limit = |resource, bytes| {
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            // SAFETY: prlimit reads the limit, which lives for the call. Where it fails, CRIU
+            // is killed a little later.
+            unsafe {
+                libc::prlimit(
+                    self.pid as libc::pid_t,
+                    resource,
+                    &limit,
+                    std::ptr::null_mut(),
+                )
+            };
+        };
+        // CRIU 4.2 crashes when the write that fails is the first one of its code for a
+        // process. That process is still as it was, but the core dump would take seconds. The
+        // kernel makes none at a limit of 1, also where a program gets it (0 is not enough).
+        limit(libc::RLIMIT_CORE, 1);
+        limit(libc::RLIMIT_FSIZE, 0);
+        self.kill_children();
+    }
+
+    /// Kill the programs that CRIU runs: `tar` packs the files of a tmpfs, which takes long,
+    /// and CRIU waits for it. (`gzip`, which `tar` runs, ends with it.)
+    fn kill_children(&self) {
+        let list = format!("/proc/{0}/task/{0}/children", self.pid);
+        // An error: CRIU has ended.
+        let children = std::fs::read_to_string(list).unwrap_or_default();
+        for child in children.split_whitespace().filter_map(|c| c.parse().ok()) {
+            // SAFETY: a signal to a child of CRIU, which still has to wait for it.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+    }
+
+    /// The error of a request that was given up because of `why`.
+    fn given_up(why: Event, log: &Path) -> Error {
+        if why == Event::Stopped {
+            return Error::new(
+                ErrorKind::Runtime,
+                "CRIU was stopped",
+                "the checkpoint was interrupted",
+                "try again",
+            );
+        }
+        // Capture a bounded excerpt of the dump log now: the caller removes the staging
+        // directory (and this log with it) before reporting the failure.
+        let why = match read_log_excerpt(log) {
+            Ok(excerpt) if !excerpt.is_empty() => {
+                format!("CRIU did not answer in the time allowed, and was stopped:\n{excerpt}")
+            }
+            Ok(_) => "CRIU did not answer in the time allowed, and was stopped \
+                      (dump log was empty)"
+                .to_string(),
+            Err(err) => format!(
+                "CRIU did not answer in the time allowed, and was stopped \
+                 (could not read dump log: {err})"
+            ),
+        };
+        Error::new(
+            ErrorKind::Runtime,
+            TOO_SLOW,
+            why,
+            "give it a longer timeout",
+        )
     }
 
     /// CRIU's process ID.
@@ -300,33 +414,31 @@ impl Swrk {
             )
         };
         self.send(req)?;
+        let mut deadline = self.deadline;
+        let mut given_up = None;
         loop {
-            if !self.answers_in_time()? {
-                // SAFETY: a signal to the CRIU this Swrk started.
-                unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
-                // Capture a bounded excerpt of the dump log now: the caller removes the
-                // staging directory (and this log with it) before reporting the failure.
-                let why = match read_log_excerpt(log) {
-                    Ok(excerpt) if !excerpt.is_empty() => format!(
-                        "CRIU did not answer in the time allowed, and was stopped:\n{excerpt}"
-                    ),
-                    Ok(_) => "CRIU did not answer in the time allowed, and was stopped \
-                              (dump log was empty)"
-                        .to_string(),
-                    Err(err) => format!(
-                        "CRIU did not answer in the time allowed, and was stopped \
-                         (could not read dump log: {err})"
-                    ),
-                };
-                return Err(Error::new(
-                    ErrorKind::Runtime,
-                    TOO_SLOW,
-                    why,
-                    "give it a longer timeout",
-                ));
+            match (self.next_event(deadline, given_up.is_none())?, given_up) {
+                (Event::Message, _) => {}
+                (why, None) => {
+                    self.fail_dump();
+                    deadline = Some(Instant::now() + self.undo);
+                    given_up = Some(why);
+                    continue;
+                }
+                (_, Some(why)) => {
+                    self.kill_children();
+                    // SAFETY: a signal to the CRIU this Swrk started.
+                    unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+                    return Err(Self::given_up(why, log));
+                }
             }
-            let Some((resp, fd)) = self.receive()? else {
-                return Err(failed("criu ended without an answer".to_string()));
+            let (resp, fd) = match (self.receive(), given_up) {
+                (Ok(Some(message)), _) => message,
+                (_, Some(why)) => return Err(Self::given_up(why, log)),
+                (Ok(None), None) => {
+                    return Err(failed("criu ended without an answer".to_string()));
+                }
+                (Err(e), None) => return Err(e),
             };
             if resp.r#type == CriuReqType::Notify as i32 {
                 let script = resp
@@ -344,6 +456,10 @@ impl Swrk {
             }
             if resp.r#type != req.r#type {
                 continue;
+            }
+            // Even a success: a file of it may be cut short.
+            if let Some(why) = given_up {
+                return Err(Self::given_up(why, log));
             }
             if !resp.success {
                 let why = match (&resp.cr_errmsg, resp.cr_errno) {
@@ -373,23 +489,30 @@ impl Swrk {
         })
     }
 
-    /// Whether CRIU has something to say before the deadline (always, without one).
-    fn answers_in_time(&self) -> Result<bool> {
-        let Some(deadline) = self.deadline else {
-            return Ok(true);
+    /// Wait for a message of CRIU, for the `deadline` if there is one, and with `may_stop`
+    /// for the caller's wish to stop.
+    fn next_event(&self, deadline: Option<Instant>, may_stop: bool) -> Result<Event> {
+        let watch = |fd: RawFd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let mut fd = libc::pollfd {
-                fd: self.socket.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
-            // SAFETY: one pollfd that lives for the call.
-            match unsafe { libc::poll(&mut fd, 1, ms) } {
-                0 => return Ok(false),
-                n if n > 0 => return Ok(true),
+            let ms = deadline.map_or(-1, |at| {
+                let left = at.saturating_duration_since(Instant::now());
+                i32::try_from(left.as_millis()).unwrap_or(i32::MAX)
+            });
+            // poll skips a descriptor of -1.
+            let stop = self.stop.as_ref().filter(|_| may_stop);
+            let mut fds = [
+                watch(self.socket.as_raw_fd()),
+                watch(stop.map_or(-1, |s| s.as_raw_fd())),
+            ];
+            // SAFETY: an array of pollfd that lives for the call, and its length.
+            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } {
+                0 => return Ok(Event::Late),
+                n if n > 0 && fds[0].revents != 0 => return Ok(Event::Message),
+                n if n > 0 => return Ok(Event::Stopped),
                 _ => {
                     let e = std::io::Error::last_os_error();
                     if e.kind() != std::io::ErrorKind::Interrupted {
@@ -459,8 +582,30 @@ impl Swrk {
 /// The most descriptors CRIU inherits (the socket included).
 const MAX_PLACES: usize = 16;
 
-/// The forked child: descriptors in place, then `criu swrk 3`.
-fn child(program: &CString, null: RawFd, places: &[(i32, RawFd)], die_with: Option<u32>) -> ! {
+/// CRIU's environment: ours, and `CRIU_PMC_OFF`, which turns its cache of page maps off. With
+/// the cache, CRIU 4.2 ends with `BUG at criu/pagemap-cache.c` for many processes that have
+/// guard regions in their memory. glibc 2.42 and later makes one for the stack of each thread.
+fn environment() -> Vec<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    const NO_CACHE: &str = "CRIU_PMC_OFF";
+    std::env::vars_os()
+        .filter(|(name, _)| name != NO_CACHE)
+        .chain([(NO_CACHE.into(), "1".into())])
+        // Never an error: a variable of a process has no NUL byte.
+        .filter_map(|(name, value)| {
+            CString::new([name.as_bytes(), b"=", value.as_bytes()].concat()).ok()
+        })
+        .collect()
+}
+
+/// The forked child: descriptors in place, then `criu swrk 3`. `env` ends with a null.
+fn child(
+    program: &CString,
+    env: &[*const libc::c_char],
+    null: RawFd,
+    places: &[(i32, RawFd)],
+    die_with: Option<u32>,
+) -> ! {
     // Move every source above all the numbers in play first, so no dup2 overwrites a
     // source. No allocation here: the parent may have had other threads.
     let above = places
@@ -471,7 +616,8 @@ fn child(program: &CString, null: RawFd, places: &[(i32, RawFd)], die_with: Opti
         + 1;
     let mut moved = [(0, 0); MAX_PLACES];
     // SAFETY: the forked child of a fork; these are plain system calls on descriptors this
-    // process owns, and execv takes NUL-terminated strings that live until it runs.
+    // process owns, and execve takes NUL-terminated strings that live until it runs, in
+    // arrays that end with a null.
     unsafe {
         if places.len() > MAX_PLACES {
             libc::_exit(127);
@@ -503,7 +649,7 @@ fn child(program: &CString, null: RawFd, places: &[(i32, RawFd)], die_with: Opti
             c"3".as_ptr(),
             std::ptr::null(),
         ];
-        libc::execv(program.as_ptr(), args.as_ptr());
+        libc::execve(program.as_ptr(), args.as_ptr(), env.as_ptr());
         libc::_exit(127);
     }
 }
@@ -740,23 +886,12 @@ mod tests {
 
     #[test]
     fn a_criu_that_does_not_answer_is_stopped_at_the_deadline() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let fake = tmp.path().join("criu");
-        std::fs::write(&fake, "#!/bin/sh\nexec sleep 600\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut swrk = Swrk::start_binary(
-            &fake,
-            Spawn {
-                parent: Parent::Caller,
-                cgroup: None,
-                inherit: Vec::new(),
-            },
-        )
-        .unwrap();
+        let mut swrk = fake_criu(tmp.path(), "exec sleep 600");
         let pid = swrk.pid();
-        let start = std::time::Instant::now();
-        swrk.set_deadline(start + std::time::Duration::from_millis(300));
+        swrk.undo = Duration::from_millis(100);
+        let start = Instant::now();
+        swrk.set_deadline(start + Duration::from_millis(300));
         let err = swrk
             .call(
                 &CriuReq {
@@ -768,11 +903,88 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.what, TOO_SLOW);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(5));
         swrk.end();
         // Reaped by end(): gone.
         // SAFETY: signal 0 only asks whether the process exists.
         assert_ne!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+    }
+
+    /// A shell script in place of CRIU.
+    fn fake_criu(dir: &Path, script: &str) -> Swrk {
+        let (text, fake) = (dir.join("text"), dir.join("criu"));
+        std::fs::write(&text, format!("#!/bin/sh\n{script}\n")).unwrap();
+        // Another program writes the file: a child of another test could hold ours open, and
+        // the kernel runs no file that is open for writing.
+        let mut install = std::process::Command::new("install");
+        install.args(["-m", "755"]).arg(&text).arg(&fake);
+        assert!(install.status().unwrap().success());
+        let how = Spawn {
+            parent: Parent::Caller,
+            cgroup: None,
+            inherit: Vec::new(),
+        };
+        Swrk::start_binary(&fake, how).unwrap()
+    }
+
+    #[test]
+    fn criu_runs_without_its_page_map_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let swrk = fake_criu(
+            tmp.path(),
+            &format!("echo \"$CRIU_PMC_OFF $PATH\" >{}", out.display()),
+        );
+        swrk.end();
+        // The rest of the environment is ours.
+        let ours = std::env::var("PATH").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!("1 {ours}\n")
+        );
+    }
+
+    /// `script` gets a request, and is told to stop once `out` is there: it must then make
+    /// the folder `out.undone`, and end by itself.
+    fn undoes(script: impl Fn(&str) -> String) {
+        // SAFETY: ignoring a signal; a fake CRIU inherits it, as the real one does.
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let mut swrk = fake_criu(tmp.path(), &script(out.to_str().unwrap()));
+        let (stop, now) = rustix::pipe::pipe().unwrap();
+        swrk.stop_on(stop);
+        let tell = std::thread::spawn({
+            let out = out.clone();
+            move || {
+                while !out.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                rustix::io::write(&now, b"x").unwrap();
+                now
+            }
+        });
+        let request = CriuReq {
+            r#type: CriuReqType::Version as i32,
+            ..Default::default()
+        };
+        let err = swrk
+            .call(&request, Path::new("/dev/null"), &mut |_, _| Ok(()))
+            .unwrap_err();
+        tell.join().unwrap();
+        assert_eq!(err.why, "the checkpoint was interrupted");
+        swrk.end();
+        assert!(tmp.path().join("out.undone").is_dir(), "it was killed");
+    }
+
+    #[test]
+    fn a_criu_that_is_told_to_stop_ends_by_itself() {
+        // It writes a file until that fails, and undoes its work then.
+        undoes(|out| {
+            format!("while echo x >>{out}; do sleep 0.02; done 2>/dev/null; mkdir {out}.undone")
+        });
+        // It waits for a program (`tar`), and writes nothing itself.
+        undoes(|out| format!("echo x >{out}; sleep 600; mkdir {out}.undone"));
     }
 
     #[test]

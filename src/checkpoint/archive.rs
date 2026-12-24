@@ -8,7 +8,8 @@ use crate::spec::{ContainerSpec, Namespace};
 use crate::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 /// CRIU's images.
@@ -81,10 +82,12 @@ pub fn time_of(ns: i64) -> String {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// The pod's.
+    /// One it joined: the pod's.
     Pod,
     /// The host's.
     Host,
+    /// The container's own.
+    Own,
 }
 
 /// The network, IPC and UTS namespaces the checkpointed container used.
@@ -93,6 +96,36 @@ pub struct Namespaces {
     pub net: Kind,
     pub ipc: Kind,
     pub uts: Kind,
+}
+
+impl Namespaces {
+    /// The kinds of namespaces that a container with these settings uses.
+    pub fn of(spec: &ContainerSpec) -> Namespaces {
+        let kind = |ns: &Namespace| match ns {
+            Namespace::Join { .. } => Kind::Pod,
+            Namespace::Host => Kind::Host,
+            Namespace::Own => Kind::Own,
+        };
+        Namespaces {
+            // The network mode says that a container uses the host's network.
+            net: if spec.network == crate::network::NetworkMode::Host {
+                Kind::Host
+            } else {
+                kind(&spec.namespaces.net)
+            },
+            ipc: kind(&spec.namespaces.ipc),
+            uts: kind(&spec.namespaces.uts),
+        }
+    }
+}
+
+/// The container's address on one of its bridge networks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NetworkAddress {
+    pub network: String,
+    pub ipv4: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6Addr>,
 }
 
 /// `podbag.json`: what a restore needs beyond CRIU's images.
@@ -107,6 +140,10 @@ pub struct PodbagDump {
     pub namespaces: Namespaces,
     /// The mounts that came from outside, in mount order.
     pub mounts: Vec<ExternalMount>,
+    /// Its addresses, its primary network first (`eth0`, `eth1`, …). CRIU saves no links
+    /// of a network namespace, and the processes may have sockets on these addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NetworkAddress>,
 }
 
 /// The archive's metadata.
@@ -184,15 +221,33 @@ pub fn spec_dump(
     })
 }
 
+/// A file that is written as long as `check` allows it: a write fails with its error.
+pub struct Checked<'a, W> {
+    pub out: W,
+    pub check: &'a dyn Fn() -> Result<()>,
+}
+
+impl<W: Write> Write for Checked<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.check)().map_err(std::io::Error::other)?;
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Tar every entry under `staging` (names relative to it, sorted) to `out`: written to
-/// `<out>.part` (mode 0600, made new) and renamed over `out`.
-pub fn write(staging: &Path, out: &Path) -> Result<()> {
+/// `<out>.part` (mode 0600, made new) and renamed over `out`. An error of `check` stops it,
+/// and `out` is as it was.
+pub fn write(staging: &Path, out: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let failed = |e: &std::io::Error| {
         Error::io(
             format!("cannot write the checkpoint to {}", out.display()),
             e,
-            "check that the location's directory exists and is writable",
+            "check the free disk space, and that the folder is there and writable",
         )
     };
     let mut entries = Vec::new();
@@ -208,6 +263,7 @@ pub fn write(staging: &Path, out: &Path) -> Result<()> {
         .open(&part)
         .map_err(|e| failed(&e))?;
     let written = (|| {
+        let file = Checked { out: file, check };
         let mut tar = tar::Builder::new(std::io::BufWriter::new(file));
         tar.follow_symlinks(false);
         for rel in &entries {
@@ -216,12 +272,14 @@ pub fn write(staging: &Path, out: &Path) -> Result<()> {
         tar.into_inner()?
             .into_inner()
             .map_err(|e| e.into_error())?
+            .out
             .sync_all()?;
+        check().map_err(std::io::Error::other)?;
         std::fs::rename(&part, out)
     })();
     written.map_err(|e| {
         let _ = std::fs::remove_file(&part);
-        failed(&e)
+        check().err().unwrap_or_else(|| failed(&e))
     })
 }
 
@@ -392,7 +450,62 @@ mod tests {
                 dir: true,
                 from_spec: true,
             }],
+            networks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn namespaces_are_named_by_whose_they_are() {
+        use crate::network::NetworkMode;
+        let kinds = |spec: &ContainerSpec| {
+            let n = Namespaces::of(spec);
+            (n.net, n.ipc, n.uts)
+        };
+        let mut spec = crate::spec::spec_fixture();
+        spec.network = NetworkMode::Bridge {
+            network: "podbag".into(),
+        };
+        assert_eq!(kinds(&spec), (Kind::Own, Kind::Own, Kind::Own));
+        spec.network = NetworkMode::None;
+        assert_eq!(kinds(&spec), (Kind::Own, Kind::Own, Kind::Own));
+        spec.network = NetworkMode::Host;
+        spec.namespaces.uts = Namespace::Host;
+        assert_eq!(kinds(&spec), (Kind::Host, Kind::Own, Kind::Host));
+        // A pod's.
+        let join = Namespace::Join {
+            path: "/run/ns".into(),
+        };
+        spec.network = NetworkMode::None;
+        spec.namespaces.net = join.clone();
+        spec.namespaces.ipc = join;
+        assert_eq!(kinds(&spec), (Kind::Pod, Kind::Pod, Kind::Host));
+    }
+
+    #[test]
+    fn restore_data_of_older_archives_is_read() {
+        // podbag.json as podbag 0.6.1 wrote it.
+        let old = r#"{"version":1,"tty":false,"descriptors":["/dev/null"],
+            "namespaces":{"net":"pod","ipc":"host","uts":"pod"},"mounts":[]}"#;
+        let read: PodbagDump = serde_json::from_str(old).unwrap();
+        assert_eq!(read.namespaces.net, Kind::Pod);
+        assert!(read.networks.is_empty());
+        // Nothing new is written where there is nothing to say.
+        let text = serde_json::to_string(&read).unwrap();
+        assert!(!text.contains("networks"), "{text}");
+        let mut own = podbag();
+        own.namespaces.net = Kind::Own;
+        own.networks = vec![NetworkAddress {
+            network: "app".into(),
+            ipv4: Ipv4Addr::new(10, 78, 1, 2),
+            ipv6: None,
+        }];
+        let value = serde_json::to_value(&own).unwrap();
+        assert_eq!(value["namespaces"]["net"], "own");
+        assert_eq!(
+            value["networks"],
+            serde_json::json!([{"network": "app", "ipv4": "10.78.1.2"}])
+        );
+        assert_eq!(serde_json::from_value::<PodbagDump>(value).unwrap(), own);
     }
 
     #[test]
@@ -466,7 +579,7 @@ mod tests {
         .unwrap();
         std::fs::write(staging.join("checkpoint/inventory.img"), b"img").unwrap();
         let out = tmp.path().join("ck.tar");
-        write(&staging, &out).unwrap();
+        write(&staging, &out, &|| Ok(())).unwrap();
         let file = std::fs::File::open(&out).unwrap();
         let meta = read_meta(&file, &out).unwrap();
         assert_eq!(meta.config, config());
@@ -474,6 +587,30 @@ mod tests {
         let mode = std::fs::metadata(&out).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(!tmp.path().join("ck.tar.part").exists());
+        // One that is stopped, at any moment, leaves the last one.
+        let before = std::fs::read(&out).unwrap();
+        std::fs::write(staging.join("checkpoint/inventory.img"), b"new").unwrap();
+        for allowed in 0.. {
+            let left = std::cell::Cell::new(allowed);
+            let check = || match left.get() {
+                0 => Err(Error::new(ErrorKind::Runtime, "stopped", "enough", "none")),
+                n => {
+                    left.set(n - 1);
+                    Ok(())
+                }
+            };
+            let stopped = write(&staging, &out, &check);
+            assert!(!tmp.path().join("ck.tar.part").exists());
+            let Err(e) = stopped else {
+                assert!(allowed > 1, "it did not ask");
+                break;
+            };
+            assert_eq!(e.what, "stopped");
+            assert_eq!(std::fs::read(&out).unwrap(), before);
+        }
+        std::fs::write(staging.join("checkpoint/inventory.img"), b"img").unwrap();
+        write(&staging, &out, &|| Ok(())).unwrap();
+        let file = std::fs::File::open(&out).unwrap();
         let dest = tmp.path().join("unpacked");
         unpack(&file, &out, &dest).unwrap();
         assert_eq!(

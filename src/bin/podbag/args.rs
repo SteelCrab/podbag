@@ -266,6 +266,8 @@ pub enum Cmd {
         )]
         ps_args: Vec<String>,
     },
+    /// Save a running container: its processes, its memory and its changed files
+    Checkpoint(CheckpointArgs),
     /// Freeze every process of containers
     Pause {
         #[arg(required = true)]
@@ -785,6 +787,20 @@ pub enum DockerCmd {
     Use,
     /// Go back to the context in use before `podbag system docker use`
     Restore,
+}
+
+/// `podbag checkpoint CONTAINER` saves a container.
+#[derive(Args)]
+pub struct CheckpointArgs {
+    /// Seconds that the save may take before it is given up
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub timeout: u32,
+    pub container: String,
 }
 
 #[derive(Args)]
