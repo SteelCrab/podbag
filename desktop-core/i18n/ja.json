@@ -77,6 +77,8 @@
   "kube.localReset": "クラスターを初期化",
   "kube.localProvisioned": "クラスターを作成しました",
   "kube.localIncomplete": "設定が完了していません",
+  "kube.localStopped": "クラスターは停止中",
+  "kube.localMissing": "クラスターが見つかりません",
   "kube.localCreating": "クラスターを作成中…",
   "kube.localResetting": "クラスターを初期化中…",
   "kube.localRemoving": "クラスターを削除中…",

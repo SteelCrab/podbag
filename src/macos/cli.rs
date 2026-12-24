@@ -300,6 +300,7 @@ pub fn state(p: &Paths) -> &'static str {
     }
     match std::fs::read_to_string(&p.state).as_deref().map(str::trim) {
         Ok("running") => "running",
+        Ok("stopping") => "stopping",
         Ok("standby") => "standby",
         _ => "starting",
     }
@@ -357,7 +358,10 @@ pub fn status_json(p: &Paths) -> serde_json::Value {
     let saved = settings::load(&p.home);
     let env = |k: &str| std::env::var(k).ok();
     let (next, overridden) = settings::effective(&saved, &env, &mac);
-    let state = state(p);
+    let state = match state(p) {
+        "stopping" => "stopped",
+        s => s,
+    };
     let info = running_info(p);
     let in_use = info.as_ref().and_then(|i| i.resources);
     let now = std::time::SystemTime::now()
@@ -607,9 +611,39 @@ pub fn vm_state() -> Result<&'static str, String> {
 
 fn shown_state(state: &'static str) -> &'static str {
     match state {
-        "starting" => "stopped",
+        "starting" | "stopping" => "stopped",
         state => state,
     }
+}
+
+/// Keeps an idle shutdown from starting while a status probe connects to the running VM.
+pub struct ProbeGuard(#[allow(dead_code)] std::fs::File);
+
+/// Acquire a shared probe lock if the managed VM is currently running and not shutting down.
+pub fn try_probe_running() -> Option<ProbeGuard> {
+    let p = paths().ok()?;
+    try_probe_running_in(&p)
+}
+
+fn try_probe_running_in(p: &Paths) -> Option<ProbeGuard> {
+    if state(p) != "running" {
+        return None;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&p.probe_lock)
+        .ok()?;
+    // SAFETY: shared flock on our own descriptor; released when ProbeGuard drops.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    if state(p) != "running" {
+        return None;
+    }
+    Some(ProbeGuard(lock))
 }
 
 /// `running` or `stopped`, from the host's state file and its lock: without connecting,
@@ -1142,7 +1176,42 @@ mod pid_tests {
         assert_eq!(shown_state("running"), "running");
         assert_eq!(shown_state("standby"), "standby");
         assert_eq!(shown_state("starting"), "stopped");
+        assert_eq!(shown_state("stopping"), "stopped");
         assert_eq!(shown_state("stopped"), "stopped");
+    }
+
+    #[test]
+    fn probe_guard_coordinates_with_idle_shutdown() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let p = super::super::host::paths_in(dir.path().to_path_buf());
+        std::fs::create_dir_all(&p.run)?;
+        let host_lock = std::fs::File::create(&p.lock)?;
+        // SAFETY: flock on our own descriptor.
+        assert_eq!(
+            unsafe { libc::flock(host_lock.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        std::fs::write(&p.state, "running")?;
+
+        // While a probe holds its shared lock, idle shutdown defers instead of racing.
+        let probe = try_probe_running_in(&p).ok_or("expected probe guard for running VM")?;
+        assert!(super::super::host::try_begin_idle_stop(&p).is_none());
+        assert_eq!(state(&p), "running");
+        drop(probe);
+
+        // Once idle shutdown begins, state is `stopping` and new probes do not connect.
+        let idle = super::super::host::try_begin_idle_stop(&p)
+            .ok_or("expected idle shutdown to acquire probe lock")?;
+        assert_eq!(state(&p), "stopping");
+        assert_eq!(shown_state(state(&p)), "stopped");
+        assert!(try_probe_running_in(&p).is_none());
+
+        // Transitioning to standby keeps probes from waking the VM.
+        super::super::host::write_whole(&p.state, "standby");
+        drop(idle);
+        assert_eq!(state(&p), "standby");
+        assert!(try_probe_running_in(&p).is_none());
+        Ok(())
     }
 
     #[test]

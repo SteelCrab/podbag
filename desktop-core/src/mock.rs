@@ -21,7 +21,7 @@ use crate::engine::{EngineStatus, engine_kind};
 use crate::events::{Event, Events};
 use crate::images::{self, ImportImage, LocationInfo, Search};
 use crate::kubernetes::{
-    LocalAction, LocalCluster, Provider, Resource, Runtime, Snapshot, route_url,
+    ClusterState, LocalAction, LocalCluster, Provider, Resource, Runtime, Snapshot, route_url,
 };
 use crate::lock;
 use crate::migration::{self, Listing, Request};
@@ -142,6 +142,8 @@ pub struct Options {
     pub sync_share: bool,
     /// Creation leaves an owned but incomplete local Kubernetes cluster.
     pub local_kube_incomplete: bool,
+    /// Override the live state reported by `local_kube_status` for an existing local cluster.
+    pub local_kube_state: Option<ClusterState>,
     /// Holds sandbox creation until a preview or test releases it.
     pub sandbox_create_gate: Gate,
     /// The cluster of this context refuses connections.
@@ -2108,7 +2110,12 @@ impl Api for Mock {
     fn refresh(&self, _asked: bool) {}
 
     fn local_kube_status(&self) -> Result<Option<LocalCluster>, String> {
-        Ok(self.st().local_cluster.clone())
+        let mut cluster = self.st().local_cluster.clone();
+        if let (Some(c), Some(override_state)) = (cluster.as_mut(), self.opts.local_kube_state) {
+            c.state = override_state;
+            c.ready = override_state == ClusterState::Ready;
+        }
+        Ok(cluster)
     }
 
     fn local_kube_change(&self, action: LocalAction) -> Result<Option<LocalCluster>, String> {
@@ -2142,6 +2149,11 @@ impl Api for Mock {
                     return Err("The Podbag pod runtime needs the Podbag VM on macOS, or a rootful Podbag engine with PODBAG_KUBERNETES_NATIVE=1 on Linux".into());
                 }
                 let ready = !self.opts.local_kube_incomplete;
+                let cluster_state = if ready {
+                    ClusterState::Ready
+                } else {
+                    ClusterState::Incomplete
+                };
                 state.local_cluster = Some(LocalCluster {
                     context: "kind-podbag-test".into(),
                     version,
@@ -2149,6 +2161,7 @@ impl Api for Mock {
                     provider,
                     runtime,
                     ready,
+                    state: cluster_state,
                 });
                 if !ready {
                     return Err("The local cluster did not reach readiness".into());
@@ -2165,6 +2178,7 @@ impl Api for Mock {
                 if matches!(action, LocalAction::Reset(_)) {
                     self.opts.calls.push(format!("local_kube_reset {context}"));
                     cluster.ready = true;
+                    cluster.state = ClusterState::Ready;
                 } else {
                     self.opts.calls.push(format!("local_kube_remove {context}"));
                     state.local_cluster = None;

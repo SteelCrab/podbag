@@ -1,6 +1,8 @@
 //! Manage the same local cluster as Desktop, independently of the browsing context.
 use super::dialog::{Error, Result, Screen};
-use podbag::dashboard::local_kubernetes::{self as local, LocalAction, LocalCluster, Runtime};
+use podbag::dashboard::local_kubernetes::{
+    self as local, ClusterState, LocalAction, LocalCluster, Runtime,
+};
 
 use ratatui::{crossterm::event, widgets::Paragraph};
 use std::{
@@ -113,8 +115,8 @@ pub fn local_page(ui: &mut Screen, direct: bool) -> Result<()> {
             }
             continue;
         }
-        let status = local::status();
-        let local_key = if matches!(status, Ok(None)) {
+        let saved = local::saved();
+        let local_key = if matches!(saved, Ok(None)) {
             "kube.installTitle"
         } else {
             "kube.manageLocal"
@@ -122,9 +124,9 @@ pub fn local_page(ui: &mut Screen, direct: bool) -> Result<()> {
         if !direct && ui.menu("nav.kubernetes", &[local_key, "kube.resources"])? == 1 {
             return super::resources::cluster(ui, false);
         }
-        let (action, progress) = match status? {
+        let (action, progress) = match saved? {
             None => (create_form(ui)?, "kube.localCreating"),
-            Some(cluster) => manage(ui, &cluster)?,
+            Some(cluster) => manage(ui, cluster)?,
         };
         ui.cluster.start(action, progress);
         self::progress(ui)?;
@@ -187,30 +189,69 @@ fn create_form(ui: &mut Screen) -> Result<LocalAction> {
     })
 }
 
-fn manage(ui: &mut Screen, cluster: &LocalCluster) -> Result<(LocalAction, &'static str)> {
-    let state = if cluster.ready {
-        "kube.localProvisioned"
-    } else {
-        "kube.localIncomplete"
-    };
-    let mut title = format!(
-        "{} · {} · {}: {}",
-        cluster.context,
-        ui.t(state),
-        ui.t("kube.localNodes"),
-        cluster.nodes
-    );
-    if cluster.runtime == Runtime::Podbag {
-        title = format!("{title} · {}: Podbag", ui.t("kube.localRuntime"));
+fn manage(ui: &mut Screen, mut cluster: LocalCluster) -> Result<(LocalAction, &'static str)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut checking = cluster.state != ClusterState::Incomplete;
+    if checking {
+        std::thread::spawn(move || {
+            let _ = tx.send(local::status());
+        });
     }
+    let checking_label = ui.t("engine.checking");
+    let ready_label = ui.t("kube.localProvisioned");
+    let incomplete_label = ui.t("kube.localIncomplete");
+    let stopped_label = ui.t("kube.localStopped");
+    let missing_label = ui.t("kube.localMissing");
+    let unreachable_label = ui.t("kube.unreachable");
+    let nodes_label = ui.t("kube.localNodes");
+    let runtime_label = ui.t("kube.localRuntime");
     let actions = ["action.inspect", "kube.localReset", "action.remove"];
     let rows = actions.map(|key| ui.t(key));
     let i = loop {
-        let selected = ui.pick(&title, &rows)?;
+        let selected = ui.pick_live_title(
+            || {
+                if checking && let Ok(result) = rx.try_recv() {
+                    checking = false;
+                    if let Ok(Some(live)) = result {
+                        cluster = live;
+                    }
+                }
+                let state = if checking {
+                    checking_label.as_str()
+                } else {
+                    match cluster.state {
+                        ClusterState::Ready => ready_label.as_str(),
+                        ClusterState::Incomplete => incomplete_label.as_str(),
+                        ClusterState::Stopped => stopped_label.as_str(),
+                        ClusterState::Missing => missing_label.as_str(),
+                        ClusterState::Unreachable => unreachable_label.as_str(),
+                    }
+                };
+                let mut title = format!(
+                    "{} · {} · {}: {}",
+                    cluster.context, state, nodes_label, cluster.nodes
+                );
+                if cluster.runtime == Runtime::Podbag {
+                    title = format!("{title} · {runtime_label}: Podbag");
+                }
+                title
+            },
+            |q| {
+                Ok(rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        let text = row.to_lowercase();
+                        q.split_whitespace().all(|word| text.contains(word))
+                    })
+                    .map(|(i, row)| (i, row.clone()))
+                    .collect())
+            },
+        )?;
         if selected != 0 {
             break selected;
         }
-        ui.json("kube.localTitle", cluster)?;
+        ui.json("kube.localTitle", &cluster)?;
     };
     let (action, confirm, progress) = if i == 1 {
         (

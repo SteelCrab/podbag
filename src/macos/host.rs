@@ -49,6 +49,8 @@ pub struct Paths {
     /// What the running VM started with, and its last counts (see
     /// [`super::settings::Running`]).
     pub running: PathBuf,
+    /// Shared by status probes while connected; taken exclusively by idle shutdown.
+    pub probe_lock: PathBuf,
 }
 
 pub(super) fn home() -> Result<PathBuf, String> {
@@ -78,6 +80,7 @@ pub(super) fn paths_in(home: PathBuf) -> Paths {
         state: run.join("state"),
         pid: run.join("host.pid"),
         running: run.join("vm.json"),
+        probe_lock: run.join("probe.lock"),
         run,
         home,
     }
@@ -336,6 +339,26 @@ pub fn remove_files(p: &Paths) {
     let _ = std::fs::remove_file(&p.running);
     let _ = std::fs::remove_file(&p.state);
     let _ = std::fs::remove_file(&p.pid);
+    let _ = std::fs::remove_file(&p.probe_lock);
+}
+
+/// Begin an idle stop only when no status probe is connected. Holds an exclusive
+/// lock on `probe_lock` and marks `state` as `stopping` so new probes do not connect
+/// and wake the next VM while this one shuts down.
+pub(super) fn try_begin_idle_stop(p: &Paths) -> Option<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&p.probe_lock)
+        .ok()?;
+    // SAFETY: flock on our own descriptor; released when the returned file drops.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    write_whole(&p.state, "stopping");
+    Some(lock)
 }
 
 /// Why the host's loop wakes before its second is up.
@@ -579,14 +602,17 @@ fn serve_vm(
     let idle = (resources.idle_seconds > 0).then(|| Duration::from_secs(resources.idle_seconds));
     let mut askers = Vec::new();
     let mut tick = (std::time::SystemTime::now(), Instant::now());
+    let mut idle_lock = None;
     let standby = loop {
         match woken.recv_timeout(Duration::from_secs(1)) {
             Ok(Wake::Asked(conn)) => {
                 askers.push(conn);
+                write_whole(&p.state, "stopping");
                 break false;
             }
             Ok(Wake::Signal(sig)) => {
                 note(&format!("signal {sig}"));
+                write_whole(&p.state, "stopping");
                 break false;
             }
             Err(_) => {}
@@ -611,15 +637,19 @@ fn serve_vm(
         tick = now;
         if !vm.running() {
             note("the VM stopped by itself; see the console log");
+            write_whole(&p.state, "stopping");
             state.stop();
             break true;
         }
         let (quiet, generation) = state.idle(started);
-        if idle.is_some_and(|idle| quiet >= idle)
-            && !busy(&vm)
-            && state.stop_if_unchanged(generation)
-        {
-            break true;
+        if idle.is_some_and(|idle| quiet >= idle) && !busy(&vm) {
+            if let Some(guard) = try_begin_idle_stop(p) {
+                if state.stop_if_unchanged(generation) {
+                    idle_lock = Some(guard);
+                    break true;
+                }
+                write_whole(&p.state, "running");
+            }
         }
     };
     // No connection is taken from here on: for a standby, new ones wait in the sockets'
@@ -661,6 +691,7 @@ fn serve_vm(
     // never seen with an older state (`vm stop` reads the pid, then the state).
     write_whole(&p.state, "standby");
     write_whole(&p.pid, &standby.id().to_string());
+    drop(idle_lock);
     // A stop that came while it started ends it too.
     if woken.try_recv().is_ok() {
         // SAFETY: a signal to our own child.
