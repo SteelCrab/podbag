@@ -115,6 +115,93 @@ pub fn in_netns<T: Send, E: From<std::io::Error> + Send>(
     in_netns_file(&namespace(pid)?, f)
 }
 
+/// A new network namespace with its loopback up, before any process of the container is in
+/// it: a child of this process that does nothing keeps it. It ends when this is dropped (or
+/// with this process), and the namespace stays while something else uses it.
+pub(crate) struct NewNetns {
+    pid: u32,
+}
+
+impl NewNetns {
+    /// The caller must be single-threaded, as with fork.
+    pub(crate) fn make() -> Result<NewNetns> {
+        let fail = |e: std::io::Error| {
+            Error::io(
+                "cannot make the container's network namespace",
+                &e,
+                "check the process limit",
+            )
+        };
+        let (mut made, tell) = std::io::pipe().map_err(fail)?;
+        let parent = std::process::id();
+        let pid = super::fork_as(None, super::Parent::Caller).map_err(fail)?;
+        if pid == 0 {
+            drop(made);
+            hold_new_netns(tell, parent);
+        }
+        let new = NewNetns { pid };
+        drop(tell);
+        let mut error = String::new();
+        std::io::Read::read_to_string(&mut made, &mut error).map_err(fail)?;
+        if error == NEW_NETNS_MADE {
+            return Ok(new);
+        }
+        let why = if error.is_empty() {
+            "its process ended".to_string()
+        } else {
+            error
+        };
+        Err(fail(std::io::Error::other(why)))
+    }
+
+    /// The process that keeps it.
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+impl Drop for NewNetns {
+    fn drop(&mut self) {
+        // SAFETY: a signal to our own child, which only `wait` below reaps.
+        unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+        let _ = super::wait(self.pid);
+    }
+}
+
+/// What the process of [`NewNetns`] says when all is well; anything else is an error.
+const NEW_NETNS_MADE: &str = "ok";
+
+/// The forked child of [`NewNetns::make`].
+fn hold_new_netns(mut tell: std::io::PipeWriter, parent: u32) -> ! {
+    // SAFETY: plain system calls without memory arguments, in the only thread of this child.
+    let made = unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+            || libc::getppid() as u32 != parent
+        {
+            libc::_exit(1);
+        }
+        if libc::unshare(libc::CLONE_NEWNET) == 0 {
+            super::init::loopback_up().map_err(|e| e.to_string())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    };
+    let said = match &made {
+        Ok(()) => NEW_NETNS_MADE,
+        Err(e) => e.as_str(),
+    };
+    let told = std::io::Write::write_all(&mut tell, said.as_bytes());
+    drop(tell);
+    if made.is_err() || told.is_err() {
+        // SAFETY: ending the child without running the parent's exit handlers.
+        unsafe { libc::_exit(1) };
+    }
+    loop {
+        // SAFETY: no arguments. It returns only after a signal handler ran.
+        unsafe { libc::pause() };
+    }
+}
+
 pub(crate) fn namespace(pid: u32) -> std::io::Result<File> {
     File::open(format!("/proc/{pid}/ns/net"))
 }
@@ -198,6 +285,7 @@ pub(crate) fn connect_peer(
             let link = socket
                 .link_index(&inside)?
                 .ok_or_else(|| std::io::Error::other(format!("{inside} is missing")))?;
+            socket.request(route::set_mac(link, mac_of(addresses.ipv4)))?;
             socket.request(route::add_address(link, addresses.ipv4.octets(), prefix))?;
             if let (Some(address), Some(subnet)) = (addresses.ipv6, net.ipv6) {
                 socket.request(route::add_address6(link, address, subnet.prefix))?;
@@ -223,6 +311,15 @@ pub(crate) fn connect_peer(
         return Err(error);
     }
     Ok(())
+}
+
+/// The hardware address that goes with a container's address. The host and the other
+/// containers of the network remember it for the address: with another one after a restart
+/// or a restore, the container would get no answer from them, or give none, for seconds.
+fn mac_of(address: Ipv4Addr) -> [u8; 6] {
+    let [a, b, c, d] = address.octets();
+    // `02`: chosen by the administrator of the link, not by a maker of hardware.
+    [0x02, 0x42, a, b, c, d]
 }
 
 pub(crate) fn delete_veth(socket: &mut Socket, index: u32) -> std::io::Result<()> {
@@ -257,5 +354,37 @@ pub fn remove_bridge(net: &Network) -> Result<()> {
     match f.request_raw(&bytes, last) {
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
         r => r.map(drop).map_err(|e| fail("delete the NAT chain", e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hardware_address_goes_with_the_address() {
+        let mac = mac_of(Ipv4Addr::new(10, 78, 0, 9));
+        assert_eq!(mac, [0x02, 0x42, 10, 78, 0, 9]);
+        // One machine's address, not a group's, and not of a maker of hardware.
+        assert_eq!(mac[0] & 0b11, 0b10);
+    }
+
+    #[test]
+    #[ignore = "needs root to make a network namespace: dev/vm.sh test-root"]
+    fn a_new_network_namespace_goes_with_its_owner_as_root() {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |file: &File| file.metadata().unwrap().ino();
+        let made = NewNetns::make().unwrap();
+        let pid = made.pid();
+        let ns = namespace(pid).unwrap();
+        assert_ne!(inode(&ns), inode(&File::open("/proc/self/ns/net").unwrap()));
+        // Its loopback works.
+        in_netns_file(&ns, || -> std::io::Result<()> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            std::net::TcpStream::connect(listener.local_addr()?).map(drop)
+        })
+        .unwrap();
+        drop(made);
+        assert!(namespace(pid).is_err(), "its process is still there");
     }
 }

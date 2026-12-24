@@ -15,6 +15,10 @@ pub mod stats;
 pub mod top;
 pub mod update;
 
+/// How long a failed restore may take to put the container's old files back.
+#[cfg(target_os = "linux")]
+const UNDO_LIMIT: Duration = Duration::from_secs(30);
+
 /// Settings for [`ContainerHandle::exec`]. Unset values come from the container.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecOptions {
@@ -740,6 +744,121 @@ impl ContainerHandle {
         }
     }
 
+    /// Let the stopped container go on from its last checkpoint (`podbag restore`): the same
+    /// container with the processes, the memory, the addresses and the files of the
+    /// checkpoint. What it wrote after that is lost; its volumes stay as they are. A failed
+    /// restore changes nothing. The checkpoint stays, but the next start runs the
+    /// container's command.
+    pub fn restore(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use crate::checkpoint;
+            use crate::helper::Io;
+            let dirs = paths::dirs()?;
+            self.refuse_restore(&dirs)?;
+            // Held until it runs: a `stop` that comes now waits, and then stops it.
+            let _lock = checkpoint::lock(&dirs, &self.id)?;
+            // Another restore may have been first.
+            self.refuse_restore(&dirs)?;
+            let stopped = crate::restart::stopped_by_user(&dirs, &self.id);
+            let restarts = crate::restart::record(&dirs, &self.id);
+            crate::restart::user_started(&dirs, &self.id);
+            let started = crate::container::start_shim(
+                &dirs,
+                &self.id,
+                Io::Null,
+                Io::Null,
+                Io::Null,
+                crate::helper::ShimMode::Restored,
+            );
+            match started {
+                Ok(mut helper) => {
+                    helper.release_detached();
+                    checkpoint::in_place::clean(&dirs, &self.id);
+                    Ok(())
+                }
+                Err(e) => {
+                    // The shim told why, and then puts the old files back. An error here
+                    // means that something else has started the container.
+                    if state::wait_for_previous_shim(&dirs, &self.id, UNDO_LIMIT).is_ok()
+                        && let Err(left) = self.as_before_restore(&dirs, stopped, &restarts)
+                    {
+                        eprintln!("podbag: {left}");
+                    }
+                    Err(e)
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(Error::unsupported_os())
+        }
+    }
+
+    /// After a failed restore: the marks that it took away, and the files if its shim was
+    /// killed before it put them back.
+    #[cfg(target_os = "linux")]
+    fn as_before_restore(
+        &self,
+        dirs: &Dirs,
+        stopped: bool,
+        restarts: &crate::restart::Record,
+    ) -> Result<()> {
+        if stopped {
+            crate::restart::mark_stopped(dirs, &self.id);
+        }
+        if *restarts != Default::default() {
+            crate::restart::write_record(dirs, &self.id, restarts)?;
+        }
+        match state::try_shim_lock(dirs, &self.id)? {
+            Some(_lock) => {
+                let spec = state::read_config(dirs, &self.id)?;
+                crate::checkpoint::in_place::recover(dirs, &spec)
+            }
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refuse_restore(&self, dirs: &Dirs) -> Result<()> {
+        let info = self.info()?;
+        let refuse = |kind, why: &str, next: String| {
+            Err(Error::new(
+                kind,
+                format!("cannot restore container {}", info.name),
+                why,
+                next,
+            ))
+        };
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return refuse(
+                ErrorKind::Unsupported,
+                "podbag restores containers only as root, and this is a rootless container",
+                "use containers of root (`sudo podbag run`) for a checkpoint and a restore".into(),
+            );
+        }
+        if info.state.status == Status::Running {
+            return refuse(
+                ErrorKind::Conflict,
+                if info.state.paused {
+                    "it is paused"
+                } else {
+                    "it is running"
+                },
+                format!("stop it first: `podbag stop {}`", info.name),
+            );
+        }
+        if !crate::checkpoint::archive_path(dirs, &self.id).exists() {
+            return refuse(
+                ErrorKind::NotFound,
+                "it has no checkpoint",
+                format!("save one while it runs: `podbag checkpoint {}`", info.name),
+            );
+        }
+        Ok(())
+    }
+
     /// Checkpoint the running container with CRIU into the archive that `request` names;
     /// the container keeps running.
     #[cfg(target_os = "linux")]
@@ -1041,6 +1160,9 @@ impl ContainerHandle {
             let _ = self.wait();
             may_vanish = true;
         }
+        // A save that still writes the archive of the ended container, or a restore. That one
+        // takes longer than a start: `quiet` would not wait for its end.
+        let _saved = crate::checkpoint::wait_for_save(&dirs, &self.id)?;
         // Held while the record goes: a start (a restarter's too) cannot begin meanwhile.
         #[cfg(target_os = "linux")]
         let _quiet = self.quiet(&dirs, force)?;
@@ -1072,8 +1194,10 @@ impl ContainerHandle {
         }
         #[cfg(target_os = "linux")]
         crate::swarm::peer::detach(&dirs, &self.id, None)?;
-        // A save that still writes the archive of the ended container.
-        let _saved = crate::checkpoint::wait_for_save(&dirs, &self.id)?;
+        #[cfg(target_os = "linux")]
+        if let Ok(spec) = state::read_config(&dirs, &self.id) {
+            crate::checkpoint::in_place::end_leftovers(&dirs, &spec);
+        }
         if state::remove_container_files(&dirs, &self.id).is_ok() {
             return Ok(());
         }

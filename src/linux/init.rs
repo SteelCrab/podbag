@@ -234,7 +234,7 @@ fn mount_console(terminal: i32) -> Result<()> {
 }
 
 /// Bring up `lo` in this process's own network namespace (it holds CAP_NET_ADMIN there).
-fn loopback_up() -> Result<()> {
+pub(super) fn loopback_up() -> Result<()> {
     let up = || -> std::io::Result<()> {
         let mut s = crate::netlink::Socket::route()?;
         if let Some(lo) = s.link_index("lo")? {

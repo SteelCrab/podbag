@@ -9,6 +9,7 @@
 use super::control::{self, Request, Response};
 use super::logbook::{LogWriter, Stream};
 use super::watchers::{MAX_WATCHERS, Watchers};
+use crate::checkpoint::in_place;
 use crate::helper::{StatusChannel, StatusMessage};
 use crate::paths::Dirs;
 use crate::spec::ContainerSpec;
@@ -622,6 +623,18 @@ pub(super) fn run(
     } else {
         linux::Parent::Caller
     };
+    // Before a restore: its processes go on at once, and a taken port must stop them first.
+    let mut restored_ports = match &run_spec.restore {
+        Some(_) => match super::proxy::open(&spec.publish) {
+            Ok(ports) => Some(ports),
+            Err(e) => {
+                undo(group);
+                driver_mounts.release();
+                return failed(status, e);
+            }
+        },
+        None => None,
+    };
     // Where an OCI runtime put the container's cgroup.
     let mut oci_cgroup = None;
     let spawned = match (&spec.oci, &run_spec.restore) {
@@ -633,14 +646,19 @@ pub(super) fn run(
                 }
                 Ok((linux::Spawned { pid: started.pid }, None))
             }),
-        // A container made from a checkpoint: CRIU restores its processes in place of the
-        // command (CRI containers have no bridge to attach). The restore checks its target
-        // again (an OCI runtime, a user namespace, propagation), as a spec written by hand
-        // skips the CRI server's checks.
-        (_, Some(from)) => {
-            crate::checkpoint::restore::start(&run_spec, from, io.stdio.fds, group.as_ref(), parent)
-                .map(|r| (linux::Spawned { pid: r.pid }, r.terminal))
-        }
+        // A container from a checkpoint: CRIU restores its processes in place of the
+        // command. The restore checks its target again (an OCI runtime, a user namespace,
+        // propagation), as a spec written by hand skips the CRI server's checks.
+        (_, Some(from)) => crate::checkpoint::restore::start(
+            &run_spec,
+            from,
+            io.stdio.fds,
+            group.as_ref(),
+            parent,
+            &mut attach,
+        )
+        .map(|r| (linux::Spawned { pid: r.pid }, r.terminal))
+        .map_err(|e| in_place::explained(dirs, spec, e)),
         (None, None) => linux::spawn_with_gpu(
             &run_spec,
             io.stdio,
@@ -670,7 +688,7 @@ pub(super) fn run(
         }
         None => io.receive_terminal(),
     };
-    if let Err(e) = terminal {
+    if let Err(e) = terminal.and_then(|()| in_place::commit(dirs, spec)) {
         // SAFETY: killing our own child, which runs but has no terminal to talk on.
         unsafe { libc::kill(child.pid as libc::pid_t, libc::SIGKILL) };
         let _ = linux::wait(child.pid);
@@ -695,20 +713,22 @@ pub(super) fn run(
         Ok(addresses.first().map(|(_, ip)| (ip.ipv4, session)))
     };
     // Published ports: bound now, so a taken port fails the start.
-    let (published, relay_target) = match relay_target
-        .and_then(|target| super::proxy::open(&spec.publish).map(|ports| (ports, target)))
-    {
-        Ok(p) => p,
-        Err(e) => {
-            // SAFETY: killing our own child; nothing is published for it.
-            unsafe { libc::kill(child.pid as libc::pid_t, libc::SIGKILL) };
-            let _ = linux::wait(child.pid);
-            drop(resolver);
-            undo(group);
-            driver_mounts.release();
-            return failed(status, e);
-        }
-    };
+    let (published, relay_target) =
+        match relay_target.and_then(|target| match restored_ports.take() {
+            Some(ports) => Ok((ports, target)),
+            None => super::proxy::open(&spec.publish).map(|ports| (ports, target)),
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                // SAFETY: killing our own child; nothing is published for it.
+                unsafe { libc::kill(child.pid as libc::pid_t, libc::SIGKILL) };
+                let _ = linux::wait(child.pid);
+                drop(resolver);
+                undo(group);
+                driver_mounts.release();
+                return failed(status, e);
+            }
+        };
     // SAFETY: pidfd_open on our own child; the result is a new descriptor or -1.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.pid as libc::pid_t, 0) };
     // SAFETY: a fresh descriptor that nothing else owns.

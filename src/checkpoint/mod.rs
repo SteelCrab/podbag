@@ -1,6 +1,6 @@
 //! Container checkpoints with CRIU, for `podbag checkpoint` and `podbag cri`: the CRIU RPC
 //! messages, the archive in CRI-O's layout, the dump of a running container and its restore
-//! into a new one.
+//! into a new one, or into itself.
 
 use crate::paths::Dirs;
 use crate::{Error, Result};
@@ -13,6 +13,8 @@ pub mod check;
 pub mod criu;
 #[cfg(target_os = "linux")]
 pub mod dump;
+#[cfg(target_os = "linux")]
+pub(crate) mod in_place;
 pub mod mounts;
 pub mod restore;
 #[allow(missing_docs)]

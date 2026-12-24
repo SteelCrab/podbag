@@ -8,6 +8,7 @@ pub const RTM_GETLINK: u16 = 18;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
 pub const RTM_NEWROUTE: u16 = 24;
+pub const IFLA_ADDRESS: u16 = 1;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MASTER: u16 = 10;
 pub const IFLA_LINKINFO: u16 = 18;
@@ -75,6 +76,17 @@ pub fn set_up(index: u32) -> Message {
         NLM_F_REQUEST | NLM_F_ACK,
         &ifinfomsg(index, IFF_UP, IFF_UP),
     )
+}
+
+/// Give a link that is down the hardware address `mac`.
+pub fn set_mac(index: u32, mac: [u8; 6]) -> Message {
+    let mut m = Message::new(
+        RTM_NEWLINK,
+        NLM_F_REQUEST | NLM_F_ACK,
+        &ifinfomsg(index, 0, 0),
+    );
+    m.attr(IFLA_ADDRESS, &mac);
+    m
 }
 
 /// Attach a link to a bridge.
@@ -204,6 +216,10 @@ mod tests {
         assert_eq!(u16_at(&b, 6), NLM_F_REQUEST | NLM_F_ACK);
         assert_eq!(u32_at(&b, 20), 5, "ifi_index");
         assert_eq!((u32_at(&b, 24), u32_at(&b, 28)), (IFF_UP, IFF_UP));
+        let a = set_mac(5, [2, 0x42, 10, 0, 0, 9]).finish(1);
+        assert_eq!(u32_at(&a, 20), 5);
+        assert_eq!((u16_at(&a, 32), u16_at(&a, 34)), (10, IFLA_ADDRESS));
+        assert_eq!(&a[36..42], &[2, 0x42, 10, 0, 0, 9]);
         let m = set_master(5, 2).finish(1);
         assert_eq!(u32_at(&m, 20), 5);
         assert_eq!(

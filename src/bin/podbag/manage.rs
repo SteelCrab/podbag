@@ -1,4 +1,4 @@
-//! `stats`, `top`, `checkpoint`, `pause`, `unpause`, `rename`, `update`.
+//! `stats`, `top`, `checkpoint`, `restore`, `pause`, `unpause`, `rename`, `update`.
 
 use crate::args::{CheckpointArgs, CheckpointCmd, UpdateArgs};
 use crate::image::report;
@@ -35,6 +35,16 @@ pub fn checkpoint(a: &CheckpointArgs) -> i32 {
         (None, None) => unreachable!("clap asks for a container"),
     };
     match ContainerHandle::get(container).and_then(|h| h.save_checkpoint(a.timeout)) {
+        Ok(()) => {
+            println!("{container}");
+            0
+        }
+        Err(e) => report(&e),
+    }
+}
+
+pub fn restore(container: &str) -> i32 {
+    match ContainerHandle::get(container).and_then(|h| h.restore()) {
         Ok(()) => {
             println!("{container}");
             0
