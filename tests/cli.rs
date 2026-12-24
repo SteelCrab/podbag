@@ -94,6 +94,47 @@ fn images_reports_output_failures_but_allows_closed_pipes() -> std::io::Result<(
 }
 
 #[test]
+fn image_history_json_is_advertised_and_unknown_formats_are_refused() {
+    let help = Command::new(BIN)
+        .args(["image", "history", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--format <FORMAT>"), "{text}");
+    assert!(text.contains("json"), "{text}");
+
+    let out = Command::new(BIN)
+        .args(["image", "history", "--format", "yaml", "nginx"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("possible values: table, json"), "{err}");
+    assert!(out.stdout.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn image_history_json_reports_a_missing_image_without_printing_anything() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let out = Command::new(BIN)
+        .args(["image", "history", "--format", "json", "no-such-image"])
+        .env("PODBAG_DATA_DIR", tmp.path().join("data"))
+        .env("PODBAG_RUNTIME_DIR", tmp.path().join("run"))
+        .env("PODBAG_CONFIG_DIR", tmp.path().join("config"))
+        .output()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.starts_with("podbag: "), "{err}");
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+#[test]
 fn version_prints_package_version() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
     assert!(out.status.success());
