@@ -121,15 +121,48 @@ fn saved(folder: &Path) -> Vec<String> {
         .collect()
 }
 
-/// What names one archive: a new one has another inode and time.
+/// What a complete save leaves there.
+const SAVED: [&str; 3] = ["checkpoint.json", "checkpoint.lock", "checkpoint.tar"];
+
+/// What names one checkpoint: its record, and its archive (a new one has another inode and
+/// time).
 fn identity(folder: &Path) -> String {
     let archive = folder.join("checkpoint.tar");
-    ok(&sudo(&[
+    let stat = ok(&sudo(&[
         "stat",
         "-c",
         "%i %s %y %a %U",
         archive.to_str().unwrap(),
-    ]))
+    ]));
+    format!("{} {stat}", record(folder))
+}
+
+fn record(folder: &Path) -> Value {
+    let file = folder.join("checkpoint.json");
+    serde_json::from_str(&ok(&sudo(&["cat", file.to_str().unwrap()]))).unwrap()
+}
+
+/// The rows of `podbag checkpoint ls`, cut into their cells.
+fn listed(sb: &Sandbox) -> Vec<Vec<String>> {
+    let table = ok(&podbag(sb, &["checkpoint", "ls"]));
+    let cells = |line: &str| -> Vec<String> {
+        let cells = line.split("   ").map(str::trim).filter(|c| !c.is_empty());
+        cells.map(String::from).collect()
+    };
+    let mut lines = table.lines().map(cells);
+    assert_eq!(
+        lines.next().unwrap(),
+        ["CONTAINER", "IMAGE", "SAVED", "SIZE", "CRIU", "KERNEL"]
+    );
+    lines.collect()
+}
+
+/// The count and the size of the checkpoints in `podbag system df`.
+fn disk_use(sb: &Sandbox) -> (String, String) {
+    let table = ok(&podbag(sb, &["system", "df"]));
+    let row = table.lines().find(|l| l.starts_with("Checkpoints"));
+    let cells: Vec<&str> = row.unwrap().split_whitespace().collect();
+    (cells[1].to_string(), cells[2].to_string())
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -230,14 +263,14 @@ fn a_running_container_is_saved_and_goes_on() {
     assert_eq!(ok(&podbag(&sb, &["checkpoint", "web"])), "web");
     counts_on(&sb, "web");
     is_running(&sb, "web");
-    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+    assert_eq!(saved(&folder), SAVED);
     let first = identity(&folder);
     assert!(first.ends_with(" 600 root"), "{first}");
     let id = folder.file_name().unwrap().to_str().unwrap()[..12].to_string();
     assert_eq!(ok(&podbag(&sb, &["checkpoint", &id])), id);
     counts_on(&sb, "web");
     assert_ne!(identity(&folder), first);
-    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+    assert_eq!(saved(&folder), SAVED);
 
     let names = names(&folder);
     for name in [
@@ -881,7 +914,12 @@ fn a_failed_save_keeps_the_old_one() {
     assert_eq!(identity(&folder), before);
     assert_eq!(
         saved(&folder),
-        ["checkpoint.lock", "checkpoint.log", "checkpoint.tar"]
+        [
+            "checkpoint.json",
+            "checkpoint.lock",
+            "checkpoint.log",
+            "checkpoint.tar"
+        ]
     );
 
     // No CRIU there.
@@ -907,7 +945,169 @@ fn a_failed_save_keeps_the_old_one() {
     ok(&podbag(&sb, &["checkpoint", "c"]));
     counts_on(&sb, "c");
     assert_ne!(identity(&folder), before);
-    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+    assert_eq!(saved(&folder), SAVED);
+}
+
+#[test]
+fn checkpoints_are_listed_and_removed() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    assert!(listed(&sb).is_empty());
+    assert_eq!(disk_use(&sb), ("0".to_string(), "0B".to_string()));
+    // A container can have the name of a command.
+    for c in ["ls", "web"] {
+        start(&sb, c, &["--network", "none"], COUNT);
+        wait_until("no output", || count(&sb, c) > 2);
+        assert_eq!(ok(&podbag(&sb, &["checkpoint", "--", c])), c);
+    }
+
+    // The two saves can have the same second: then the names decide.
+    let rows = listed(&sb);
+    let criu = ok(&Command::new("criu").arg("--version").output().unwrap());
+    let criu = criu.lines().next().unwrap().trim_start_matches("Version: ");
+    let kernel = ok(&Command::new("uname").arg("-r").output().unwrap());
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row.len(), 6, "{row:?}");
+        assert!(row[1].ends_with(IMAGE), "{row:?}");
+        assert!(row[2].ends_with(" ago"), "{row:?}");
+        assert_eq!(row[4], criu);
+        assert_eq!(row[5], kernel);
+    }
+    let names = ok(&podbag(&sb, &["checkpoint", "ls", "-q"]));
+    let names: Vec<&str> = names.lines().collect();
+    assert_eq!(names, [&rows[0][0], &rows[1][0]]);
+    assert!(names.contains(&"ls") && names.contains(&"web"));
+    assert_eq!(disk_use(&sb).0, "2");
+
+    // The new name, and nothing of a container that is gone.
+    ok(&podbag(&sb, &["rename", "web", "front"]));
+    ok(&podbag(&sb, &["rm", "-f", "ls"]));
+    let rows = listed(&sb);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][0], "front");
+    assert_eq!(disk_use(&sb), ("1".to_string(), rows[0][3].clone()));
+
+    // While it runs, the checkpoint is a copy.
+    let refused = |args: &[&str], why: &str| {
+        let out = podbag(&sb, args);
+        assert_eq!(out.status.code(), Some(125), "{args:?}");
+        let said = stderr(&out);
+        assert!(said.contains(why), "{said}");
+    };
+    let remove = ["checkpoint", "rm", "front"];
+    let folder = folder(&sb, "front");
+    assert_eq!(ok(&podbag(&sb, &remove)), "front");
+    assert_eq!(saved(&folder), ["checkpoint.lock"]);
+    assert!(listed(&sb).is_empty());
+    counts_on(&sb, "front");
+    refused(&remove, "it has no checkpoint");
+
+    // Once it has ended, the checkpoint is all that is left of its memory.
+    ok(&podbag(&sb, &["checkpoint", "front"]));
+    let before = identity(&folder);
+    ok(&podbag(&sb, &["stop", "-t", "0", "front"]));
+    refused(&remove, "the only copy of its memory");
+    assert_eq!(identity(&folder), before);
+    // After one that fails, the next one still goes.
+    refused(&["checkpoint", "rm", "-f", "nobody", "front"], "nobody");
+    assert!(listed(&sb).is_empty());
+    refused(&["checkpoint", "rm", "-f", "front"], "it has no checkpoint");
+}
+
+/// The files of a save that was killed can be as big as the container's memory, and no list
+/// shows them.
+#[test]
+fn a_removal_takes_what_a_killed_save_left() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    start(&sb, "c", &["--network", "none"], COUNT);
+    wait_until("no output", || count(&sb, "c") > 2);
+    let folder = folder(&sb, "c");
+    let refused = |why: &str| {
+        let out = podbag(&sb, &["checkpoint", "rm", "c"]);
+        assert_eq!(out.status.code(), Some(125));
+        let said = stderr(&out);
+        assert!(said.contains(why), "{said}");
+    };
+    refused("it has no checkpoint");
+    assert!(saved(&folder).is_empty());
+
+    // The first save, killed with the command that watches it.
+    let (criu, hold) = held_criu(&sb);
+    std::fs::write(&hold, "").unwrap();
+    let mut save = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
+    let helper = freezer_of(&sb, "c");
+    ok(&sudo(&["kill", "-KILL", &parent_of(&helper), &helper]));
+    assert!(!save.wait().unwrap().success());
+    std::fs::remove_file(&hold).unwrap();
+    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.work"]);
+    assert!(listed(&sb).is_empty());
+    assert_eq!(ok(&podbag(&sb, &["checkpoint", "rm", "c"])), "c");
+    assert_eq!(saved(&folder), ["checkpoint.lock"]);
+    counts_on(&sb, "c");
+    refused("it has no checkpoint");
+
+    // The host went down in a later save: the files go, and the only copy of the memory stays.
+    ok(&podbag(&sb, &["checkpoint", "c"]));
+    let before = identity(&folder);
+    ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+    let script = "mkdir checkpoint.work && echo x > checkpoint.work/pages-1.img \
+                  && echo x > checkpoint.tar.part";
+    let script = format!("cd '{}' && {script}", folder.display());
+    ok(&sudo(&["sh", "-ec", &script]));
+    refused("the only copy of its memory");
+    assert_eq!(saved(&folder), SAVED);
+    assert_eq!(identity(&folder), before);
+}
+
+/// The archive and its record are two files: a save can end between them.
+#[test]
+fn a_checkpoint_is_listed_whatever_became_of_its_record() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    start(&sb, "c", &["--network", "none"], COUNT);
+    wait_until("no output", || count(&sb, "c") > 2);
+    ok(&podbag(&sb, &["checkpoint", "c"]));
+    let folder = folder(&sb, "c");
+    let old = record(&folder);
+    let shell = |script: &str| {
+        let script = format!("cd '{}' && {script}", folder.display());
+        ok(&sudo(&["sh", "-ec", &script]));
+    };
+
+    // The host went down when the new archive was in its place, and its record was not. (The
+    // record is about the CRIU of the save: a second one, which can hang, does not start.)
+    shell("cp checkpoint.json old");
+    let ran = sb.tmp.path().join("ran");
+    let once = criu_after(&sb, "once", &format!("mkdir '{}' || exit 1", ran.display()));
+    ok(&checkpoint_with(&sb, &once, &["c"]).output().unwrap());
+    let new = record(&folder);
+    assert_ne!(new["archive"], old["archive"]);
+    let known = listed(&sb).remove(0);
+    shell("mv checkpoint.json checkpoint.json.part && mv old checkpoint.json");
+    assert_eq!(listed(&sb)[0][3..], known[3..]);
+    // A save that fails after that leaves the pair.
+    let broken = criu_after(&sb, "broken", "exit 1");
+    let out = checkpoint_with(&sb, &broken, &["c"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    assert_eq!(record(&folder), new);
+
+    // No record: the archive is listed with what is known.
+    shell("rm checkpoint.json");
+    let bare = listed(&sb).remove(0);
+    assert_eq!(bare[..2], known[..2]);
+    assert_eq!(bare[3], known[3]);
+    assert_eq!(bare[4..], ["-", "-"]);
+    ok(&podbag(&sb, &["checkpoint", "c"]));
+    assert_eq!(listed(&sb)[0][4..], known[4..]);
+    assert!(saved(&folder).contains(&"checkpoint.json".to_string()));
 }
 
 /// The helper of a save that has started.
@@ -986,7 +1186,7 @@ fn a_stopped_save_leaves_the_container_running() {
     ok(&podbag(&sb, &["checkpoint", "c"]));
     counts_on(&sb, "c");
     is_running(&sb, "c");
-    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+    assert_eq!(saved(&folder), SAVED);
 }
 
 /// A save that was killed, with the command that watches it, leaves the container frozen:
@@ -1171,7 +1371,7 @@ fn a_container_that_ends_during_its_save() {
     let said = stderr(&out);
     assert!(said.contains("it ended while it was saved"), "{said}");
     assert_eq!(identity(&folder), before);
-    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+    assert_eq!(saved(&folder), SAVED);
 }
 
 #[test]
@@ -1222,7 +1422,29 @@ fn one_save_at_a_time() {
     assert_eq!(count(&sb, "c"), at, "the save took the pause away");
     ok(&podbag(&sb, &["unpause", "c"]));
     counts_on(&sb, "c");
-    assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+    assert_eq!(saved(&folder), SAVED);
+
+    // The last one is listed meanwhile, and a removal takes the new one with it.
+    std::fs::write(&hold, "").unwrap();
+    let next = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
+    helper_of(&folder);
+    assert_eq!(listed(&sb).len(), 1);
+    let mut remove = sb
+        .podbag()
+        .args(["checkpoint", "rm", "c"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        remove.try_wait().unwrap().is_none(),
+        "the removal did not wait"
+    );
+    std::fs::remove_file(&hold).unwrap();
+    assert_eq!(ok(&next.wait_with_output().unwrap()), "c");
+    assert!(remove.wait().unwrap().success());
+    assert_eq!(saved(&folder), ["checkpoint.lock"]);
+    counts_on(&sb, "c");
 
     // `rm -f` ends the container and the save: nothing of either is left.
     std::fs::write(&hold, "").unwrap();

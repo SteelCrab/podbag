@@ -60,6 +60,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [Check the system](#check-the-system)
   - [What a checkpoint holds](#what-a-checkpoint-holds)
   - [What cannot be saved](#what-cannot-be-saved)
+  - [List and remove checkpoints](#list-and-remove-checkpoints)
 - [Networks](#networks)
   - [Options](#options-1)
   - [Names and addresses](#names-and-addresses)
@@ -151,6 +152,7 @@ podbag top web                               # the container's processes
 podbag pause web && podbag unpause web       # freeze and continue
 sudo podbag checkpoint web                   # save the running container with its memory
 sudo podbag checkpoint check                 # can this system save containers? (exit code 1 if not)
+sudo podbag checkpoint ls                    # the checkpoints and their sizes
 podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
@@ -517,7 +519,8 @@ podbag system decompress myapp:1      # decompress now: the next container start
 - Images that are not compressed start as fast as with the feature off (alpine: the
   same time within 1 ms).
 - `podbag system df` has a `Compressed` row: the count of compressed files, and
-  `<compressed size> (<size before>)`.
+  `<compressed size> (<size before>)`. Its `Checkpoints` row is for the
+  [checkpoints of containers](#list-and-remove-checkpoints).
 - All sizes (`store_limit`, `system df`, freed bytes of a prune) are bytes on disk, so a
   compressed image counts less.
 - `save`, `push` and `podbag system verify` work on compressed images. They read the
@@ -1091,6 +1094,30 @@ CRIU also cannot save some states. The container runs on, and a later try can wo
   it first.
 
 Other `podbag exec` sessions stop during the save, like the container, and go on after it.
+
+### List and remove checkpoints
+
+```sh
+sudo podbag checkpoint ls                    # newest first; -q prints only the names
+sudo podbag checkpoint rm web                # remove the checkpoint, not the container
+sudo podbag system df                        # the row Checkpoints: how many, and their size
+```
+
+- `podbag checkpoint ls` shows the container, its image, when it was saved, the size, and
+  the versions of CRIU and the kernel that saved it.
+- A size is the space that the checkpoint takes on the disk. The memory in it is not
+  compressed, so a few checkpoints can fill a disk.
+- `podbag checkpoint rm CONTAINER...` removes checkpoints. It refuses when the container is
+  not running: the checkpoint is then the only copy of its memory. `-f` removes it anyway.
+- While a container is saved, `ls` shows its last checkpoint, and `rm` waits for the save
+  and removes the new one.
+- A save that was killed, or that ended with the host, can leave files that are as big as
+  the memory of the container. `ls` and `system df` do not show them. The next save removes
+  them, and so does `podbag checkpoint rm`, also when it refuses to remove a checkpoint.
+- The list comes from a small file beside each checkpoint, `checkpoint.json`. A checkpoint
+  without it is good, and shows `-` for both versions.
+- For a container that is named `ls`, `rm` or `help`, put `--` before the name:
+  `podbag checkpoint -- ls`.
 
 ## Networks
 

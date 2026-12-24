@@ -1,7 +1,9 @@
 //! `stats`, `top`, `checkpoint`, `pause`, `unpause`, `rename`, `update`.
 
 use crate::args::{CheckpointArgs, CheckpointCmd, UpdateArgs};
+use crate::container::{human_duration, print_table, short_image};
 use crate::image::report;
+use podbag::image::human_size;
 use podbag::stats::{Row, Sample, table};
 use podbag::update::Update;
 use podbag::{ContainerHandle, Error, ErrorKind};
@@ -27,20 +29,59 @@ fn each(targets: &[String], f: impl Fn(&ContainerHandle) -> podbag::Result<()>) 
 }
 
 pub fn checkpoint(a: &CheckpointArgs) -> i32 {
-    let container = match (&a.cmd, &a.container) {
+    match (&a.cmd, &a.container) {
         (Some(CheckpointCmd::Check { container }), _) => {
-            return crate::check::checkpoint(container.as_deref());
+            crate::check::checkpoint(container.as_deref())
         }
-        (None, Some(container)) => container,
-        (None, None) => unreachable!("clap asks for a container"),
-    };
-    match ContainerHandle::get(container).and_then(|h| h.save_checkpoint(a.timeout)) {
+        (Some(CheckpointCmd::Ls { quiet }), _) => list_checkpoints(*quiet),
+        (Some(CheckpointCmd::Rm { force, containers }), _) => {
+            each(containers, |h| h.remove_checkpoint(*force))
+        }
+        (None, Some(container)) => save_checkpoint(container, a.timeout),
+        (None, None) => unreachable!("clap asks for a container or a command"),
+    }
+}
+
+fn save_checkpoint(container: &str, timeout: u32) -> i32 {
+    match ContainerHandle::get(container).and_then(|h| h.save_checkpoint(timeout)) {
         Ok(()) => {
             println!("{container}");
             0
         }
         Err(e) => report(&e),
     }
+}
+
+fn list_checkpoints(quiet: bool) -> i32 {
+    let list = match podbag::paths::dirs().and_then(|dirs| podbag::checkpoint::record::list(&dirs))
+    {
+        Ok(list) => list,
+        Err(e) => return report(&e),
+    };
+    if quiet {
+        list.iter().for_each(|c| println!("{}", c.container));
+        return 0;
+    }
+    let now = podbag::state::now();
+    let unknown = || "-".to_string();
+    let rows: Vec<[String; 6]> = list
+        .into_iter()
+        .map(|c| {
+            [
+                c.container,
+                short_image(&c.image),
+                format!("{} ago", human_duration(now.saturating_sub(c.saved))),
+                human_size(c.size),
+                c.criu.unwrap_or_else(unknown),
+                c.kernel.unwrap_or_else(unknown),
+            ]
+        })
+        .collect();
+    print_table(
+        &["CONTAINER", "IMAGE", "SAVED", "SIZE", "CRIU", "KERNEL"],
+        &rows,
+    )
+    .map_or_else(|e| report(&e), |()| 0)
 }
 
 pub fn pause(targets: &[String]) -> i32 {
@@ -282,7 +323,7 @@ mod tests {
         assert_eq!(save(&["help"]), ("help".into(), 120));
         let check = |args: &[&str]| match parse(args).unwrap().cmd {
             Some(CheckpointCmd::Check { container }) => container,
-            None => panic!("{args:?} is no check"),
+            _ => panic!("{args:?} is no check"),
         };
         assert_eq!(check(&["check"]), None);
         assert_eq!(check(&["check", "web"]), Some("web".into()));

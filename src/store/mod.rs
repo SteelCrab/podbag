@@ -917,6 +917,10 @@ impl Store {
             .map(|d| d.count() as u64)
             .unwrap_or(0);
         let cold = usage.cold;
+        #[cfg(unix)]
+        let (checkpoints, checkpoint_bytes) = crate::checkpoint::record::usage(dirs);
+        #[cfg(not(unix))]
+        let (checkpoints, checkpoint_bytes) = (0, 0);
         Ok(DiskUsage {
             images,
             objects: usage.objects,
@@ -925,6 +929,8 @@ impl Store {
             compressed_objects: cold.objects,
             compressed_bytes: cold.bytes,
             original_bytes: cold.original_bytes,
+            checkpoints,
+            checkpoint_bytes,
         })
     }
 
@@ -3658,6 +3664,35 @@ mod tests {
         assert!(after.compressed_objects >= 1);
         assert!(after.original_bytes > after.compressed_bytes);
         assert!(after.object_bytes < before.object_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_counts_checkpoints() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = open(&tmp);
+        let dirs = Dirs {
+            data: tmp.path().join("data"),
+            runtime: tmp.path().join("run"),
+            config: tmp.path().join("config"),
+        };
+        let mut bytes = 0;
+        for (id, size) in [("a", 1), ("b", 100_000), ("c", 0)] {
+            let id = id.repeat(64);
+            std::fs::create_dir_all(dirs.container_dir(&id)).unwrap();
+            if size > 0 {
+                let archive = crate::checkpoint::archive_path(&dirs, &id);
+                std::fs::write(&archive, vec![7; size]).unwrap();
+                bytes += std::fs::metadata(&archive).unwrap().blocks() * 512;
+            }
+        }
+        // One that cannot be read does not end the count of the images.
+        std::fs::write(dirs.container_dir(&"d".repeat(64)), "").unwrap();
+        let usage = s.disk_usage(&dirs).unwrap();
+        assert_eq!(usage.containers, 4);
+        assert_eq!(usage.checkpoints, 2);
+        assert_eq!(usage.checkpoint_bytes, bytes);
     }
 
     /// `system df`, Docker's `/system/df` and CRI `ImageFsInfo` (every few seconds) read

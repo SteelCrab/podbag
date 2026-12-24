@@ -245,6 +245,11 @@ pub fn system(cmd: SystemCmd) -> i32 {
                         u.containers.to_string(),
                         "-".to_string(),
                     ],
+                    [
+                        "Checkpoints".to_string(),
+                        u.checkpoints.to_string(),
+                        human_size(u.checkpoint_bytes),
+                    ],
                 ];
                 print_table(&["TYPE", "COUNT", "SIZE"], &rows).map_or_else(|e| report(&e), |()| 0)
             }

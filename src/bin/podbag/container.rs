@@ -287,7 +287,7 @@ fn each(targets: &[String], f: impl Fn(&ContainerHandle) -> podbag::Result<()>) 
     code
 }
 
-fn short_image(image: &str) -> String {
+pub(crate) fn short_image(image: &str) -> String {
     image
         .strip_prefix("docker.io/library/")
         .or_else(|| image.strip_prefix("docker.io/"))
@@ -351,7 +351,7 @@ fn status(c: &ContainerInfo, now: u64) -> String {
 }
 
 /// Docker's wording for a duration in seconds.
-fn human_duration(secs: u64) -> String {
+pub(crate) fn human_duration(secs: u64) -> String {
     match secs {
         0 => "Less than a second".to_string(),
         1 => "1 second".to_string(),

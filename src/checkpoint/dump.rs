@@ -9,6 +9,7 @@
 use super::archive::{self, ConfigDump, Kind, Namespaces, NetworkAddress, PodbagDump};
 use super::criu::{self, Spawn, Swrk};
 use super::mounts::{self, ExternalMount};
+use super::record::{self, Record, Stamp};
 use super::rpc::{CriuCgMode, CriuNetworkLockMethod, CriuOpts, CriuReq, CriuReqType, ExtMountMap};
 use crate::cgroup::freezer;
 use crate::helper::{StatusChannel, StatusMessage};
@@ -328,10 +329,7 @@ pub fn run_with_deadline<T>(pid: u32, limit: Duration, wait: impl FnOnce() -> T)
 /// or `Err` when the data directory or log file cannot be read.
 pub fn staged_dump_log(id: &str) -> std::result::Result<String, String> {
     let dirs = paths::dirs().map_err(|err| format!("could not resolve data dirs: {err}"))?;
-    let log = dirs
-        .container_dir(id)
-        .join("checkpoint.work")
-        .join(archive::DUMP_LOG);
+    let log = super::work_path(&dirs, id).join(archive::DUMP_LOG);
     criu::read_log_excerpt(&log).map_err(|err| format!("could not read {}: {err}", log.display()))
 }
 
@@ -355,7 +353,8 @@ pub fn clean_after_helper(id: &str, location: &str) {
     };
     settle(&dirs, id);
     let _ = std::fs::remove_file(format!("{location}.part"));
-    let _ = std::fs::remove_dir_all(dirs.container_dir(id).join("checkpoint.work"));
+    let _ = std::fs::remove_dir_all(super::work_path(&dirs, id));
+    record::settle(&dirs, id);
 }
 
 /// Put the freezer as the container's state says. Only for the holder of the checkpoint lock,
@@ -552,12 +551,15 @@ fn save(
     let check = || check_time(&spec.name, until);
 
     // 2. The staging directory.
-    let work = dirs.container_dir(id).join("checkpoint.work");
+    let work = super::work_path(dirs, id);
     let _ = std::fs::remove_dir_all(&work);
+    let out = Path::new(&request.location);
+    let own = out == super::archive_path(dirs, id);
     // What a crash of the host left of the container's own archive: this helper has the
     // lock, so nobody writes it.
-    if Path::new(&request.location) == super::archive_path(dirs, id) {
+    if own {
         let _ = std::fs::remove_file(format!("{}.part", request.location));
+        record::settle(dirs, id);
     }
     let staging = Staging(work);
     let io_fail = |what: &str| {
@@ -752,6 +754,7 @@ fn save(
     check()?;
 
     // 9. The metadata.
+    let saved_ns = crate::cri::records::now_ns();
     let config = ConfigDump {
         id: id.to_string(),
         name: spec.name.clone(),
@@ -760,7 +763,7 @@ fn save(
         rootfs_image_name: spec.image_name.clone().unwrap_or_default(),
         runtime: "podbag".to_string(),
         created_time: archive::time_of(request.created_ns),
-        checkpointed_time: archive::time_of(crate::cri::records::now_ns()),
+        checkpointed_time: archive::time_of(saved_ns),
         restored_time: archive::ZERO_TIME.to_string(),
         restored: false,
     };
@@ -779,8 +782,27 @@ fn save(
     };
     write_json(&staging.0.join(archive::PODBAG_DUMP), &podbag)?;
 
-    // 10. The archive.
-    archive::write(&staging.0, Path::new(&request.location), &check)
+    // 10. The archive. The container's own one gets a record.
+    if !own {
+        return archive::write(&staging.0, out, &check);
+    }
+    let criu = criu::logged_version(&staging.0.join(archive::DUMP_LOG));
+    let kernel = rustix::system::uname()
+        .release()
+        .to_string_lossy()
+        .into_owned();
+    let written = archive::write_then(&staging.0, out, &check, &|archive| {
+        let record = Record {
+            saved: u64::try_from(saved_ns / 1_000_000_000).unwrap_or(0),
+            image: config.rootfs_image_name.clone(),
+            criu: criu.clone(),
+            kernel: kernel.clone(),
+            archive: Stamp::of(archive),
+        };
+        record::write_next(dirs, id, &record)
+    });
+    record::settle(dirs, id);
+    written
 }
 
 /// CRIU's log of the last dump that failed, in the container's folder.

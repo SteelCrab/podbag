@@ -740,6 +740,40 @@ impl ContainerHandle {
         }
     }
 
+    /// Remove the container's checkpoint (`podbag checkpoint rm`). Without `force` only while
+    /// the container runs: after that the checkpoint is the only copy of its memory.
+    pub fn remove_checkpoint(&self, force: bool) -> Result<()> {
+        use crate::checkpoint::{record, remove_unfinished, wait_for_save};
+        let dirs = paths::dirs()?;
+        // Before the checks: the container can end while it is saved.
+        let saved = wait_for_save(&dirs, &self.id)?;
+        // What a killed save left is no checkpoint, and takes as much space: it always goes.
+        // (None: there was no save yet, and one that starts now needs its files.)
+        let unfinished = saved.is_some() && remove_unfinished(&dirs, &self.id)?;
+        let info = self.info()?;
+        let what = format!("cannot remove the checkpoint of container {}", info.name);
+        if record::archive(&dirs, &self.id)?.is_none() {
+            if unfinished {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                what,
+                "it has no checkpoint",
+                "run `podbag checkpoint ls` to list the checkpoints",
+            ));
+        }
+        if !force && info.state.status != Status::Running {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                what,
+                "the container is not running: the checkpoint is the only copy of its memory",
+                "add -f to remove it anyway",
+            ));
+        }
+        record::remove(&dirs, &self.id)
+    }
+
     /// Checkpoint the running container with CRIU into the archive that `request` names;
     /// the container keeps running.
     #[cfg(target_os = "linux")]
