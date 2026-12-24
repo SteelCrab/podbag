@@ -755,7 +755,7 @@
   "update.done": "podbag は最新になりました。",
   "update.failed": "アップデートできませんでした。",
   "update.needsAdmin": "podbag のフォルダには管理者権限が必要です。ターミナルで次を実行してください:",
-  "update.needsAdminWindows": "podbag のフォルダには管理者権限が必要です。管理者ターミナルで次を実行してください:",
+  "update.needsAdminWindows": "podbag のフォルダには管理者権限が必要です。PowerShell を管理者として開き、次を実行してください：",
   "update.openTerminal": "ターミナルを開く",
   "update.appSelf": "アップデートすると、新しいアプリと同梱の podbag をインストールします。そのあとアプリが再起動します。",
   "update.appSelfTerminal": "アップデートすると、新しいアプリと同梱の podbag をインストールし、ターミナルで使う podbag もアップデートします。そのあとアプリが再起動します。",

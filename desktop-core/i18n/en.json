@@ -755,7 +755,7 @@
   "update.done": "podbag is up to date now.",
   "update.failed": "The update did not work.",
   "update.needsAdmin": "podbag's folder needs administrator rights. Run this in a terminal:",
-  "update.needsAdminWindows": "podbag's folder needs administrator rights. Run this in an administrator terminal:",
+  "update.needsAdminWindows": "podbag's folder needs administrator rights. Run this in PowerShell as administrator:",
   "update.openTerminal": "Open terminal",
   "update.appSelf": "Update installs the new app with its podbag. Then the app starts again.",
   "update.appSelfTerminal": "Update installs the new app with its podbag, and updates the podbag your terminal uses. Then the app starts again.",

@@ -344,7 +344,12 @@ fn an_update_check_shows_the_new_version_and_update_needs_an_administrator() {
     h.click_id(updates::INSTALL);
     wake(&mut h);
     assert!(app(&h).update.upgrade.as_ref().unwrap().needs_admin);
-    assert!(h.hitbox(updates::OPEN_TERMINAL).is_some());
+    if cfg!(windows) {
+        assert!(h.shows("PowerShell as administrator"));
+        assert!(h.hitbox(updates::OPEN_TERMINAL).is_none());
+    } else {
+        assert!(h.hitbox(updates::OPEN_TERMINAL).is_some());
+    }
     h.click_id(updates::APP_NOW);
     wake(&mut h);
     std::thread::sleep(std::time::Duration::from_millis(600));
