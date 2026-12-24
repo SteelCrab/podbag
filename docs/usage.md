@@ -3113,6 +3113,8 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 
 - `install.sh` puts podbag in `/usr/local/bin`. Writing there needs root, so run
   `sudo podbag upgrade`. podbag says so, with the exact command (exit code 77).
+- For a CLI from Homebrew, run `brew upgrade podbag`. `podbag upgrade` replaces the file that
+  Homebrew manages.
 - On Windows, use an administrator terminal when podbag is in a protected folder.
 - On Android ARM64, `podbag upgrade` updates the CLI using the Android release binary.
 - `podbag upgrade` also updates an installed Podbag Desktop release package. A separate

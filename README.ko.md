@@ -110,6 +110,7 @@ Bash, Zsh, Fish, PowerShell, Elvish, Nushell을 지원합니다. Tcsh, Xonsh, Oi
 
 ### 다른 설치 방법
 
+- **macOS(Apple Silicon)와 Linux용 Homebrew.** `brew install steelcrab/tap/podbag`으로 CLI를 설치하고 `brew upgrade podbag`으로 업데이트합니다. Mac에서는 `brew install --cask steelcrab/tap/podbag-desktop`으로 Podbag Desktop을 설치합니다.
 - **Linux용 Cargo 패키지.** `cargo install --locked podbag`으로 배포된 CLI를 설치합니다.
 - **소스 빌드.** Rust로 CLI와 Podbag Desktop을 빌드합니다. [소스 빌드 안내](docs/build.md)
 

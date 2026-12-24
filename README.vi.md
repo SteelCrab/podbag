@@ -99,6 +99,7 @@ Chạy `wsl --install` trong PowerShell với quyền quản trị rồi khởi 
 
 ### Các cách cài đặt khác
 
+- **Homebrew trên macOS (Apple Silicon) và Linux.** Chạy `brew install steelcrab/tap/podbag` để cài CLI và `brew upgrade podbag` để cập nhật. Trên Mac, `brew install --cask steelcrab/tap/podbag-desktop` sẽ cài Podbag Desktop.
 - **Cargo trên Linux.** Chạy `cargo install --locked podbag` để cài bản CLI đã phát hành.
 - **Biên dịch từ mã nguồn.** Dùng Rust để biên dịch CLI và Podbag Desktop. [Hướng dẫn biên dịch](docs/build.md)
 
