@@ -19,7 +19,7 @@ use crate::{Error, ErrorKind, Result, base64};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::ops::Range;
 
 /// Missing files closer than this in the blob come with one request, and so do the bytes
@@ -33,6 +33,10 @@ const MAX_REQUESTS: u64 = 512;
 /// The most the packed lists, and the unpacked file list, may take: both are in memory.
 /// The list has about 300 bytes for each file.
 const MAX_LIST: u64 = 128 << 20;
+
+/// The most a record of the tar-split may take, which is read into memory whole. The
+/// longest hold the headers before a file, with long names and xattrs: a few MiB.
+const MAX_RECORD: u64 = 8 << 20;
 
 /// Opens a range of the layer's blob as a stream.
 pub type OpenRange<'a> = dyn FnMut(&Range<u64>) -> Result<Box<dyn Read + Send>> + 'a;
@@ -133,7 +137,8 @@ pub fn plan(
 
     let missing = files.iter().filter(|f| f.missing).map(|f| &f.at);
     let requests = join(missing, MIN_GAP.max(layer.size / MAX_REQUESTS));
-    let bytes = length + requests.iter().map(|r| r.end - r.start).sum::<u64>();
+    // The requests alone are not longer than the blob.
+    let bytes = length.saturating_add(requests.iter().map(|r| r.end - r.start).sum());
     // For less than a tenth, the check of the whole blob is worth more.
     if bytes > layer.size - layer.size / 10 {
         return Ok(None);
@@ -273,9 +278,8 @@ impl Plan {
     /// The layer's tar. Its files must go to `objects` while it is read: a file that comes
     /// twice is downloaded once.
     pub fn tar<'a>(self, objects: &'a ObjectStore, open: &'a mut OpenRange<'a>) -> Tar<'a> {
-        let split = BufReader::new(ZstdFrames::new(Cursor::new(self.split)));
         Tar {
-            split: Box::new(serde_json::Deserializer::from_reader(split).into_iter()),
+            split: BufReader::new(ZstdFrames::new(Cursor::new(self.split))),
             files: self.files.into_iter(),
             objects,
             download: ZstdFrames::new(BufReader::new(Download {
@@ -290,7 +294,7 @@ impl Plan {
     }
 }
 
-/// A record of a tar-split.
+/// A record of a tar-split: a line of JSON.
 #[derive(Deserialize)]
 struct SplitRecord {
     #[serde(rename = "type")]
@@ -306,11 +310,24 @@ impl SplitRecord {
     const FILE: u8 = 1;
     /// Bytes of the tar: headers and padding.
     const BYTES: u8 = 2;
+
+    /// The next record of `split`; None at its end.
+    fn next(split: &mut impl BufRead) -> std::io::Result<Option<SplitRecord>> {
+        let mut line = Vec::new();
+        split.take(MAX_RECORD).read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            return Ok(None);
+        }
+        if line.len() as u64 == MAX_RECORD {
+            return Err(invalid("the tar-split has a record that is too long"));
+        }
+        Ok(Some(serde_json::from_slice(&line)?))
+    }
 }
 
 /// A layer's tar, put together again while it is read.
 pub struct Tar<'a> {
-    split: Box<dyn Iterator<Item = serde_json::Result<SplitRecord>> + 'a>,
+    split: BufReader<ZstdFrames<Cursor<Vec<u8>>>>,
     files: std::vec::IntoIter<PlannedFile>,
     objects: &'a ObjectStore,
     download: ZstdFrames<BufReader<Download<'a>>>,
@@ -355,8 +372,8 @@ impl Read for Tar<'_> {
             {
                 return Err(invalid("a downloaded file does not match its sha256"));
             }
-            match self.split.next() {
-                Some(record) => self.part = self.open_part(record?)?,
+            match SplitRecord::next(&mut self.split)? {
+                Some(record) => self.part = self.open_part(record)?,
                 None => return Ok(0),
             }
         }
@@ -498,13 +515,40 @@ mod tests {
         }
     }
 
+    /// The tar of a layer without files whose tar-split is `split`.
+    fn tar_of(split: &str) -> std::io::Result<Vec<u8>> {
+        let tmp = tempfile::tempdir().unwrap();
+        let objects = ObjectStore::new(tmp.path().join("objects"), false).unwrap();
+        let level = ruzstd::encoding::CompressionLevel::Fastest;
+        let plan = Plan {
+            files: Vec::new(),
+            split: ruzstd::encoding::compress_to_vec(split.as_bytes(), level),
+            requests: Vec::new(),
+            bytes: 0,
+        };
+        let mut tar = Vec::new();
+        plan.tar(&objects, &mut |_| panic!("nothing to download"))
+            .read_to_end(&mut tar)?;
+        Ok(tar)
+    }
+
+    #[test]
+    fn a_huge_tar_split_record_is_not_read_into_memory() {
+        let record = |payload: &str| format!(r#"{{"type":2,"payload":"{payload}"}}"#) + "\n";
+        let small = record("AAAA");
+        assert_eq!(tar_of(&small.repeat(3)).unwrap(), [0; 9]);
+        let huge = record(&"A".repeat(MAX_RECORD as usize));
+        let error = tar_of(&(small + &huge)).unwrap_err().to_string();
+        assert!(error.contains("too long"), "{error}");
+    }
+
     /// Positions and files from a manifest or list that is wrong: an error, never a panic.
     #[test]
     fn a_broken_layer_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let objects = ObjectStore::new(tmp.path().join("objects"), false).unwrap();
         let size = 1 << 20;
-        let run = |blob: Vec<u8>, list: Range<u64>, split: Range<u64>| {
+        let run = |size: u64, blob: Vec<u8>, list: Range<u64>, split: Range<u64>| {
             let bytes = |r: &Range<u64>| {
                 let (from, to) = (r.start as usize, r.end as usize);
                 blob.get(from..to.min(blob.len()))
@@ -534,11 +578,14 @@ mod tests {
             assert!(said.contains(why), "{said}");
         };
         // Behind the end of the blob, or cut short by the registry.
-        error(run(vec![], size..size + 9, 0..1), "its lists are at");
-        error(run(vec![0; 10], 0..5, 5..15), "sent 10 bytes of its 15");
-        error(run(vec![0; 10], 0..5, 5..10), "reading its file list");
+        error(run(size, vec![], size..size + 9, 0..1), "its lists are at");
+        error(
+            run(size, vec![0; 10], 0..5, 5..15),
+            "sent 10 bytes of its 15",
+        );
+        error(run(size, vec![0; 10], 0..5, 5..10), "reading its file list");
 
-        let listed = |files: &str| {
+        let listed_in = |size: u64, files: &str| {
             let split = b"split";
             let list = format!(
                 r#"{{"entries":[{files}],"tarSplitDigest":"sha256:{}"}}"#,
@@ -550,8 +597,9 @@ mod tests {
             );
             let end = blob.len() as u64;
             blob.extend(split);
-            run(blob, 0..end, end..end + 5)
+            run(size, blob, 0..end, end..end + 5)
         };
+        let listed = |files: &str| listed_in(size, files);
         assert_eq!(listed(""), Ok(true));
         let file = |digest: &str, from: u64, to: u64| {
             format!(
@@ -565,5 +613,7 @@ mod tests {
         error(listed(&file(&good, 5, size + 1)), "a file at 5..");
         let overlap = [file(&good, 5, 9), file(&good, 8, 12)].join(",");
         error(listed(&overlap), "a file at 8..12");
+        // More bytes to download than a u64 can count.
+        assert_eq!(listed_in(u64::MAX, &file(&good, 0, u64::MAX)), Ok(false));
     }
 }

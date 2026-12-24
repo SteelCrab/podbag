@@ -5,7 +5,7 @@ mod common;
 use common::registry::{FakeRegistry, Ranges, TarEntry, TestImage, layer, sha256};
 use podbag::image::registry::Registry;
 use podbag::store::{FreezeBudget, FreezeSelect, Progress, Store};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Bytes that zstd cannot shrink, the same for the same seed.
@@ -272,8 +272,25 @@ fn a_registry_that_ignores_ranges_is_asked_once() {
     t.assert_like_a_full_pull("partial", "2");
 }
 
-/// Pull release 1, then release 2, whose partial pull must fail because of `why`; the full
-/// pull after it must store the right layer.
+/// The names of the stored files.
+fn objects(root: &Path) -> BTreeSet<PathBuf> {
+    let mut names = BTreeSet::new();
+    let mut dirs = vec![root.join("objects")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                names.insert(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    names
+}
+
+/// Pull release 2 after release 1. Its partial pull must fail because of `why`; the full
+/// pull after it must store the right layer, and nothing of the partial pull may be left.
 fn assert_falls_back(t: &Test, store: &Store, why: &str) {
     let shown = t.pull(store, "2");
     let [Shown::Failed(said), Shown::Done(_, None)] = &shown[..] else {
@@ -281,6 +298,8 @@ fn assert_falls_back(t: &Test, store: &Store, why: &str) {
     };
     assert!(said.contains(why), "{said}");
     t.assert_like_a_full_pull("partial", "2");
+    t.pull(&t.store("full", false), "1");
+    assert_eq!(objects(&t.root("partial")), objects(&t.root("full")));
 }
 
 #[test]
