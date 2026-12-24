@@ -993,10 +993,10 @@ sudo podbag checkpoint web                   # prints web
   checkpoint is still there.
 - When CRIU cannot save the container, its log is in the container's folder
   (`checkpoint.log`). The error says where.
-- Only one save of a container runs at a time. `pause`, `unpause`, `stop`, `restart` and
-  `rm -f` wait for it. The time that `stop` gives the container to end starts after the
-  save. `kill` ends the container at once, and the save fails; with a signal other than
-  `KILL` it waits.
+- Only one save of a container runs at a time. `pause`, `unpause`, `stop`, `restart`,
+  `network connect` and `network disconnect` wait for it. The time that `stop` gives the
+  container to end starts after the save. `kill` and `rm -f` end the container at once, and
+  the save fails; `kill` with a signal other than `KILL` waits.
 
 ### What a checkpoint holds
 

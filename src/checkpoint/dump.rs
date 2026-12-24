@@ -284,24 +284,40 @@ pub fn staged_dump_log(id: &str) -> std::result::Result<String, String> {
 /// the work folder.
 pub fn clean_after_helper(id: &str, location: &str) {
     let Ok(dirs) = paths::dirs() else { return };
-    // The helper is gone, so a lock that is held is a new save's, which starts afresh.
-    let Ok(Some(_lock)) = super::try_lock(&dirs, id) else {
-        return;
+    // The helper is gone, so another command holds the lock, if one does. It puts the freezer
+    // right itself (`wait_for_save`), and a new save starts afresh. A `stop` that waited for
+    // the helper has the lock for a moment only.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _lock = loop {
+        match super::try_lock(&dirs, id) {
+            Ok(Some(lock)) => break lock,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => return,
+        }
     };
-    if let Ok(st) = state::read_state(&dirs, id)
-        && let Some(cgroup) = &st.cgroup
-    {
-        let _ = settle(Path::new(cgroup), st.paused);
-    }
+    settle(&dirs, id);
     let _ = std::fs::remove_file(format!("{location}.part"));
     let _ = std::fs::remove_dir_all(dirs.container_dir(id).join("checkpoint.work"));
+}
+
+/// Put the freezer as the container's state says. Only for the holder of the checkpoint lock,
+/// after a save that may have been killed.
+pub fn settle(dirs: &paths::Dirs, id: &str) {
+    if let Ok(st) = state::read_state(dirs, id)
+        && let Some(cgroup) = &st.cgroup
+    {
+        // The next command that gets the lock tries again.
+        let _ = settle_group(Path::new(cgroup), st.paused);
+    }
 }
 
 /// Freeze the group when the container is `paused`, else thaw it. CRIU thaws the group while
 /// it works, and freezes it again only when it ends in order: a CRIU that crashed or was
 /// killed leaves a paused container running. A helper killed in the middle of a freeze leaves
 /// `cgroup.freeze` at 1 before the kernel says `frozen 1`: both must be right.
-fn settle(cgroup: &Path, paused: bool) -> std::io::Result<()> {
+fn settle_group(cgroup: &Path, paused: bool) -> std::io::Result<()> {
     let asked =
         std::fs::read_to_string(cgroup.join("cgroup.freeze")).is_ok_and(|v| v.trim() == "1");
     match freezer::frozen(cgroup) {
@@ -418,10 +434,12 @@ fn run(id: &str, json: &str) -> Result<()> {
         return Err(Error::new(
             ErrorKind::Conflict,
             format!("cannot checkpoint container {}", spec.name),
-            "another podbag command is saving, pausing or stopping it",
+            "another podbag command is saving, pausing, stopping or connecting it",
             "try again when that command has ended",
         ));
     };
+    // Again: a network can have been connected before the lock was taken, and none can be now.
+    let spec = state::read_config(&dirs, id)?;
     let st = state::read_state(&dirs, id)?;
     let not_running = || {
         Error::new(
@@ -586,7 +604,7 @@ fn save(
     // killed save can also leave a running container frozen: this one thaws it.)
     check()?;
     let stay_paused = || {
-        settle(cgroup, true).map_err(|e| {
+        settle_group(cgroup, true).map_err(|e| {
             Error::io(
                 format!("cannot keep container {} paused", spec.name),
                 &e,
@@ -1000,7 +1018,7 @@ mod tests {
         // The freeze was asked for, and the kernel has not finished it.
         std::fs::write(cg.join("cgroup.freeze"), "1\n").unwrap();
         std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
-        settle(cg, false).unwrap();
+        settle_group(cg, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),
             "0"
@@ -1021,7 +1039,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cg = tmp.path();
         // Its group is gone: the container has ended.
-        settle(cg, true).unwrap();
+        settle_group(cg, true).unwrap();
         assert!(!cg.join("cgroup.freeze").exists());
         // A CRIU that was killed left it running. A thread plays the kernel, as below.
         std::fs::write(cg.join("cgroup.freeze"), "0").unwrap();
@@ -1032,7 +1050,7 @@ mod tests {
             std::fs::write(&next, "populated 1\nfrozen 1\n").unwrap();
             std::fs::rename(next, events).unwrap();
         });
-        settle(cg, true).unwrap();
+        settle_group(cg, true).unwrap();
         flip.join().unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),
@@ -1047,7 +1065,7 @@ mod tests {
         // A fake frozen group. Paused by the user: it stays frozen.
         std::fs::write(cg.join("cgroup.freeze"), "1").unwrap();
         std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
-        settle(cg, true).unwrap();
+        settle_group(cg, true).unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),
             "1"
@@ -1060,7 +1078,7 @@ mod tests {
             std::fs::write(&next, "populated 1\nfrozen 0\n").unwrap();
             std::fs::rename(next, events).unwrap();
         });
-        settle(cg, false).unwrap();
+        settle_group(cg, false).unwrap();
         flip.join().unwrap();
         assert_eq!(
             std::fs::read_to_string(cg.join("cgroup.freeze")).unwrap(),

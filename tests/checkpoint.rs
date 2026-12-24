@@ -687,7 +687,7 @@ fn a_failed_save_keeps_the_old_one() {
     assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
 }
 
-/// The helper of a save that has started, once the container is frozen.
+/// The helper of a save that has started.
 fn helper_of(folder: &Path) -> String {
     let id = folder.file_name().unwrap().to_str().unwrap();
     let mut pid = String::new();
@@ -706,6 +706,22 @@ fn helper_of(folder: &Path) -> String {
     pid
 }
 
+/// [`helper_of`], once the container is frozen.
+fn freezer_of(sb: &Sandbox, c: &str) -> String {
+    let helper = helper_of(&folder(sb, c));
+    wait_until("the container is not frozen", || is_frozen(sb, c));
+    helper
+}
+
+/// The command that watches the helper.
+fn parent_of(helper: &str) -> String {
+    let parent = Command::new("ps")
+        .args(["-o", "ppid=", "-p", helper])
+        .output()
+        .unwrap();
+    ok(&parent).trim().to_string()
+}
+
 #[test]
 fn a_stopped_save_leaves_the_container_running() {
     if !ready() {
@@ -721,7 +737,7 @@ fn a_stopped_save_leaves_the_container_running() {
     for signal in ["-INT", "-TERM", "-KILL"] {
         std::fs::write(&hold, "").unwrap();
         let save = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
-        ok(&sudo(&["kill", signal, &helper_of(&folder)]));
+        ok(&sudo(&["kill", signal, &freezer_of(&sb, "c")]));
         std::fs::remove_file(&hold).unwrap();
         let out = save.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(125), "{signal}: {}", stderr(&out));
@@ -739,12 +755,8 @@ fn a_stopped_save_leaves_the_container_running() {
     // Killed with the command that watches it: nobody thaws the container, but the next save.
     std::fs::write(&hold, "").unwrap();
     let mut save = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
-    let helper = helper_of(&folder);
-    let parent = Command::new("ps")
-        .args(["-o", "ppid=", "-p", &helper])
-        .output()
-        .unwrap();
-    ok(&sudo(&["kill", "-KILL", ok(&parent).trim(), &helper]));
+    let helper = freezer_of(&sb, "c");
+    ok(&sudo(&["kill", "-KILL", &parent_of(&helper), &helper]));
     assert!(!save.wait().unwrap().success());
     std::fs::remove_file(&hold).unwrap();
     assert!(is_frozen(&sb, "c"));
@@ -752,6 +764,49 @@ fn a_stopped_save_leaves_the_container_running() {
     counts_on(&sb, "c");
     is_running(&sb, "c");
     assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
+}
+
+/// A save that was killed, with the command that watches it, leaves the container frozen:
+/// a stop must still let it handle the signal.
+#[test]
+fn a_stop_after_a_killed_save_lets_the_container_end_itself() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    let (criu, hold) = held_criu(&sb);
+    start(&sb, "c", &[], &format!("{HANDLER} {COUNT_ALONE}"));
+    wait_until("no output", || count(&sb, "c") > 1);
+    // The watching command killed too, or alive and in a race with the stop that waits.
+    for alone in [false, true] {
+        std::fs::write(&hold, "").unwrap();
+        let mut save = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
+        let helper = freezer_of(&sb, "c");
+        let mut stop = sb.podbag().args(["stop", "-t", "5", "c"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(stop.try_wait().unwrap().is_none(), "the stop did not wait");
+        let mut killed = vec!["kill".to_string(), "-KILL".to_string()];
+        if !alone {
+            killed.push(parent_of(&helper));
+        }
+        killed.push(helper);
+        ok(&sudo(
+            &killed.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        assert!(!save.wait().unwrap().success());
+        std::fs::remove_file(&hold).unwrap();
+        assert!(stop.wait().unwrap().success());
+        let state = &inspect(&sb, "c")["state"];
+        assert_eq!(state["exit_code"], 0, "it was killed");
+        let logs = ok(&podbag(&sb, &["logs", "c"]));
+        assert_eq!(logs.lines().last(), Some("flushed"));
+        if !alone {
+            ok(&podbag(&sb, &["start", "c"]));
+            wait_until("no output", || {
+                ok(&podbag(&sb, &["logs", "c"])).lines().last() != Some("flushed")
+            });
+        }
+    }
 }
 
 /// The files are written after CRIU has ended: a save ends in time there, too.
@@ -845,7 +900,7 @@ fn a_stop_waits_for_the_save() {
         }
         std::fs::write(&hold, "").unwrap();
         let save = checkpoint_with(&sb, &criu, &[c]).spawn().unwrap();
-        helper_of(&folder(&sb, c));
+        freezer_of(&sb, c);
         let mut stop = sb
             .podbag()
             .args(["stop", "-t", "2", c])
@@ -881,7 +936,7 @@ fn a_container_that_ends_during_its_save() {
     let (criu, hold) = held_criu(&sb);
     std::fs::write(&hold, "").unwrap();
     let save = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
-    helper_of(&folder);
+    freezer_of(&sb, "c");
     // SIGKILL does not wait.
     ok(&podbag(&sb, &["kill", "c"]));
     wait_until("it does not end", || {
@@ -908,7 +963,7 @@ fn one_save_at_a_time() {
     let (criu, hold) = held_criu(&sb);
     std::fs::write(&hold, "").unwrap();
     let first = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
-    helper_of(&folder);
+    freezer_of(&sb, "c");
 
     let second = podbag(&sb, &["checkpoint", "c"]);
     assert_eq!(second.status.code(), Some(125));
@@ -921,9 +976,24 @@ fn one_save_at_a_time() {
         pause.try_wait().unwrap().is_none(),
         "the pause did not wait"
     );
+    // So does a new network: the checkpoint names the networks that the processes had.
+    ok(&podbag(&sb, &["network", "create", "back"]));
+    let mut connect = sb
+        .podbag()
+        .args(["network", "connect", "back", "c"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        connect.try_wait().unwrap().is_none(),
+        "the network did not wait"
+    );
     std::fs::remove_file(&hold).unwrap();
     assert!(pause.wait().unwrap().success());
     assert_eq!(ok(&first.wait_with_output().unwrap()), "c");
+    assert!(connect.wait().unwrap().success());
+    let networks = &podbag_json(&folder)["networks"];
+    assert_eq!(networks.as_array().unwrap().len(), 1, "{networks}");
     let at = count(&sb, "c");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(count(&sb, "c"), at, "the save took the pause away");
@@ -931,10 +1001,10 @@ fn one_save_at_a_time() {
     counts_on(&sb, "c");
     assert_eq!(saved(&folder), ["checkpoint.lock", "checkpoint.tar"]);
 
-    // `rm -f` waits too: nothing of the container is left.
+    // `rm -f` ends the container and the save: nothing of either is left.
     std::fs::write(&hold, "").unwrap();
     let last = checkpoint_with(&sb, &criu, &["c"]).spawn().unwrap();
-    helper_of(&folder);
+    freezer_of(&sb, "c");
     let mut remove = sb.podbag().args(["rm", "-f", "c"]).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(500));
     std::fs::remove_file(&hold).unwrap();

@@ -66,12 +66,17 @@ pub fn try_lock(dirs: &Dirs, id: &str) -> Result<Option<File>> {
 }
 
 /// Wait until no checkpoint of the container is being saved: a removal must not take the
-/// folder from under a save. A container that never had one has no lock file.
+/// folder from under a save, and a signal must find a container that can handle it. So a
+/// container that a killed save left frozen runs again after this. A container that never
+/// had a save has no lock file.
 pub fn wait_for_save(dirs: &Dirs, id: &str) -> Result<Option<File>> {
     if !dirs.container_dir(id).join(LOCK).exists() {
         return Ok(None);
     }
-    lock(dirs, id).map(Some)
+    let held = lock(dirs, id)?;
+    #[cfg(target_os = "linux")]
+    dump::settle(dirs, id);
+    Ok(Some(held))
 }
 
 #[cfg(test)]
