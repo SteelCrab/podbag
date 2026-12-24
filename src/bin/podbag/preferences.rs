@@ -122,6 +122,9 @@ pub fn save_registry_host(place: &Location) -> Result<(), String> {
     {
         return Err("Enter a configurable registry hostname without credentials".into());
     }
+    if let Some(error) = podbag::client::registries::host_port_error(&host) {
+        return Err(error);
+    }
     choice::update_json(&file("registry-hosts.json")?, |v| {
         v[place.id()] = host.into()
     })
