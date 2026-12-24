@@ -500,6 +500,7 @@ pub enum LabCmd {
     /// Open a shell in a new temporary practice store
     Start {
         module: Option<String>,
+        /// The lesson language, like ko (default: LANG, then English)
         #[arg(long)]
         lang: Option<String>,
         #[arg(long, hide = true)]
