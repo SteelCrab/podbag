@@ -499,6 +499,7 @@ fn from_index(files: &Files) -> Result<Vec<Found>> {
             digest: entry.digest,
             size: entry.size,
             platform: entry.platform,
+            annotations: None,
         };
         let mut fetched = read_manifest(files, &desc)?;
         if let Fetched::Index(list) = &fetched {

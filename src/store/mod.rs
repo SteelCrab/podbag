@@ -11,6 +11,7 @@ mod load;
 pub mod method;
 pub mod object;
 pub mod ops;
+mod partial;
 pub(crate) mod perm;
 #[cfg(unix)]
 mod push;
@@ -127,13 +128,22 @@ pub enum Progress<'a> {
         digest: &'a str,
     },
     /// Layer `index` was downloaded (`bytes`) and stored. Its regular files had
-    /// `file_bytes`, of which `stored_bytes` were stored already.
+    /// `file_bytes`, of which `stored_bytes` were stored already. A partial pull downloaded
+    /// only `partial_bytes` of the layer.
     LayerDone {
         index: usize,
         digest: &'a str,
         bytes: u64,
+        partial_bytes: Option<u64>,
         file_bytes: u64,
         stored_bytes: u64,
+    },
+    /// The partial pull of layer `index` failed: it and the layers after it are downloaded
+    /// whole.
+    PartialFailed {
+        index: usize,
+        digest: &'a str,
+        why: &'a str,
     },
 }
 
@@ -149,6 +159,8 @@ pub struct Store {
     can_build: bool,
     /// Whether commands compress idle images, and after how many idle seconds.
     compression: (ImageCompression, u64),
+    /// Whether pulls download only the missing files of zstd:chunked layers.
+    partial_pull: bool,
 }
 
 /// The two ways an image's tree is kept for containers.
@@ -409,6 +421,7 @@ impl Store {
             mounts: None,
             can_build: true,
             compression: (ImageCompression::Off, DEFAULT_COMPRESS_IDLE_AFTER),
+            partial_pull: false,
         })
     }
 
@@ -424,6 +437,7 @@ impl Store {
             mounts: Some(dirs.runtime.join("images")),
             can_build: false,
             compression: (ImageCompression::Off, DEFAULT_COMPRESS_IDLE_AFTER),
+            partial_pull: false,
         })
     }
 
@@ -485,6 +499,12 @@ impl Store {
     /// it looks after the store (`maintain`, and after removals).
     pub fn use_compression(&mut self, mode: ImageCompression, idle_after: u64) {
         self.compression = (mode, idle_after);
+    }
+
+    /// Choose whether pulls download only the files that are not stored yet, for layers
+    /// published as zstd:chunked.
+    pub fn use_partial_pull(&mut self, on: bool) {
+        self.partial_pull = on;
     }
 
     pub fn mount_method(&self) -> MountMethod {
@@ -936,7 +956,7 @@ impl Store {
         let stored = {
             let _shared = self.lock(false)?;
             self.store_image(&r, registry, &resolved, progress)
-                .and_then(|()| {
+                .and_then(|leftovers| {
                     self.update_refs(|refs| {
                         refs.insert(
                             full_name.clone(),
@@ -945,28 +965,39 @@ impl Store {
                                 last_used: now(),
                             },
                         );
+                        leftovers
                     })
                 })
         };
-        if let Err(e) = stored {
-            // Remove what this pull left behind. The exclusive lock waits for other pulls,
-            // so their work in progress is never mistaken for leftovers.
-            if let Ok(_exclusive) = self.lock(true) {
-                let _ = self.collect_garbage();
+        // Remove what this pull left behind. The exclusive lock waits for other pulls,
+        // so their work in progress is never mistaken for leftovers.
+        match stored {
+            Ok(false) => {}
+            Ok(true) => {
+                // `maintain` would remove an image to make room for them.
+                let _exclusive = self.lock(true)?;
+                self.collect_garbage()?;
             }
-            return Err(e);
+            Err(e) => {
+                if let Ok(_exclusive) = self.lock(true) {
+                    let _ = self.collect_garbage();
+                }
+                return Err(e);
+            }
         }
         self.maintain(limit, in_use, &digest)?;
         Ok((full_name, self.read_record(&digest)?))
     }
 
+    /// Store the image. True when a partial pull failed after it stored files: some may
+    /// be of no layer.
     fn store_image(
         &self,
         r: &Reference,
         registry: &mut Registry,
         resolved: &crate::image::registry::Resolved,
         progress: &mut dyn FnMut(Progress),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Where these blobs are, for a push to the same registry later.
         let repo = format!("{}/{}", r.registry, r.repository);
         for (desc, diff_id) in resolved.layers.iter().zip(&resolved.config.diff_ids) {
@@ -989,8 +1020,11 @@ impl Store {
         {
             // Pulled before, maybe before history was stored or with another mount method.
             self.remember_history(&resolved.manifest_digest, resolved.config.history.clone())?;
-            return self.ensure_artifact(&resolved.manifest_digest);
+            self.ensure_artifact(&resolved.manifest_digest)?;
+            return Ok(false);
         }
+        let mut partial_pull = self.partial_pull;
+        let mut leftovers = false;
         for (i, desc) in resolved.layers.iter().enumerate() {
             let diff_id = &resolved.config.diff_ids[i];
             if self.has_layer(diff_id) {
@@ -1001,6 +1035,44 @@ impl Store {
                 continue;
             }
             let compression = manifest::layer_compression(&desc.media_type)?;
+            if partial_pull && compression == Compression::Zstd {
+                let plan = partial::plan(desc, &self.objects, &mut |range| {
+                    registry.open_blob_range(r, desc, range)
+                });
+                let pulled = match plan {
+                    Ok(Some(plan)) => {
+                        let pulled = self.ingest_missing_files(plan, r, registry, desc, diff_id);
+                        leftovers = pulled.is_err();
+                        pulled.map(Some)
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                match pulled {
+                    Ok(Some((bytes, files))) => {
+                        progress(Progress::LayerDone {
+                            index: i,
+                            digest: &desc.digest,
+                            bytes: desc.size,
+                            partial_bytes: Some(bytes),
+                            file_bytes: files.total,
+                            stored_bytes: files.stored,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // What broke one layer (a registry that ignores ranges) would
+                        // likely break the next ones.
+                        partial_pull = false;
+                        progress(Progress::PartialFailed {
+                            index: i,
+                            digest: &desc.digest,
+                            why: &e.why,
+                        });
+                    }
+                }
+            }
             let blob = registry.open_blob(r, desc)?;
             let (bytes, files) = self.ingest_layer(
                 Source::Registry(r),
@@ -1014,6 +1086,7 @@ impl Store {
                 index: i,
                 digest: &desc.digest,
                 bytes,
+                partial_bytes: None,
                 file_bytes: files.total,
                 stored_bytes: files.stored,
             });
@@ -1030,7 +1103,35 @@ impl Store {
                 oci: resolved.oci,
             },
             true,
-        )
+        )?;
+        Ok(leftovers)
+    }
+
+    /// Store a zstd:chunked layer, downloading only the files that are not stored yet.
+    /// Returns the bytes downloaded, and the bytes of its files with those stored already.
+    /// After an error a full pull may still work: the files stored by then are whole, and
+    /// no layer index names them.
+    fn ingest_missing_files(
+        &self,
+        plan: partial::Plan,
+        r: &Reference,
+        registry: &mut Registry,
+        desc: &manifest::Descriptor,
+        diff_id: &str,
+    ) -> Result<(u64, layer::FileBytes)> {
+        let mut open = |range: &std::ops::Range<u64>| registry.open_blob_range(r, desc, range);
+        let bytes = plan.bytes;
+        let mut tar = HashingReader::new(plan.tar(&self.objects, &mut open));
+        let (entries, files) = layer::read_layer_counted(&mut tar, &self.objects)?;
+        std::io::copy(&mut tar, &mut std::io::sink())
+            .map_err(|e| Error::io("cannot read image layer", &e, "try again"))?;
+        // Nobody checked the blob's digest, and every image with this diff_id will use the
+        // layer index: only the exact tar may get it.
+        if tar.digest() != diff_id {
+            return Err(Source::Registry(r).mismatch(diff_id));
+        }
+        self.write_layer_index(diff_id, entries)?;
+        Ok((bytes, files))
     }
 
     /// Read one layer blob: check its digest and diff_id while storing its files.

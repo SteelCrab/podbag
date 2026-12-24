@@ -29,6 +29,23 @@ pub struct Descriptor {
     pub size: u64,
     #[serde(default)]
     pub platform: Option<Platform>,
+    #[serde(default)]
+    pub annotations: Option<ChunkedAnnotations>,
+}
+
+/// The annotations of a zstd:chunked layer, which say where its blob holds the list of its
+/// files and its tar-split. Another blob or manifest has none of them.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ChunkedAnnotations {
+    /// The digest of the list, as it is in the blob (packed).
+    #[serde(rename = "io.github.containers.zstd-chunked.manifest-checksum")]
+    pub list_digest: Option<String>,
+    /// `<offset>:<length>:<unpacked length>:<type>`
+    #[serde(rename = "io.github.containers.zstd-chunked.manifest-position")]
+    pub list_position: Option<String>,
+    /// `<offset>:<length>:<unpacked length>`
+    #[serde(rename = "io.github.containers.zstd-chunked.tarsplit-position")]
+    pub split_position: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

@@ -910,6 +910,7 @@ mod tests {
                 index: 1,
                 digest: LAYER.to_string(),
                 bytes: 10,
+                partial_bytes: None,
                 file_bytes: 30,
                 stored_bytes: 20,
             }),

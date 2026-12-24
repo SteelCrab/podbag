@@ -253,6 +253,7 @@ mod linux_ops {
                 let config = config::load(dirs)?;
                 store.use_mount_method(rootless, config.image_mount);
                 store.use_compression(config.image_compression, config.compress_idle_after);
+                store.use_partial_pull(config.partial_pull);
                 let limit = config.store_limit;
                 let in_use = || images_in_use(dirs);
                 let mut show = |p: Progress| {
@@ -571,15 +572,19 @@ mod linux_ops {
                 index,
                 digest,
                 bytes,
+                partial_bytes,
                 file_bytes,
                 stored_bytes,
             } => PullEvent::LayerDone {
                 index,
                 digest: digest.to_string(),
                 bytes,
+                partial_bytes,
                 file_bytes,
                 stored_bytes,
             },
+            // The layer still comes, whole: nothing for a Docker client.
+            Progress::PartialFailed { .. } => return,
         };
         if let Ok(line) = serde_json::to_string(&ev) {
             eprintln!("{line}");
@@ -622,35 +627,49 @@ mod linux_ops {
                 index,
                 digest,
                 bytes,
+                partial_bytes,
                 file_bytes,
                 stored_bytes,
             } => {
+                let size = super::downloaded(*bytes, *partial_bytes);
                 eprintln!(
                     "{}",
-                    super::layer_done_line(*index, digest, *bytes, *file_bytes, *stored_bytes)
+                    super::layer_done_line(*index, digest, &size, *file_bytes, *stored_bytes)
+                )
+            }
+            Progress::PartialFailed { index, digest, why } => {
+                eprintln!(
+                    "  layer {} {}: downloading all of it, the partial pull failed: {why}",
+                    index + 1,
+                    short(digest)
                 )
             }
         }
     }
 }
 
-/// How `podbag pull` shows a downloaded layer: its size, and how much of its files the
-/// store had already, which a pull of only the missing files could skip.
+/// The size of a downloaded layer; for a partial pull, how much of it was downloaded.
+#[cfg(any(test, target_os = "linux"))]
+fn downloaded(bytes: u64, partial_bytes: Option<u64>) -> String {
+    use crate::image::human_size;
+    match partial_bytes {
+        Some(partial) => format!("{} of {}", human_size(partial), human_size(bytes)),
+        None => human_size(bytes),
+    }
+}
+
+/// How `podbag pull` shows a downloaded layer: its size ([`downloaded`]), and how much of
+/// its files the store had already, which a pull of only the missing files could skip.
 #[cfg(any(test, target_os = "linux"))]
 fn layer_done_line(
     index: usize,
     digest: &str,
-    bytes: u64,
+    size: &str,
     file_bytes: u64,
     stored_bytes: u64,
 ) -> String {
     use crate::image::{human_size, short_id};
-    let mut line = format!(
-        "  layer {} {}: done ({})",
-        index + 1,
-        short_id(digest),
-        human_size(bytes)
-    );
+    let mut line = format!("  layer {} {}: done ({size})", index + 1, short_id(digest));
     if file_bytes > 0 {
         // Rounded down: 100% only when every byte was there.
         let percent = u128::from(stored_bytes) * 100 / u128::from(file_bytes);
@@ -693,18 +712,24 @@ mod tests {
     #[test]
     fn a_downloaded_layer_shows_the_file_bytes_stored_already() {
         let digest = format!("sha256:{}", "ab".repeat(32));
+        let line = |bytes, partial, files, stored| {
+            layer_done_line(2, &digest, &downloaded(bytes, partial), files, stored)
+        };
         assert_eq!(
-            layer_done_line(2, &digest, 30_200_000, 100_700_000, 87_900_000),
+            line(30_200_000, None, 100_700_000, 87_900_000),
             "  layer 3 abababababab: done (30.2MB); 87.9MB of its 101MB of files were \
              stored already (87%)"
         );
-        // Not 100% unless every byte was there.
-        assert!(layer_done_line(0, &digest, 10, 1000, 999).ends_with("(99%)"));
-        // A layer with no file contents shows its size only.
+        // A partial pull shows how much of the layer it downloaded.
         assert_eq!(
-            layer_done_line(0, &digest, 32, 0, 0),
-            "  layer 1 abababababab: done (32B)"
+            line(30_200_000, Some(3_900_000), 100_700_000, 87_900_000),
+            "  layer 3 abababababab: done (3.9MB of 30.2MB); 87.9MB of its 101MB of files \
+             were stored already (87%)"
         );
+        // Not 100% unless every byte was there.
+        assert!(line(10, None, 1000, 999).ends_with("(99%)"));
+        // A layer with no file contents shows its size only.
+        assert_eq!(line(32, None, 0, 0), "  layer 3 abababababab: done (32B)");
     }
 
     #[test]

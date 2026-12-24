@@ -24,6 +24,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 - [Registries](#registries)
   - [Log in and out](#log-in-and-out)
   - [Pull and push](#pull-and-push)
+  - [Partial pulls](#partial-pulls)
   - [How a push works](#how-a-push-works)
   - [Registry proxies](#registry-proxies)
 - [Builds](#builds)
@@ -585,6 +586,30 @@ podbag search --limit 5 nginx
   others use HTTPS.
 - `search` uses Docker Hub's search. `search localhost:5000/name` asks that registry, if it
   has the same search API.
+
+### Partial pulls
+
+- A pull can download only the files that are not stored yet. It is off by default.
+- It works for layers published as zstd:chunked. Podman, Buildah and Skopeo can write them.
+  Most images on Docker Hub are gzip: their layers are always downloaded whole.
+- Turn it on with `partial_pull = true` in `config.toml`. On Linux and macOS,
+  `PODBAG_PARTIAL_PULL=1` turns it on for one command:
+
+```sh
+$ PODBAG_PARTIAL_PULL=1 podbag pull registry.example.com/python:3.13.18
+Pulling registry.example.com/python:3.13.18 (4 layers)
+  layer 1 04441ed33bfd: done (10.1MB of 32.1MB); 79.7MB of its 101MB of files were stored already (78%)
+```
+
+- podbag still downloads a layer whole when that is better: a layer of at most 128 KiB, or
+  one where a partial pull would skip less than a tenth.
+- It also downloads the layer whole when the partial pull fails, for example when the
+  registry does not support range requests. `podbag pull` then shows why, and downloads the
+  other layers of the image whole too.
+- The stored image is the same either way: podbag checks each file it downloads, and the
+  whole layer against the image's config.
+- A partial pull makes more requests (up to 512 for a layer). With a fast connection to a
+  registry that is far away, a full pull can take less time.
 
 ### How a push works
 

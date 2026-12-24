@@ -108,10 +108,20 @@ base, with the same jars:
   the files are hard links, which share their inode's time, and the second release's jars
   have new times.
 
-- Downloads stay the same: registries serve layers, and podbag downloads them whole before
-  it splits them into files. `podbag pull` shows, for each layer it downloads, how many
-  bytes of its files were stored already: what a pull of only the missing files could
-  skip.
+- Downloads stay the same by default: registries serve layers, and podbag downloads them
+  whole before it splits them into files. `podbag pull` shows, for each layer it downloads,
+  how many bytes of its files were stored already.
+- With [`partial_pull`](usage.md#partial-pulls), podbag downloads only the files that are
+  not stored yet, for layers published as zstd:chunked:
+  - the end of such a layer lists its files (sha256, owner, mode and place) and holds its
+    tar without the file contents (the tar-split),
+  - podbag downloads both with a range request and checks them against the manifest,
+  - it asks for the missing files with more range requests, one for files that are close to
+    each other, and checks each file against its sha256,
+  - it puts the layer's tar together again and stores it like any other layer.
+- The digest of a layer that was not downloaded whole cannot be checked. The tar must match
+  the `diff_id` in the image's config instead. If it does not, or anything else fails,
+  podbag downloads the whole layer.
 - Pushes: a layer that the registry does not have already is written again from its
   files, so it gets a new digest, as with `docker save`. A layer that came from the same
   registry is mounted there, not sent.

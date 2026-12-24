@@ -32,6 +32,9 @@ pub struct Config {
     pub image_compression: ImageCompression,
     /// How long an image must stay unused before it is compressed, in seconds.
     pub compress_idle_after: u64,
+    /// Whether a pull downloads only the files that are not stored yet, for layers
+    /// published as zstd:chunked.
+    pub partial_pull: bool,
 }
 
 /// How long an image must stay unused before `image_compression = "idle"` freezes it: 7 days.
@@ -131,6 +134,7 @@ impl Default for Config {
             keeper_linger_ms: 10_000,
             image_compression: ImageCompression::Off,
             compress_idle_after: DEFAULT_COMPRESS_IDLE_AFTER,
+            partial_pull: false,
         }
     }
 }
@@ -168,8 +172,8 @@ fn parse_age(text: &str) -> std::result::Result<u64, String> {
 /// Read `<config>/config.toml` (missing file = defaults). `PODBAG_STORE_LIMIT`,
 /// `PODBAG_MEMORY_BUDGET`, `PODBAG_DEFAULT_SUBNET`, `PODBAG_DEFAULT_IPV6_SUBNET`,
 /// `PODBAG_EMBEDDED_DNS`, `PODBAG_DNS_FILTER`, `PODBAG_IMAGE_MOUNT`,
-/// `PODBAG_KEEPER`, `PODBAG_KEEPER_LINGER_MS`, `PODBAG_IMAGE_COMPRESSION` and `PODBAG_COMPRESS_IDLE_AFTER`
-/// override it.
+/// `PODBAG_KEEPER`, `PODBAG_KEEPER_LINGER_MS`, `PODBAG_IMAGE_COMPRESSION`,
+/// `PODBAG_COMPRESS_IDLE_AFTER` and `PODBAG_PARTIAL_PULL` override it.
 pub fn load(dirs: &Dirs) -> Result<Config> {
     let path = dirs.config.join("config.toml");
     let mut config = match read_text(&path)? {
@@ -380,6 +384,10 @@ fn apply_overrides(config: &mut Config, var: impl Fn(&str) -> Option<String>) ->
         config.embedded_dns =
             parse_switch(&v).map_err(|why| invalid("PODBAG_EMBEDDED_DNS", why))?;
     }
+    if let Some(v) = var("PODBAG_PARTIAL_PULL") {
+        config.partial_pull =
+            parse_switch(&v).map_err(|why| invalid("PODBAG_PARTIAL_PULL", why))?;
+    }
     if let Some(v) = var("PODBAG_DNS_FILTER") {
         config.dns_filter = DnsFilter::parse(&v).map_err(|why| {
             Error::new(
@@ -442,6 +450,7 @@ pub fn parse(text: &str) -> Result<Config> {
                 config.image_compression = ImageCompression::parse(value).map_err(bad)?
             }
             "compress_idle_after" => config.compress_idle_after = parse_age(value).map_err(bad)?,
+            "partial_pull" => config.partial_pull = parse_switch(value).map_err(bad)?,
             "embedded_dns" => config.embedded_dns = parse_switch(value).map_err(bad)?,
             "dns_filter" => config.dns_filter = DnsFilter::parse(value).map_err(bad)?,
             "keeper" => config.keeper = parse_switch(value).map_err(bad)?,
@@ -658,6 +667,19 @@ mod tests {
         let off = |key: &str| (key == "PODBAG_EMBEDDED_DNS").then(|| "0".to_string());
         apply_overrides(&mut config, off).unwrap();
         assert!(!config.embedded_dns);
+    }
+
+    #[test]
+    fn partial_pull_is_opt_in() {
+        assert!(!parse("").unwrap().partial_pull);
+        assert!(parse("partial_pull = true").unwrap().partial_pull);
+        assert!(parse("partial_pull = \"yes\"").is_err());
+        let mut c = Config::default();
+        let env = |k: &str| (k == "PODBAG_PARTIAL_PULL").then(|| "1".to_string());
+        apply_overrides(&mut c, env).unwrap();
+        assert!(c.partial_pull);
+        let bad = |k: &str| (k == "PODBAG_PARTIAL_PULL").then(|| "some".to_string());
+        assert!(apply_overrides(&mut c, bad).is_err());
     }
 
     #[test]
