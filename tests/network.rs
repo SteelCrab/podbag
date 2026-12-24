@@ -9,6 +9,23 @@ fn enabled() -> bool {
 }
 
 #[test]
+fn network_inspect_reports_builtin_host_and_none() {
+    // A fresh store has no record of these two, but `network ls` lists them.
+    let sb = Sandbox::new();
+    for (name, driver) in [("host", "host"), ("none", "null")] {
+        let out = sb
+            .podbag()
+            .args(["network", "inspect", name])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", stderr(&out));
+        let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(v["Name"], name, "{}", stdout(&out));
+        assert_eq!(v["Driver"], driver, "{}", stdout(&out));
+    }
+}
+
+#[test]
 fn runs_alpine_from_docker_hub() {
     if !enabled() {
         return;
