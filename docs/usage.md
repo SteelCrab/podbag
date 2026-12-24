@@ -57,6 +57,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [update](#update)
 - [Checkpoints and restore of containers](#checkpoints-and-restore-of-containers)
   - [Save a container](#save-a-container)
+  - [Restore a container](#restore-a-container)
   - [Check the system](#check-the-system)
   - [What a checkpoint holds](#what-a-checkpoint-holds)
   - [What cannot be saved](#what-cannot-be-saved)
@@ -150,6 +151,7 @@ podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes
 podbag pause web && podbag unpause web       # freeze and continue
 sudo podbag checkpoint web                   # save the running container with its memory
+sudo podbag stop web && sudo podbag restore web   # and let it go on from there
 sudo podbag checkpoint check                 # can this system save containers? (exit code 1 if not)
 podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
@@ -1027,6 +1029,46 @@ sudo podbag checkpoint web                   # prints web
   container to end starts after the save. `kill` and `rm -f` end the container at once, and
   the save fails; `kill` with a signal other than `KILL` waits.
 
+### Restore a container
+
+```sh
+sudo podbag stop web
+sudo podbag restore web                      # prints web
+```
+
+- `podbag restore CONTAINER` lets a stopped container go on from its checkpoint. Its
+  processes continue with the memory that they had then. It is the same container, with its
+  ID, name, settings and log.
+- It needs root and CRIU, like the save. A running container is refused: stop it first.
+- **What the container wrote to its own files after the checkpoint is lost.** It gets the
+  files of the checkpoint back.
+- Volumes and bind mounts keep their current files, which can be newer than the memory of
+  the processes. A database with its files on a volume may not cope with that: use its own
+  backup.
+- The container gets the same addresses on its networks. When another container has one of
+  them now, the restore fails and names that container. The networks must still be there.
+- Listening sockets come back, and published ports answer again. Established TCP connections
+  are closed: clients connect again.
+- The checkpoint is used for one start. A later `podbag start`, or a start by the restart
+  policy, runs the container's command, with the files that the container has then.
+- The checkpoint stays after a restore, so the container can be restored again.
+- The restore unpacks the checkpoint first. Until the container runs, it needs free disk
+  space for the size of the checkpoint file, and once more for the files that the container
+  had changed.
+- Ctrl+C ends the command, but the restore goes on. `podbag stop` and `podbag rm -f` wait
+  for its end, and then end the container.
+- A failed restore changes nothing: the container is stopped, with its newer files and its
+  checkpoint. When CRIU was the reason, its log is in the container's folder
+  (`restore.log`). The error says where.
+
+These things do not come back:
+
+- A file on a volume or bind mount that a process had open must have the size that it had
+  at the checkpoint. If not, CRIU refuses the restore.
+- Open `podbag exec` sessions have ended. A program that one of them left in the background
+  goes on, such as a tmux server.
+- Routes and firewall rules that a program in the container made itself are gone.
+
 ### Check the system
 
 ```sh
@@ -1209,6 +1251,8 @@ still apply. Each enabled container keeps its shim process to serve these reques
   - the first container starts the session, and the last one stops it.
 - Published ports go through each container's helper, in both modes. The container sees
   the gateway as the client's address.
+- The hardware address of a container is `02:42` and its IPv4 address. So the host and the
+  other containers reach it at once after it starts again with the same address.
 
 ## Docker API
 

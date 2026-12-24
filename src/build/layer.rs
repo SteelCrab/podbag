@@ -222,7 +222,7 @@ pub fn write_layer_under(
 /// `rootfs-diff.tar`), contents read from `merged`, which may be a running container's
 /// root: its mount points are written as the upper directory has them, without what is
 /// mounted there. Returns the deleted container paths (`/etc/gone`): each
-/// whiteout, and for an opaque or renamed directory each child of `lower` there that
+/// whiteout, and for an opaque or renamed directory each path of `lower` below it that
 /// `merged` lacks. A renamed directory is written whole, as in [`write_layer`].
 pub fn write_diff(
     upper: &Path,
@@ -381,12 +381,7 @@ impl Writer<'_> {
             let renamed = upper.xattr(&child, &space.name("redirect")).is_some();
             self.entry(merged, &child, None)?;
             if opaque || renamed {
-                for (gone, _) in lower.children(&child)? {
-                    let path = join(&child, &gone);
-                    if merged.stat(&path).is_none() {
-                        deleted.push(format!("/{path}"));
-                    }
-                }
+                hidden(merged, lower, &child, deleted)?;
             }
             if renamed {
                 self.tree(merged, &child, &[])?;
@@ -506,6 +501,27 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// The paths of the image below `rel` that the container does not see, because it made that
+/// directory again (or moved another one there): no whiteout names them. The same directory
+/// can be in both, with other files, at any depth.
+fn hidden(
+    merged: &Root,
+    lower: &Root,
+    rel: &str,
+    deleted: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let is_dir = |st: &Stat| FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+    for (name, image) in lower.children(rel)? {
+        let path = join(rel, &name);
+        match merged.stat(&path) {
+            None => deleted.push(format!("/{path}")),
+            Some(now) if is_dir(&now) && is_dir(&image) => hidden(merged, lower, &path, deleted)?,
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Exactly `.1` bytes: zeros when the file shrank meanwhile.
@@ -828,6 +844,11 @@ mod tests {
         std::fs::create_dir_all(lower.join("cache")).unwrap();
         std::fs::write(lower.join("cache/old"), "o").unwrap();
         std::fs::write(lower.join("cache/kept"), "k0").unwrap();
+        // Made again by the container, at every level: nothing marks the lower ones.
+        std::fs::create_dir_all(up.join("cache/a/b")).unwrap();
+        std::fs::create_dir_all(lower.join("cache/a/b/deep")).unwrap();
+        std::fs::write(lower.join("cache/a/b/deep/old"), "o").unwrap();
+        std::fs::write(lower.join("cache/a/b/old"), "o").unwrap();
         let (p, k) = (
             c_path(&up.join("cache")).unwrap(),
             CString::new("user.overlay.opaque").unwrap(),
@@ -840,8 +861,18 @@ mod tests {
         let mut out = Vec::new();
         let deleted = write_diff(&up, &up, &lower, XattrSpace::User, &mut out).unwrap();
         let names: Vec<String> = entries(&out).into_iter().map(|e| e.0).collect();
-        assert_eq!(names, ["cache", "cache/kept", "etc", "etc/new"]);
-        assert_eq!(deleted, ["/cache/old"]);
+        assert_eq!(
+            names,
+            [
+                "cache",
+                "cache/a",
+                "cache/a/b",
+                "cache/kept",
+                "etc",
+                "etc/new"
+            ]
+        );
+        assert_eq!(deleted, ["/cache/a/b/deep", "/cache/a/b/old", "/cache/old"]);
     }
 
     #[test]

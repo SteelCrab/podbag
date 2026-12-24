@@ -330,11 +330,76 @@ pub(crate) struct Restored {
     pub terminal: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
 }
 
+/// A mount namespace that this process makes for the mounts of a restore and works in from
+/// time to time. When this is dropped, the process is back in the one it came from: a shim
+/// that stays there would keep the host's mounts busy, and the restarter it starts would
+/// mount images where nobody else sees them.
+#[cfg(target_os = "linux")]
+struct MountSpace {
+    home: std::fs::File,
+    inside: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl MountSpace {
+    /// Make it, and go inside. Host mounts still arrive there, and mounts made there stay.
+    fn make() -> std::io::Result<MountSpace> {
+        let current = || std::fs::File::open("/proc/thread-self/ns/mnt");
+        let home = current()?;
+        // SAFETY: unshare has no memory arguments; it changes only this thread.
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let space = MountSpace {
+            inside: current()?,
+            home,
+        };
+        rustix::mount::mount_change(
+            "/",
+            rustix::mount::MountPropagationFlags::REC
+                | rustix::mount::MountPropagationFlags::DOWNSTREAM,
+        )?;
+        Ok(space)
+    }
+
+    fn go(to: &std::fs::File) -> std::io::Result<()> {
+        // SAFETY: neither call has memory arguments, and the namespace is open. The kernel
+        // refuses a thread that shares its working folder with others (the DNS threads).
+        let done = unsafe {
+            libc::unshare(libc::CLONE_FS) == 0
+                && libc::setns(std::os::fd::AsRawFd::as_raw_fd(to), libc::CLONE_NEWNS) == 0
+        };
+        if done {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Run `f` in the mount namespace that this process came from.
+    fn at_home<T>(&self, f: impl FnOnce() -> T) -> std::io::Result<T> {
+        MountSpace::go(&self.home)?;
+        let done = f();
+        MountSpace::go(&self.inside)?;
+        Ok(done)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MountSpace {
+    fn drop(&mut self) {
+        // It worked for `at_home` or is refused for good: the restore itself is not at stake.
+        let _ = MountSpace::go(&self.home);
+    }
+}
+
 /// Restore the checkpoint unpacked in `from.dir` in place of the container's command: the
 /// root filesystem gets the archive's changes, then CRIU restores the processes, as
 /// children of `parent`, into `group`. `stdio` is the container's new output (the write
-/// ends of its pipes; unused with a terminal). Runs in the starter, single-threaded; it
-/// moves this process into a mount namespace of its own.
+/// ends of its pipes; unused with a terminal). A container with a network namespace of its
+/// own gets a new one first: `connect` attaches the namespace of the process it is given,
+/// because CRIU can bring back only sockets whose addresses are there. Runs in the starter,
+/// single-threaded until `connect`.
 #[cfg(target_os = "linux")]
 pub(crate) fn start(
     spec: &ContainerSpec,
@@ -342,6 +407,7 @@ pub(crate) fn start(
     stdio: [std::os::fd::RawFd; 3],
     group: Option<&crate::cgroup::Group>,
     parent: crate::linux::Parent,
+    connect: &mut dyn FnMut(u32) -> Result<()>,
 ) -> Result<Restored> {
     use super::archive;
     use super::criu::{Spawn, Swrk};
@@ -349,8 +415,8 @@ pub(crate) fn start(
         CgroupRoot, CriuCgMode, CriuOpts, CriuReq, CriuReqType, ExtMountMap, InheritFd,
         JoinNamespace,
     };
-    use rustix::mount::{MountPropagationFlags, UnmountFlags};
-    use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+    use rustix::mount::UnmountFlags;
+    use std::os::fd::{AsRawFd, BorrowedFd};
 
     // The CRI server checked this at create; a spec written by hand was not.
     check_target(spec)?;
@@ -361,7 +427,7 @@ pub(crate) fn start(
             Error::io(
                 what.clone(),
                 &e,
-                "see the restore log in the container's restore folder",
+                "check the free disk space and the kernel log (`dmesg`)",
             )
         }
     };
@@ -387,18 +453,14 @@ pub(crate) fn start(
         ));
     };
 
-    // 2. A mount namespace of our own: host mounts still arrive, ours stay here.
-    // SAFETY: unshare has no memory arguments; the starter is single-threaded.
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        return Err(failed("cannot make a mount namespace")(
-            std::io::Error::last_os_error(),
-        ));
-    }
-    rustix::mount::mount_change(
-        "/",
-        MountPropagationFlags::REC | MountPropagationFlags::DOWNSTREAM,
-    )
-    .map_err(|e| failed("cannot make a mount namespace")(e.into()))?;
+    // 2. The network namespace (its process must be made before there are threads), and a
+    // mount namespace for this work.
+    let own_net = if spec.own_netns() {
+        Some(crate::linux::net::NewNetns::make()?)
+    } else {
+        None
+    };
+    let space = MountSpace::make().map_err(failed("cannot make a mount namespace"))?;
 
     // The image volumes, mounted here for CRIU to bind (they go with this namespace).
     let container_dir = dir.parent().unwrap_or(dir);
@@ -455,7 +517,25 @@ pub(crate) fn start(
         }
     }
 
-    // 6. Descriptors CRIU gives the restored processes, from number 4 on.
+    // 6. The network, connected from where this process came from: the DNS threads that it
+    // starts stay in that mount namespace.
+    let netns = match (&own_net, &spec.namespaces.net) {
+        (Some(new), _) => {
+            space
+                .at_home(|| connect(new.pid()))
+                .map_err(failed("cannot leave the restore's mount namespace"))??;
+            Some(
+                crate::linux::net::namespace(new.pid())
+                    .map_err(failed("cannot open the container's network namespace"))?,
+            )
+        }
+        (None, Namespace::Join { path }) => Some(
+            std::fs::File::open(path).map_err(failed("cannot open the pod's network namespace"))?,
+        ),
+        (None, _) => None,
+    };
+
+    // 7. Descriptors CRIU gives the restored processes, from number 4 on.
     let mut inherit: Vec<(i32, BorrowedFd<'_>)> = Vec::new();
     let mut inherit_fd = Vec::new();
     let mut next = 4;
@@ -467,14 +547,6 @@ pub(crate) fn start(
             next += 1;
         }
     }
-    let netns: Option<OwnedFd> = match &spec.namespaces.net {
-        Namespace::Join { path } => Some(
-            std::fs::File::open(path)
-                .map_err(failed("cannot open the pod's network namespace"))?
-                .into(),
-        ),
-        _ => None,
-    };
     if let Some(ns) = &netns {
         inherit.push((next, std::os::fd::AsFd::as_fd(ns)));
         inherit_fd.push(InheritFd {
@@ -494,7 +566,7 @@ pub(crate) fn start(
         })
         .collect();
 
-    // 7. CRIU's restore.
+    // 8. CRIU's restore.
     let open_dir = |p: &Path| std::fs::File::open(p).map_err(failed("cannot open the checkpoint"));
     let restored = (|| {
         let images = open_dir(&dir.join(archive::CHECKPOINT_DIR))?;
@@ -571,7 +643,7 @@ pub(crate) fn start(
         Ok((pid as u32, master))
     })();
 
-    // 8. The root stays mounted in the restored processes' own namespace only.
+    // 9. The root stays mounted in the restored processes' own namespace only.
     unmount();
     let (pid, master) = restored?;
     let _ = std::fs::remove_dir_all(dir.join(archive::CHECKPOINT_DIR));
@@ -611,7 +683,7 @@ fn apply_changes(dir: &Path, merged: &str, dump: &PodbagDump) -> Result<()> {
             ErrorKind::Runtime,
             "cannot apply the checkpoint's file changes",
             why,
-            "see the restore log in the container's restore folder",
+            "check the free disk space, then try again",
         )
     };
     let diff = std::fs::File::open(dir.join(archive::ROOTFS_DIFF)).ok();
@@ -631,30 +703,123 @@ fn apply_changes(dir: &Path, merged: &str, dump: &PodbagDump) -> Result<()> {
         .collect();
     let root =
         std::ffi::CString::new(merged).map_err(|_| fail("a NUL byte in the root path".into()))?;
+    // The child says here why it failed: a starter of the keeper has no other output.
+    let (mut why, mut tell) = std::io::pipe().map_err(|e| fail(e.to_string()))?;
     let pid = crate::linux::fork_as(None, crate::linux::Parent::Caller)
         .map_err(|e| fail(e.to_string()))?;
     if pid == 0 {
         // SAFETY: the forked child of a single-threaded process; it ends with _exit.
-        let code = unsafe {
-            if libc::chroot(root.as_ptr()) != 0 || libc::chdir(c"/".as_ptr()) != 0 {
+        let entered =
+            unsafe { libc::chroot(root.as_ptr()) == 0 && libc::chdir(c"/".as_ptr()) == 0 };
+        let done = if entered {
+            change_files(diff, &deleted, &points)
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        };
+        let code = match done {
+            Ok(()) => 0,
+            Err(e) => {
+                // Not told: the exit code still says that it failed.
+                let _ = std::io::Write::write_all(&mut tell, e.as_bytes());
                 1
-            } else {
-                match change_files(diff, &deleted, &points) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("podbag: cannot apply the checkpoint's file changes: {e}");
-                        1
-                    }
-                }
             }
         };
         // SAFETY: ending the child without running the parent's exit handlers.
         unsafe { libc::_exit(code) };
     }
+    drop(tell);
+    let mut said = String::new();
+    let read = std::io::Read::read_to_string(&mut why, &mut said);
     match crate::linux::wait(pid)? {
         0 => Ok(()),
-        code => Err(fail(format!("the helper ended with {code}"))),
+        code if read.is_err() || said.is_empty() => {
+            Err(fail(format!("the helper ended with {code}")))
+        }
+        _ => Err(fail(said)),
     }
+}
+
+/// Unpack the changed files of `diff` into `root`, as the container had them: FIFOs, devices
+/// and file capabilities too, which a copy (`crate::archive`) leaves out. What is there of
+/// the image gives way, but a directory stays a directory with its files.
+#[cfg(target_os = "linux")]
+fn unpack_changes(root: &Path, diff: impl std::io::Read) -> std::result::Result<(), String> {
+    let mut archive = tar::Archive::new(std::io::BufReader::new(diff));
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_mtime(true);
+    archive.set_preserve_ownerships(true);
+    let entries = archive.entries().map_err(|e| e.to_string())?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        // Without the slash after a directory: with it, a link in its place is followed.
+        let name = entry.path().map_err(|e| e.to_string())?;
+        let name: PathBuf = name.components().collect();
+        unpack_change(root, &name, &mut entry)
+            .map_err(|e| format!("cannot write {}: {e}", Path::new("/").join(&name).display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unpack_change(
+    root: &Path,
+    name: &Path,
+    entry: &mut tar::Entry<'_, impl std::io::Read>,
+) -> std::io::Result<()> {
+    let to = root.join(name);
+    let kind = entry.header().entry_type();
+    if let Ok(there) = std::fs::symlink_metadata(&to) {
+        match (kind.is_dir(), there.is_dir()) {
+            (true, true) => {}
+            (_, true) => std::fs::remove_dir_all(&to)?,
+            (_, false) => std::fs::remove_file(&to)?,
+        }
+    }
+    let mut attributes = Vec::new();
+    if let Some(extensions) = entry.pax_extensions()? {
+        for extension in extensions {
+            let extension = extension?;
+            if let Ok(key) = extension.key()
+                && let Some(name) = key.strip_prefix("SCHILY.xattr.")
+            {
+                attributes.push((name.to_string(), extension.value_bytes().to_vec()));
+            }
+        }
+    }
+    if kind.is_fifo() || kind.is_character_special() || kind.is_block_special() {
+        make_node(&to, entry.header())?;
+    } else if !entry.unpack_in(root)? {
+        return Err(std::io::Error::other("its name leads out of the root"));
+    }
+    // After the owner: a change of the owner takes file capabilities away.
+    for (name, value) in attributes {
+        rustix::fs::lsetxattr(&to, name.as_str(), &value, rustix::fs::XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+/// A FIFO or a device of the tar entry `header`.
+#[cfg(target_os = "linux")]
+fn make_node(to: &Path, header: &tar::Header) -> std::io::Result<()> {
+    use rustix::fs::{CWD, FileType, Mode};
+    let numbers = || -> std::io::Result<_> {
+        Ok(rustix::fs::makedev(
+            header.device_major()?.unwrap_or(0),
+            header.device_minor()?.unwrap_or(0),
+        ))
+    };
+    let (kind, device) = match header.entry_type() {
+        tar::EntryType::Fifo => (FileType::Fifo, 0),
+        tar::EntryType::Char => (FileType::CharacterDevice, numbers()?),
+        _ => (FileType::BlockDevice, numbers()?),
+    };
+    let mode = Mode::from_raw_mode(header.mode()?);
+    rustix::fs::mknodat(CWD, to, kind, mode, device)?;
+    let id = |id: std::io::Result<u64>| u32::try_from(id?).map_err(std::io::Error::other);
+    std::os::unix::fs::lchown(to, Some(id(header.uid())?), Some(id(header.gid())?))?;
+    // The umask had its say in the mode, and a change of the owner takes set-user-ID away.
+    rustix::fs::chmodat(CWD, to, mode, rustix::fs::AtFlags::empty())?;
+    Ok(())
 }
 
 /// Inside the chroot: unpack the diff, remove the deleted paths, make the mount points.
@@ -664,13 +829,8 @@ fn change_files(
     deleted: &[String],
     points: &[(String, bool)],
 ) -> std::result::Result<(), String> {
-    if let Some(mut diff) = diff {
-        let options = crate::archive::PutOptions {
-            copy_uid_gid: true,
-            ..Default::default()
-        };
-        crate::archive::extract(Path::new("/"), "/", &mut diff, &options)
-            .map_err(|e| e.to_string())?;
+    if let Some(diff) = diff {
+        unpack_changes(Path::new("/"), diff)?;
     }
     for path in deleted {
         let path = Path::new(path);
@@ -881,6 +1041,115 @@ mod tests {
         }
     }
 
+    /// A tar of the changes in `upper` over `lower`, as a checkpoint has it.
+    #[cfg(target_os = "linux")]
+    fn diff(upper: &Path, lower: &Path) -> Vec<u8> {
+        use crate::build::layer::{XattrSpace, write_diff};
+        let mut out = Vec::new();
+        write_diff(upper, upper, lower, XattrSpace::User, &mut out).unwrap();
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn changed_files_come_back_as_they_were() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let (image, upper) = (tmp.path().join("image"), tmp.path().join("upper"));
+        let root = tmp.path().join("root");
+        for dir in [&image, &root] {
+            // Before the change: other kinds of files at the same paths.
+            std::fs::create_dir_all(dir.join("kept")).unwrap();
+            std::fs::write(dir.join("kept/of-the-image"), "").unwrap();
+            std::fs::create_dir_all(dir.join("was-dir/below")).unwrap();
+            std::fs::write(dir.join("was-file"), "").unwrap();
+            std::fs::write(dir.join("second"), "").unwrap();
+            symlink("/etc", dir.join("was-link")).unwrap();
+            std::fs::write(dir.join("fifo"), "").unwrap();
+        }
+        std::fs::create_dir_all(upper.join("kept")).unwrap();
+        std::fs::write(upper.join("was-dir"), "now a file").unwrap();
+        std::fs::create_dir_all(upper.join("was-file")).unwrap();
+        std::fs::write(upper.join("was-file/below"), "").unwrap();
+        std::fs::write(upper.join("was-link"), "now a file").unwrap();
+        std::fs::write(upper.join("first"), "linked").unwrap();
+        std::fs::hard_link(upper.join("first"), upper.join("second")).unwrap();
+        let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        std::fs::set_permissions(
+            upper.join("was-dir"),
+            std::fs::Permissions::from_mode(0o4751),
+        )
+        .unwrap();
+        let fifo = std::ffi::CString::new(upper.join("fifo").as_os_str().as_encoded_bytes());
+        // SAFETY: a valid path; mkfifo has no other memory arguments.
+        assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o622) }, 0);
+        let set = |name: &str| {
+            let flags = rustix::fs::XattrFlags::empty();
+            rustix::fs::lsetxattr(upper.join("first"), name, b"value", flags).is_ok()
+        };
+        let attributes = set("user.note");
+
+        unpack_changes(&root, diff(&upper, &image).as_slice()).unwrap();
+        let text = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        assert!(root.join("kept/of-the-image").exists());
+        assert_eq!(text("was-dir"), "now a file");
+        assert_eq!(mode(&root.join("was-dir")), 0o4751);
+        assert!(root.join("was-file/below").exists());
+        assert_eq!(text("was-link"), "now a file");
+        assert!(!root.join("was-link").is_symlink());
+        let details = |name: &str| std::fs::symlink_metadata(root.join(name)).unwrap();
+        assert_eq!(details("first").ino(), details("second").ino());
+        assert_eq!(text("second"), "linked");
+        assert!(details("fifo").file_type().is_fifo());
+        assert_eq!(mode(&root.join("fifo")), mode(&upper.join("fifo")));
+        if attributes {
+            let mut value = [0; 16];
+            let len = rustix::fs::lgetxattr(root.join("first"), "user.note", &mut value).unwrap();
+            assert_eq!(&value[..len], b"value");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root for owners, devices and capabilities: dev/vm.sh test-root"]
+    fn owners_devices_and_capabilities_come_back_as_root() {
+        use std::os::unix::fs::{MetadataExt, lchown};
+        let tmp = tempfile::tempdir().unwrap();
+        let (image, upper) = (tmp.path().join("image"), tmp.path().join("upper"));
+        let root = tmp.path().join("root");
+        for dir in [&image, &upper, &root] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let tool = upper.join("tool");
+        std::fs::write(&tool, "").unwrap();
+        lchown(&tool, Some(1000), Some(1001)).unwrap();
+        // cap_net_raw=ep, version 2.
+        let capability = [1, 0, 0, 2, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let flags = rustix::fs::XattrFlags::empty();
+        rustix::fs::lsetxattr(&tool, "security.capability", &capability, flags).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            upper.join("null"),
+            rustix::fs::FileType::CharacterDevice,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            rustix::fs::makedev(1, 3),
+        )
+        .unwrap();
+        lchown(upper.join("null"), Some(7), Some(8)).unwrap();
+
+        unpack_changes(&root, diff(&upper, &image).as_slice()).unwrap();
+        let details = |name: &str| std::fs::symlink_metadata(root.join(name)).unwrap();
+        assert_eq!((details("tool").uid(), details("tool").gid()), (1000, 1001));
+        let mut value = [0; 32];
+        let at = root.join("tool");
+        let len = rustix::fs::lgetxattr(at, "security.capability", &mut value).unwrap();
+        assert_eq!(value[..len], capability);
+        let null = details("null");
+        assert_eq!(null.rdev(), rustix::fs::makedev(1, 3));
+        assert_eq!(null.mode(), libc::S_IFCHR | 0o600);
+        assert_eq!((null.uid(), null.gid()), (7, 8));
+    }
+
     /// A spec written by hand skips the CRI server's checks: the restore itself refuses,
     /// before it reads the archive or makes a mount namespace.
     #[cfg(target_os = "linux")]
@@ -902,7 +1171,8 @@ mod tests {
         });
         for (s, why) in [(userns, "hostUsers: false"), (oci, "\"runc\"")] {
             let parent = crate::linux::Parent::Caller;
-            let Err(err) = start(&s, &from, [-1; 3], None, parent) else {
+            let mut connect = |_: u32| -> Result<()> { panic!("a network was made") };
+            let Err(err) = start(&s, &from, [-1; 3], None, parent, &mut connect) else {
                 panic!("the restore went on");
             };
             assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");

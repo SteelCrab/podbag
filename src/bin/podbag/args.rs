@@ -268,6 +268,8 @@ pub enum Cmd {
     },
     /// Save a running container: its processes, its memory and its changed files
     Checkpoint(CheckpointArgs),
+    /// Let a stopped container go on from its last checkpoint
+    Restore { container: String },
     /// Freeze every process of containers
     Pause {
         #[arg(required = true)]
@@ -341,7 +343,7 @@ pub enum Cmd {
     #[command(name = "__shim", hide = true)]
     Shim {
         id: String,
-        /// detached or attached
+        /// detached, attached or restored
         #[arg(long)]
         mode: Option<String>,
         #[arg(long)]

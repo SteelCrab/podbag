@@ -380,6 +380,26 @@ pub enum ShimMode {
     Detached,
     /// Output also to its fds 1 and 2, and its fd 0 to the container (`-i`).
     Attached,
+    /// As `Detached`, and the container goes on from its last checkpoint (`podbag restore`)
+    /// instead of running its command.
+    Restored,
+}
+
+impl ShimMode {
+    /// Its name on a command line and in a request to the keeper.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShimMode::Detached => "detached",
+            ShimMode::Attached => "attached",
+            ShimMode::Restored => "restored",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<ShimMode> {
+        [ShimMode::Detached, ShimMode::Attached, ShimMode::Restored]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
 }
 
 /// Start `<helper> __shim <id> --mode …`, in `scope` when given. With `keep_on_failure`
@@ -394,11 +414,7 @@ pub fn spawn_shim(
     mode: ShimMode,
     keep_on_failure: bool,
 ) -> Result<HelperChild> {
-    let mode = match mode {
-        ShimMode::Detached => "detached",
-        ShimMode::Attached => "attached",
-    };
-    let mut args = vec!["__shim", id, "--mode", mode];
+    let mut args = vec!["__shim", id, "--mode", mode.name()];
     if keep_on_failure {
         args.push("--keep-on-failure");
     }
@@ -928,6 +944,14 @@ mod tests {
     use super::*;
     use crate::{Error, ErrorKind};
     use std::path::PathBuf;
+
+    #[test]
+    fn shim_modes_are_named() {
+        for mode in [ShimMode::Detached, ShimMode::Attached, ShimMode::Restored] {
+            assert_eq!(ShimMode::named(mode.name()), Some(mode));
+        }
+        assert_eq!(ShimMode::named("other"), None);
+    }
 
     #[test]
     fn status_messages_have_a_stable_wire_format() {

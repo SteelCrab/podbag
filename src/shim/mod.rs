@@ -46,7 +46,7 @@ pub fn shim_main(id: &str, mode: Option<crate::helper::ShimMode>, keep_on_failur
     };
     // Each start chooses: `run -d` and `start` detach, `run` and `start -a` attach.
     if let Some(mode) = mode {
-        spec.detach = mode == crate::helper::ShimMode::Detached;
+        spec.detach = mode != crate::helper::ShimMode::Attached;
     }
     #[cfg(target_os = "linux")]
     {
@@ -72,7 +72,26 @@ pub fn shim_main(id: &str, mode: Option<crate::helper::ShimMode>, keep_on_failur
                 "start it with `podbag start`",
             ));
         }
+        use crate::checkpoint::in_place;
+        // A restore that was killed on its way: the container has its files back first.
+        if let Err(e) = in_place::recover(&dirs, &spec) {
+            return status.fail(e);
+        }
+        let restoring = mode == Some(crate::helper::ShimMode::Restored);
+        let undo = |spec: &crate::spec::ContainerSpec| {
+            if let Err(e) = in_place::undo(&dirs, spec) {
+                // The next start tries again, and tells its caller.
+                eprintln!("podbag: {e}");
+            }
+        };
+        if restoring && let Err(e) = in_place::prepare(&dirs, &mut spec) {
+            undo(&spec);
+            return status.fail(e);
+        }
         let outcome = supervise::run(&spec, &dirs, &mut status, &_lock);
+        if restoring && !outcome.started {
+            undo(&spec);
+        }
         // A failed `run` leaves no trace, a failed `start` keeps the container; a finished
         // container stays unless --rm. With --rm it goes even when its start failed, like
         // Docker (whose CLI waits for that removal). One that the keeper took over runs on.

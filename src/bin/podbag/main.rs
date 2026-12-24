@@ -996,6 +996,7 @@ fn dispatch(cmd: Cmd) -> i32 {
         } => manage::stats(&containers, all, no_stream),
         Cmd::Top { container, ps_args } => manage::top(&container, &ps_args),
         Cmd::Checkpoint(a) => manage::checkpoint(&a),
+        Cmd::Restore { container } => manage::restore(&container),
         Cmd::Pause { containers } => manage::pause(&containers),
         Cmd::Unpause { containers } => manage::unpause(&containers),
         Cmd::Rename {
@@ -1022,11 +1023,7 @@ fn dispatch(cmd: Cmd) -> i32 {
             mode,
             keep_on_failure,
         } => {
-            let mode = match mode.as_deref() {
-                Some("attached") => Some(podbag::helper::ShimMode::Attached),
-                Some("detached") => Some(podbag::helper::ShimMode::Detached),
-                _ => None,
-            };
+            let mode = mode.as_deref().and_then(podbag::helper::ShimMode::named);
             podbag::shim::shim_main(&id, mode, keep_on_failure)
         }
         Cmd::Store { op } => podbag::store::ops::helper_main(&op),

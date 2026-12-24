@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prepare a GitHub Ubuntu runner for podbag's Kubernetes runtime tests: crictl and critest
-# (cri-tools), the CNI plugins, k3s, runc for the runtime handler tests, and CRIU for the
-# checkpoint tests where Ubuntu has a package of it. After dev/ci/setup.sh.
+# (cri-tools), the CNI plugins, k3s, runc for the runtime handler tests, tmux for a restore
+# test, and CRIU for the checkpoint tests where Ubuntu has a package of it. After
+# dev/ci/setup.sh.
 #
 # usage: dev/ci/setup-cri.sh
 set -euo pipefail
@@ -18,7 +19,7 @@ esac
 fetch() { curl -fsSL --retry 5 --retry-delay 3 "$1"; }
 
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-  runc apparmor iptables >/dev/null
+  runc apparmor iptables tmux >/dev/null
 # The checkpoint tests skip themselves without CRIU.
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends criu \
   >/dev/null 2>&1 || echo "no criu package for this Ubuntu: the checkpoint tests are skipped"

@@ -133,11 +133,7 @@ fn start_within(
     }
     let request = Request::Start {
         id: id.to_string(),
-        mode: match mode {
-            ShimMode::Attached => "attached",
-            ShimMode::Detached => "detached",
-        }
-        .to_string(),
+        mode: mode.name().to_string(),
         keep_on_failure,
         env: super::settings(),
         build,

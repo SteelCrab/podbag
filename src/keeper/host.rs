@@ -711,10 +711,8 @@ impl Keeper {
         if fds.len() != 4 || crate::id::check(&id).is_err() {
             return refuse(&conn, "a start needs a container ID and four descriptors");
         }
-        let mode = match mode.as_str() {
-            "attached" => ShimMode::Attached,
-            "detached" => ShimMode::Detached,
-            _ => return refuse(&conn, "the mode is attached or detached"),
+        let Some(mode) = ShimMode::named(&mode) else {
+            return refuse(&conn, "the mode is attached, detached or restored");
         };
         let Ok((ours, theirs)) = UnixStream::pair() else {
             return refuse(&conn, "the keeper is out of descriptors");

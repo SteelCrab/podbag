@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
-//! `podbag checkpoint`: a running container is saved, and goes on. And `podbag checkpoint
-//! check`. The saves need root and CRIU (`dev/ci/setup-cri.sh` installs it).
+//! `podbag checkpoint`: a running container is saved, and goes on. `podbag restore`: a
+//! stopped container goes on from there. And `podbag checkpoint check`. The saves and
+//! restores need root and CRIU (`dev/ci/setup-cri.sh` installs it).
 
 mod common;
 use common::*;
@@ -119,6 +120,12 @@ fn saved(folder: &Path) -> Vec<String> {
         .filter(|n| n.starts_with("checkpoint"))
         .map(String::from)
         .collect()
+}
+
+fn exists(path: &Path) -> bool {
+    sudo(&["test", "-e", path.to_str().unwrap()])
+        .status
+        .success()
 }
 
 /// What names one archive: a new one has another inode and time.
@@ -306,6 +313,23 @@ fn threads_in_a_container() {
     }
 }
 
+/// This test binary, which is a program for containers too.
+fn me() -> String {
+    std::env::current_exe().unwrap().display().to_string()
+}
+
+/// The options that give a container these programs of this host, with their libraries.
+fn host_programs(programs: &[&str]) -> Vec<String> {
+    let libraries = ok(&Command::new("ldd").args(programs).output().unwrap());
+    let libraries = libraries
+        .split_whitespace()
+        .filter(|w| w.starts_with('/') && !w.ends_with(':'));
+    let paths: std::collections::BTreeSet<&str> =
+        programs.iter().copied().chain(libraries).collect();
+    let mount = |path: &str| ["-v".to_string(), format!("{path}:{path}:ro")];
+    paths.into_iter().flat_map(mount).collect()
+}
+
 /// glibc 2.42 and later makes a guard region for the stack of each thread, and CRIU 4.2 with
 /// its page map cache fails for about one in five such processes. The program is this test
 /// binary, with the libraries of this host.
@@ -314,20 +338,11 @@ fn threads_of_glibc_are_saved() {
     if !ready() {
         return;
     }
-    let me = std::env::current_exe().unwrap();
-    let libraries = ok(&Command::new("ldd").arg(&me).output().unwrap());
-    let mut options = vec![
-        "-e".to_string(),
-        "PODBAG_TEST_THREADS=1".to_string(),
-        "-v".to_string(),
-        format!("{}:/threads:ro", me.display()),
-    ];
-    for path in libraries.split_whitespace().filter(|w| w.starts_with('/')) {
-        options.extend(["-v".to_string(), format!("{path}:{path}:ro")]);
-    }
+    let mut options = host_programs(&[&me()]);
+    options.extend(["-e".to_string(), "PODBAG_TEST_THREADS=1".to_string()]);
     let options: Vec<&str> = options.iter().map(String::as_str).collect();
     let sb = sandbox();
-    let run = "/threads --exact threads_in_a_container --nocapture";
+    let run = format!("{} --exact threads_in_a_container --nocapture", me());
     let script = format!("for n in $(seq 11); do {run} >/dev/null & done; {run} | grep '^[0-9]'");
     for c in ["a", "b"] {
         start(&sb, c, &options, &script);
@@ -357,32 +372,16 @@ fn a_published_port_answers_after_the_save() {
         return;
     }
     let sb = sandbox();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     start(
         &sb,
         "web",
         &["-p", &format!("127.0.0.1:{port}:80")],
         "n=0; while :; do n=$((n+1)); echo \"answer $n\" | nc -l -p 80; done",
     );
-    let number = || {
-        let mut n = 0;
-        wait_until("the port does not answer", || {
-            let got = answer(port);
-            n = got
-                .trim()
-                .strip_prefix("answer ")
-                .map_or(0, |n| n.parse::<u64>().unwrap());
-            n > 0
-        });
-        n
-    };
-    let before = number();
+    let before = number(port);
     ok(&podbag(&sb, &["checkpoint", "web"]));
-    assert!(number() > before, "the server started again");
+    assert!(number(port) > before, "the server started again");
     is_running(&sb, "web");
     let dump = podbag_json(&folder(&sb, "web"));
     assert_eq!(dump["namespaces"]["net"], "own");
@@ -629,6 +628,10 @@ fn a_rootless_container_is_refused() {
         let said = stderr(&out);
         assert!(said.contains("only as root"), "{c}: {said}");
         assert!(said.contains("sudo podbag checkpoint"), "{c}: {said}");
+        let out = run(&["restore", c]);
+        assert_eq!(out.status.code(), Some(125));
+        let said = stderr(&out);
+        assert!(said.contains("only as root"), "{c}: {said}");
     }
 }
 
@@ -1162,9 +1165,7 @@ fn a_container_that_ends_during_its_save() {
     freezer_of(&sb, "c");
     // SIGKILL does not wait.
     ok(&podbag(&sb, &["kill", "c"]));
-    wait_until("it does not end", || {
-        inspect(&sb, "c")["state"]["status"] == "exited"
-    });
+    has_ended(&sb, "c");
     std::fs::remove_file(&hold).unwrap();
     let out = save.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(125));
@@ -1238,4 +1239,773 @@ fn one_save_at_a_time() {
             .status
             .success()
     );
+}
+
+/// The lines of the container's log.
+fn log(sb: &Sandbox, c: &str) -> Vec<String> {
+    let logs = ok(&podbag(sb, &["logs", c]));
+    logs.lines().map(String::from).collect()
+}
+
+/// `podbag checkpoint` of a [`COUNT`] container. Returns what it prints next after a restore:
+/// it may print a little between the command and the moment when it is frozen.
+fn save(sb: &Sandbox, c: &str) -> std::ops::RangeInclusive<u64> {
+    let first = count(sb, c) + 1;
+    ok(&podbag(sb, &["checkpoint", c]));
+    first..=count(sb, c) + 1
+}
+
+/// `podbag restore` of a [`COUNT`] container: it goes on after its last [`save`].
+fn restored(sb: &Sandbox, c: &str, next: &std::ops::RangeInclusive<u64>) {
+    let before = log(sb, c).len();
+    assert_eq!(ok(&podbag(sb, &["restore", c])), c);
+    wait_until("it does not go on", || log(sb, c).len() > before + 2);
+    let after: Vec<u64> = log(sb, c)[before..]
+        .iter()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert!(next.contains(&after[0]), "{after:?} after {next:?}");
+    assert!(after.is_sorted_by(|a, b| a + 1 == *b), "{after:?}");
+    is_running(sb, c);
+}
+
+fn has_ended(sb: &Sandbox, c: &str) {
+    wait_until("it does not end", || {
+        inspect(sb, c)["state"]["status"] == "exited"
+    });
+}
+
+/// What the restore works with in the container's folder: nothing is left of it.
+fn no_rest(folder: &Path) {
+    let names = ok(&sudo(&["ls", folder.to_str().unwrap()]));
+    assert!(!names.contains("restore"), "{names}");
+}
+
+/// What a line of shell in the container prints.
+fn exec(sb: &Sandbox, c: &str, script: &str) -> String {
+    ok(&podbag(sb, &["exec", c, "sh", "-c", script]))
+}
+
+#[test]
+fn a_restored_container_goes_on() {
+    if !ready() {
+        return;
+    }
+    // With the keeper, and with a shim of its own.
+    for keeper in ["1", "0"] {
+        let sb = {
+            let mut sb = sandbox();
+            sb.env.push(("PODBAG_KEEPER".into(), keeper.into()));
+            sb
+        };
+        let volume = sb.tmp.path().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        let mount = format!("{}:/data", volume.display());
+        let files = "echo 1 >/kept; echo 1 >/changed; echo 1 >/data/theirs; rm /etc/motd; \
+                     mkfifo /pipe; ln -f /etc/passwd /etc/group; echo 1 >/m/tmp; \
+                     rm -r /var/cache /usr/share; mkdir -p /usr/share/apk; chmod 4711 /kept";
+        start(
+            &sb,
+            "web",
+            &["-v", &mount, "--tmpfs", "/m", "--hostname", "here"],
+            &format!("{files}; {COUNT}"),
+        );
+        wait_until("no output", || count(&sb, "web") > 2);
+        let look = "cat /kept /changed /m/tmp; hostname; stat -c '%A %h' /kept /pipe /etc/group; \
+                    cd /; find /usr/share /var /etc/motd 2>&1 || :";
+        let files = exec(&sb, "web", look);
+        assert!(
+            files.starts_with("1\n1\n1\nhere\n-rws--x--x 1\nprw"),
+            "{files}"
+        );
+        let next = save(&sb, "web");
+        let folder = folder(&sb, "web");
+        let archive = identity(&folder);
+        let old = inspect(&sb, "web");
+
+        exec(
+            &sb,
+            "web",
+            "echo 2 >/changed; echo 2 >/data/theirs; echo 2 >/new; rm /kept /m/tmp; mkdir /etc/motd",
+        );
+        // The save is not given up by the stop.
+        ok(&podbag(&sb, &["stop", "-t", "0", "web"]));
+        restored(&sb, "web", &next);
+        assert_eq!(exec(&sb, "web", look), files);
+        assert_eq!(
+            exec(&sb, "web", "ls /new 2>&1 || :"),
+            "ls: /new: No such file or directory"
+        );
+        // A volume is not in a checkpoint.
+        assert_eq!(exec(&sb, "web", "cat /data/theirs"), "2");
+        let new = inspect(&sb, "web");
+        for (key, of) in [
+            ("id", ""),
+            ("name", ""),
+            ("ip", "state"),
+            ("created", "state"),
+        ] {
+            let value = |v: &Value| {
+                if of.is_empty() {
+                    v[key].clone()
+                } else {
+                    v[of][key].clone()
+                }
+            };
+            assert!(!value(&old).is_null());
+            assert_eq!(value(&old), value(&new), "{key}");
+        }
+        assert_ne!(old["state"]["pid"], new["state"]["pid"]);
+        assert_eq!(new["restart_count"], 0);
+        no_rest(&folder);
+
+        // For one start: the next one runs the command. The checkpoint stays.
+        exec(&sb, "web", "echo later >/later");
+        ok(&podbag(&sb, &["stop", "-t", "0", "web"]));
+        ok(&podbag(&sb, &["start", "web"]));
+        wait_until("it did not start again", || {
+            log(&sb, "web").iter().filter(|n| *n == "1").count() == 2
+        });
+        assert_eq!(exec(&sb, "web", "cat /later"), "later");
+        assert_eq!(identity(&folder), archive);
+        // A container that ended by itself, or was killed, goes on, too.
+        ok(&podbag(&sb, &["kill", "web"]));
+        has_ended(&sb, "web");
+        restored(&sb, "web", &next);
+        assert_eq!(exec(&sb, "web", look), files);
+        // What runs now can be saved again.
+        let next = save(&sb, "web");
+        ok(&podbag(&sb, &["stop", "-t", "0", "web"]));
+        restored(&sb, "web", &next);
+        no_rest(&folder);
+    }
+}
+
+/// Not a test of its own: a server for containers. It listens on its address, not on all
+/// addresses, and only its memory knows how often it has answered.
+#[test]
+fn server_in_a_container() {
+    if std::env::var_os("PODBAG_TEST_SERVER").is_none() {
+        return;
+    }
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.2.1:9").unwrap();
+    let own = socket.local_addr().unwrap().ip();
+    let listener = std::net::TcpListener::bind((own, 80)).unwrap();
+    for (n, client) in (1..).zip(listener.incoming()) {
+        // A client that left is no reason to end.
+        let _ = writeln!(client.unwrap(), "answer {n}");
+    }
+}
+
+/// A free port of this host.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// The number that a server at `port` of this host says.
+fn number(port: u16) -> u64 {
+    let mut n = 0;
+    wait_until("the port does not answer", || {
+        let got = answer(port);
+        n = got
+            .trim()
+            .strip_prefix("answer ")
+            .map_or(0, |n| n.parse().unwrap());
+        n > 0
+    });
+    n
+}
+
+#[test]
+fn a_restored_server_answers_at_its_old_address() {
+    if !ready() {
+        return;
+    }
+    for dns in ["0", "1"] {
+        let mut sb = sandbox();
+        sb.env.push(("PODBAG_EMBEDDED_DNS".into(), dns.into()));
+        ok(&podbag(&sb, &["network", "create", "front"]));
+        ok(&podbag(&sb, &["network", "create", "back"]));
+        let (port, me) = (free_port(), me());
+        let publish = format!("127.0.0.1:{port}:80");
+        let mut options = vec!["run", "-d", "--name", "web", "-p", &publish];
+        options.extend(["--network", "front", "-e", "PODBAG_TEST_SERVER=1"]);
+        let programs = host_programs(&[&me]);
+        options.extend(programs.iter().map(String::as_str));
+        options.extend([
+            IMAGE,
+            &me,
+            "--exact",
+            "server_in_a_container",
+            "--nocapture",
+        ]);
+        // Its address is not the first one that is free after its stop.
+        start(&sb, "other", &["--network", "front"], "sleep 1000");
+        ok(&podbag(&sb, &options));
+        ok(&podbag(&sb, &["network", "connect", "back", "web"]));
+        start(&sb, "peer", &["--network", "front"], "sleep 1000");
+        assert_eq!(number(port), 1);
+        assert_eq!(number(port), 2);
+        ok(&podbag(&sb, &["checkpoint", "web"]));
+        let ip = inspect(&sb, "web")["state"]["ip"].clone();
+        assert_eq!(number(port), 3);
+        ok(&podbag(&sb, &["rm", "-f", "other"]));
+        ok(&podbag(&sb, &["stop", "-t", "0", "web"]));
+
+        assert_eq!(ok(&podbag(&sb, &["restore", "web"])), "web");
+        assert_eq!(number(port), 3);
+        assert_eq!(number(port), 4);
+        assert_eq!(inspect(&sb, "web")["state"]["ip"], ip);
+        // The names of the network work in both directions.
+        let get = "nc -w 5 web 80 </dev/null";
+        assert_eq!(exec(&sb, "peer", get), "answer 5");
+        exec(
+            &sb,
+            "web",
+            "ping -c 1 -W 5 peer && ping -c 1 -W 5 127.0.0.1",
+        );
+        let resolver = exec(&sb, "web", "cat /etc/resolv.conf");
+        assert_eq!(resolver.contains("127.0.0.11"), dns == "1", "{resolver}");
+        if dns == "1" {
+            exec(&sb, "web", "nslookup peer 127.0.0.11");
+            exec(&sb, "peer", "nslookup web 127.0.0.11");
+        }
+        // Both networks are there.
+        let links = exec(&sb, "web", "ls /sys/class/net");
+        assert!(links.contains("eth0") && links.contains("eth1"), "{links}");
+    }
+}
+
+/// Not a test of its own: `a_restored_terminal_can_be_attached` runs it as root.
+#[test]
+fn attached_to_a_terminal() {
+    use std::io::Read;
+    let Ok(container) = std::env::var("PODBAG_TEST_ATTACH") else {
+        return;
+    };
+    let handle = podbag::ContainerHandle::get(&container).unwrap();
+    let (mut output, input) = handle.attach_terminal().unwrap();
+    let mut input = std::fs::File::from(input);
+    let mut say = |line: &str, until: &str| {
+        input.write_all(line.as_bytes()).unwrap();
+        let mut got = String::new();
+        while !got.contains(until) {
+            let mut buf = [0; 1024];
+            let n = output.read(&mut buf).unwrap();
+            assert!(n > 0, "no {until:?} in {got:?}");
+            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    };
+    say("echo now-$((kept+2))\r", "now-6");
+    // The terminal has the size of the new client.
+    handle.resize(33, 101).unwrap();
+    say("stty size\r", "33 101");
+    // Keys that send signals work: it is the terminal of the shell still.
+    say("sleep 1000\r", "sleep 1000\r\n");
+    std::thread::sleep(Duration::from_millis(300));
+    say("\x03", "# ");
+    say("exit 7\r", "exit 7");
+}
+
+#[test]
+fn a_restored_terminal_can_be_attached() {
+    if !ready() {
+        return;
+    }
+    for keeper in ["1", "0"] {
+        let mut sb = sandbox();
+        sb.env.push(("PODBAG_KEEPER".into(), keeper.into()));
+        let mut cmd = sb.podbag();
+        cmd.args(["run", "-it", "--name", "sh", IMAGE, "sh"]);
+        let (mut run, mut term) = on_terminal(cmd, 24, 80);
+        read_until(&mut term, "# ", LIMIT);
+        term.write_all(b"kept=4; echo is-$((kept+1))\r").unwrap();
+        read_until(&mut term, "is-5", LIMIT);
+        ok(&podbag(&sb, &["checkpoint", "sh"]));
+        ok(&podbag(&sb, &["kill", "sh"]));
+        run.wait().unwrap();
+        has_ended(&sb, "sh");
+
+        assert_eq!(ok(&podbag(&sb, &["restore", "sh"])), "sh");
+        let mut attach = Command::new("sudo");
+        attach
+            .args(["-n", "env", "PODBAG_TEST_ATTACH=sh"])
+            .arg(format!("PODBAG_DATA_DIR={}", sb.data().display()))
+            .arg(format!("PODBAG_RUNTIME_DIR={}", sb.runtime().display()))
+            .args([&me(), "--exact", "attached_to_a_terminal", "--nocapture"]);
+        ok(&attach.output().unwrap());
+        wait_until("the shell does not end", || {
+            inspect(&sb, "sh")["state"]["exit_code"] == 7
+        });
+        assert!(log(&sb, "sh").iter().any(|l| l.contains("now-6")));
+    }
+}
+
+#[test]
+fn a_restored_tmux_session_goes_on() {
+    if !ready() {
+        return;
+    }
+    let (tmux, bash) = ("/usr/bin/tmux", "/usr/bin/bash");
+    if !Path::new(tmux).exists() || !Path::new(bash).exists() {
+        eprintln!("skipped: tmux and bash are not installed here");
+        return;
+    }
+    let sb = sandbox();
+    let mut options = host_programs(&[tmux, bash]);
+    for dir in ["/usr/share/terminfo", "/lib/terminfo", "/usr/lib/locale"] {
+        if Path::new(dir).exists() {
+            options.extend(["-v".to_string(), format!("{dir}:{dir}:ro")]);
+        }
+    }
+    // CRIU cannot save the `sh` of Alpine in tmux.
+    for env in ["LANG=C.UTF-8", "SHELL=/usr/bin/bash"] {
+        options.extend(["-e".to_string(), env.to_string()]);
+    }
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let session = "tmux new-session -d -s main -x 80 -y 24; exec sleep 1000";
+    start(&sb, "t", &options, session);
+    let tmux = |args: &[&str]| {
+        let mut all = vec!["exec", "t", "tmux"];
+        all.extend_from_slice(args);
+        podbag(&sb, &all)
+    };
+    let screen = || stdout(&tmux(&["capture-pane", "-p", "-t", "main"]));
+    let sees = |what: &str| wait_until(what, || screen().contains(what));
+    wait_until("no session", || tmux(&["has-session"]).status.success());
+    ok(&tmux(&[
+        "send-keys",
+        "-t",
+        "main",
+        "kept=41; echo is-$((kept+1))",
+        "Enter",
+    ]));
+    sees("is-42");
+    // A program in the foreground of the shell in tmux.
+    ok(&tmux(&["send-keys", "-t", "main", "cat", "Enter"]));
+    wait_until("cat does not start", || {
+        let command = "#{pane_current_command}";
+        stdout(&tmux(&["display", "-p", "-t", "main", command])) == "cat"
+    });
+    ok(&tmux(&["send-keys", "-t", "main", "line", "Enter"]));
+    sees("line\nline");
+    ok(&podbag(&sb, &["checkpoint", "t"]));
+    ok(&tmux(&["kill-server"]));
+    ok(&podbag(&sb, &["stop", "-t", "0", "t"]));
+
+    ok(&podbag(&sb, &["restore", "t"]));
+    sees("is-42");
+    ok(&tmux(&["send-keys", "-t", "main", "more", "Enter"]));
+    sees("more\nmore");
+    ok(&tmux(&[
+        "send-keys",
+        "-t",
+        "main",
+        "C-d",
+        "echo now-$((kept+2))",
+        "Enter",
+    ]));
+    sees("now-43");
+    // A client on a terminal of its own.
+    let mut cmd = sb.podbag();
+    cmd.args(["exec", "-it", "-e", "TERM=xterm", "t"])
+        .args(["tmux", "attach", "-t", "main"]);
+    let (mut client, mut term) = on_terminal(cmd, 24, 80);
+    read_until(&mut term, "now-43", LIMIT);
+    term.write_all(b"\x02d").unwrap();
+    read_until(&mut term, "detached", LIMIT);
+    assert!(client.wait().unwrap().success());
+}
+
+#[test]
+fn containers_without_a_bridge_are_restored() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    let port = free_port();
+    for network in ["none", "host"] {
+        // Its own loopback works, or the host's.
+        let serve = format!("while :; do echo here | nc -l -s 127.0.0.1 -p {port}; done &");
+        start(
+            &sb,
+            network,
+            &["--network", network],
+            &format!("{serve} {COUNT}"),
+        );
+        wait_until("no output", || count(&sb, network) > 2);
+        let next = save(&sb, network);
+        ok(&podbag(&sb, &["stop", "-t", "0", network]));
+        restored(&sb, network, &next);
+        let get = format!("nc -w 5 127.0.0.1 {port} </dev/null");
+        assert_eq!(exec(&sb, network, &get), "here");
+        if network == "host" {
+            // The loop starts the next `nc` in a moment.
+            wait_until("no answer", || answer(port).trim() == "here");
+        } else {
+            assert_eq!(answer(port), "");
+        }
+        let links = exec(&sb, network, "ls /sys/class/net");
+        assert_eq!(links == "lo", network == "none", "{links}");
+        ok(&podbag(&sb, &["rm", "-f", network]));
+    }
+}
+
+/// `podbag restore <container>` with this CRIU.
+fn restore_with(sb: &Sandbox, criu: &str, c: &str) -> Command {
+    let mut cmd = sb.podbag();
+    // The first is `-n env`: this goes to podbag.
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_owned()).collect();
+    cmd = Command::new("sudo");
+    cmd.args(&args[..2])
+        .arg(format!("PODBAG_CRIU={criu}"))
+        .args(&args[2..])
+        .args(["restore", c])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+#[test]
+fn a_failed_restore_leaves_the_container_as_it_was() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    ok(&podbag(&sb, &["network", "create", "front"]));
+    let port = free_port();
+    let volume = sb.tmp.path().join("volume");
+    std::fs::create_dir(&volume).unwrap();
+    std::fs::write(volume.join("open"), "1").unwrap();
+    let (publish, mount) = (
+        format!("127.0.0.1:{port}:80"),
+        format!("{}:/data", volume.display()),
+    );
+    start(
+        &sb,
+        "c",
+        &["-p", &publish, "--network", "front", "-v", &mount],
+        &format!("exec 4</data/open; {COUNT}"),
+    );
+    wait_until("no output", || count(&sb, "c") > 2);
+    let next = save(&sb, "c");
+    let folder = folder(&sb, "c");
+    let archive = identity(&folder);
+    exec(&sb, "c", "echo after >/after; rm /etc/motd");
+    let ip = inspect(&sb, "c")["state"]["ip"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+    let state = inspect(&sb, "c");
+    let changes = ok(&podbag(&sb, &["diff", "c"]));
+    assert!(
+        changes.contains("A /after") && changes.contains("D /etc/motd"),
+        "{changes}"
+    );
+    let refused = |out: &Output, why: &[&str]| {
+        assert_eq!(out.status.code(), Some(125));
+        assert_eq!(stdout(out), "");
+        let said = stderr(out);
+        for why in why {
+            assert!(said.contains(why), "no {why:?} in {said}");
+        }
+        assert_eq!(inspect(&sb, "c"), state);
+        assert_eq!(ok(&podbag(&sb, &["diff", "c"])), changes);
+        assert_eq!(identity(&folder), archive);
+        let names = ok(&sudo(&["ls", folder.to_str().unwrap()]));
+        assert!(names.lines().any(|n| n == "stopped"), "{names}");
+        assert!(!names.contains("restore.work"), "{names}");
+    };
+
+    // CRIU fails, at once and in the middle.
+    let crash = criu_after(&sb, "crash", "exit 1");
+    let out = restore_with(&sb, &crash, "c").output().unwrap();
+    refused(&out, &["cannot restore container c", "CRIU"]);
+    std::fs::write(volume.join("open"), "another size").unwrap();
+    let out = podbag(&sb, &["restore", "c"]);
+    let log = folder.join("restore.log");
+    refused(
+        &out,
+        &[
+            "another size than at the checkpoint",
+            log.to_str().unwrap(),
+            "as it was",
+        ],
+    );
+    assert!(
+        sudo(&["test", "-s", log.to_str().unwrap()])
+            .status
+            .success()
+    );
+    std::fs::write(volume.join("open"), "1").unwrap();
+    // There is none.
+    let out = restore_with(&sb, "/nowhere/criu", "c").output().unwrap();
+    refused(&out, &["PODBAG_CRIU is /nowhere/criu"]);
+    // Its port is taken.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    refused(
+        &podbag(&sb, &["restore", "c"]),
+        &[&port.to_string(), "in use"],
+    );
+    drop(taken);
+    // Its address is.
+    start(
+        &sb,
+        "other",
+        &["--network", "front", "--ip", &ip],
+        "sleep 1000",
+    );
+    refused(
+        &podbag(&sb, &["restore", "c"]),
+        &[&ip, "container other", "network front"],
+    );
+    ok(&podbag(&sb, &["rm", "-f", "other"]));
+
+    // After all that it can be restored, and started.
+    restored(&sb, "c", &next);
+    no_rest(&folder);
+    ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+    ok(&podbag(&sb, &["start", "c"]));
+    wait_until("it does not start", || log_ones(&sb, "c") == 2);
+}
+
+/// How often a [`COUNT`] container began.
+fn log_ones(sb: &Sandbox, c: &str) -> usize {
+    log(sb, c).iter().filter(|n| *n == "1").count()
+}
+
+/// The process that has this lock in the container's folder, not a child of it.
+fn holder(folder: &Path, lock: &str) -> String {
+    let holders = sudo(&["fuser", folder.join(lock).to_str().unwrap()]);
+    stdout(&holders)
+        .split_whitespace()
+        .min_by_key(|pid| pid.parse::<u32>().unwrap())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The process that restores a container, once it waits for its CRIU, the program `criu`.
+fn restorer(folder: &Path, criu: &str) -> String {
+    let mut pid = String::new();
+    wait_until("no restore started", || {
+        // CRIU is a child of the restorer, or of its keeper: the restorer has the lock.
+        let running = Command::new("pgrep").args(["-f", criu]).output().unwrap();
+        if stdout(&running).is_empty() || !exists(&folder.join("restore.work/upper")) {
+            return false;
+        }
+        pid = holder(folder, "shim.lock");
+        !pid.is_empty()
+    });
+    pid
+}
+
+#[test]
+fn a_restore_that_is_killed_can_be_repeated() {
+    if !ready() {
+        return;
+    }
+    for keeper in [true, false] {
+        let mut sb = sandbox();
+        let own = if keeper { "1" } else { "0" };
+        sb.env.push(("PODBAG_KEEPER".into(), own.into()));
+        start(&sb, "c", &[], COUNT);
+        wait_until("no output", || count(&sb, "c") > 2);
+        let next = save(&sb, "c");
+        let folder = folder(&sb, "c");
+        exec(&sb, "c", "echo after >/after");
+        ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+        let (criu, hold) = held_criu(&sb);
+        let kill = |command_too: bool| {
+            std::fs::write(&hold, "").unwrap();
+            let restore = restore_with(&sb, &criu, "c").spawn().unwrap();
+            let restorer = restorer(&folder, &criu);
+            if command_too {
+                ok(&sudo(&[
+                    "kill",
+                    "-KILL",
+                    &holder(&folder, "checkpoint.lock"),
+                ]));
+            }
+            ok(&sudo(&["kill", "-KILL", &restorer]));
+            std::fs::remove_file(&hold).unwrap();
+            let out = restore.wait_with_output().unwrap();
+            assert!(!out.status.success());
+            // The command puts the old files back; without it, the next one does.
+            assert_eq!(exists(&folder.join("restore.work")), command_too);
+            assert_eq!(inspect(&sb, "c")["state"]["status"], "exited");
+        };
+        // Whatever comes next finds the files as they were.
+        for command_too in [false, true] {
+            kill(command_too);
+            let changes = ok(&podbag(&sb, &["diff", "c"]));
+            assert!(changes.contains("A /after"), "{changes}");
+            no_rest(&folder);
+        }
+        kill(true);
+        ok(&podbag(&sb, &["start", "c"]));
+        wait_until("it does not start", || log_ones(&sb, "c") == 2);
+        assert_eq!(exec(&sb, "c", "cat /after"), "after");
+        no_rest(&folder);
+        ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+        kill(true);
+        restored(&sb, "c", &next);
+        exec(&sb, "c", "test ! -e /after");
+        no_rest(&folder);
+        // One that goes while it is half restored leaves nothing.
+        let cgroup = cgroup(&sb, "c");
+        ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+        kill(true);
+        assert!(Path::new(&cgroup).exists());
+        ok(&podbag(&sb, &["rm", "c"]));
+        assert!(!exists(&folder));
+        assert!(!Path::new(&cgroup).exists());
+    }
+}
+
+#[test]
+fn a_stop_and_a_removal_wait_for_the_restore() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    start(&sb, "c", &[], &format!("{HANDLER} {COUNT_ALONE}"));
+    wait_until("no output", || count(&sb, "c") > 1);
+    ok(&podbag(&sb, &["checkpoint", "c"]));
+    ok(&podbag(&sb, &["kill", "c"]));
+    has_ended(&sb, "c");
+    let (criu, hold) = held_criu(&sb);
+    std::fs::write(&hold, "").unwrap();
+    let restore = restore_with(&sb, &criu, "c").spawn().unwrap();
+    restorer(&folder(&sb, "c"), &criu);
+    let mut stop = sb
+        .podbag()
+        .args(["stop", "c"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Nothing else starts it meanwhile, or restores it a second time.
+    let out = podbag(&sb, &["start", "c"]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(stderr(&out).contains("already running"), "{}", stderr(&out));
+    assert!(stop.try_wait().unwrap().is_none(), "the stop did not wait");
+    std::fs::remove_file(&hold).unwrap();
+    assert_eq!(ok(&restore.wait_with_output().unwrap()), "c");
+    assert!(stop.wait().unwrap().success());
+    let state = &inspect(&sb, "c")["state"];
+    assert_eq!(
+        (&state["status"], &state["exit_code"]),
+        (&"exited".into(), &0.into())
+    );
+    assert_eq!(log(&sb, "c").last().unwrap(), "flushed");
+
+    // `rm -f` waits, too, and longer than for a start (10 seconds). Then it ends the container.
+    std::fs::write(&hold, "").unwrap();
+    let restore = restore_with(&sb, &criu, "c").spawn().unwrap();
+    let folder = folder(&sb, "c");
+    restorer(&folder, &criu);
+    let mut remove = sb.podbag().args(["rm", "-f", "c"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(11));
+    assert!(remove.try_wait().unwrap().is_none(), "rm did not wait");
+    std::fs::remove_file(&hold).unwrap();
+    assert!(remove.wait().unwrap().success());
+    restore.wait_with_output().unwrap();
+    assert!(!exists(&folder));
+}
+
+#[test]
+fn what_cannot_be_restored_is_refused() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    let refused = |c: &str, why: &str, fix: &str| {
+        let out = podbag(&sb, &["restore", c]);
+        assert_eq!(out.status.code(), Some(125), "{c}");
+        let said = stderr(&out);
+        assert!(said.contains(why) && said.contains(fix), "{c}: {said}");
+        assert_eq!(stdout(&out), "");
+    };
+    refused("nobody", "nobody", "podbag ps -a");
+    start(&sb, "c", &[], COUNT_ALONE);
+    wait_until("no output", || count(&sb, "c") > 1);
+    refused("c", "it is running", "podbag stop c");
+    ok(&podbag(&sb, &["pause", "c"]));
+    refused("c", "it is paused", "podbag stop c");
+    ok(&podbag(&sb, &["unpause", "c"]));
+    counts_on(&sb, "c");
+    ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+    refused("c", "it has no checkpoint", "podbag checkpoint c");
+    ok(&podbag(&sb, &["create", "--name", "new", IMAGE, "true"]));
+    refused("new", "it has no checkpoint", "podbag checkpoint new");
+}
+
+/// CRIU runs as root, and makes the restored processes.
+#[test]
+fn a_restored_process_has_its_old_rights() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    let cases: [(&str, &[&str]); 4] = [
+        ("user", &["--user", "1000:1000", "-w", "/tmp"]),
+        ("less", &["--cap-drop", "ALL", "--read-only"]),
+        ("new", &["--security-opt", "no-new-privileges", "-m", "64m"]),
+        ("all", &["--privileged"]),
+    ];
+    for (c, options) in cases {
+        start(&sb, c, options, COUNT);
+        wait_until("no output", || count(&sb, c) > 2);
+        let look = "grep -E '^(Uid|Gid|Groups|Cap|NoNew|Seccomp)' /proc/1/status; \
+                    readlink /proc/1/cwd; tr '\\0' '\\n' </proc/1/environ; \
+                    cat /sys/fs/cgroup/memory.max; touch /new 2>&1 || :; \
+                    head -c 1 /dev/kmsg 2>&1 | head -c 40; \
+                    awk '{ print $5, $6, $9 }' /proc/1/mountinfo | sort";
+        let before = exec(&sb, c, look);
+        assert!(before.contains("CapEff:"), "{before}");
+        let next = save(&sb, c);
+        ok(&podbag(&sb, &["stop", "-t", "0", c]));
+        restored(&sb, c, &next);
+        assert_eq!(exec(&sb, c, look), before, "{c}");
+        ok(&podbag(&sb, &["rm", "-f", c]));
+    }
+}
+
+/// The restart policy and the health check of a restored container work as after a start.
+#[test]
+fn a_restored_container_is_watched() {
+    if !ready() {
+        return;
+    }
+    let sb = sandbox();
+    start(
+        &sb,
+        "c",
+        &[
+            "--restart=on-failure:3",
+            "--health-cmd=test -e /healthy",
+            "--health-interval=200ms",
+            "--health-retries=1",
+        ],
+        &format!("touch /healthy; {COUNT}"),
+    );
+    let health = |wanted: &str| {
+        wait_until(wanted, || inspect(&sb, "c")["health"]["status"] == wanted);
+    };
+    wait_until("no output", || count(&sb, "c") > 2);
+    health("healthy");
+    let next = save(&sb, "c");
+    ok(&podbag(&sb, &["stop", "-t", "0", "c"]));
+    restored(&sb, "c", &next);
+    health("healthy");
+    exec(&sb, "c", "rm /healthy");
+    health("unhealthy");
+    // It ends by itself: its command runs again, with the files that it has now.
+    let pid = inspect(&sb, "c")["state"]["pid"].to_string();
+    ok(&sudo(&["kill", "-KILL", &pid]));
+    wait_until("it does not start again", || log_ones(&sb, "c") == 2);
+    wait_until("no count", || inspect(&sb, "c")["restart_count"] == 1);
+    health("healthy");
 }

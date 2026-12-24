@@ -629,6 +629,13 @@ fn child(
         {
             libc::_exit(127);
         }
+        // CRIU does not set the supplementary groups of a process that had none: the restored
+        // one would have CRIU's, which are root's. (The raw call: glibc's takes a lock.)
+        if libc::geteuid() == 0
+            && libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<libc::gid_t>()) != 0
+        {
+            libc::_exit(127);
+        }
         for (slot, (to, from)) in moved.iter_mut().zip(places) {
             let high = libc::fcntl(*from, libc::F_DUPFD_CLOEXEC, above);
             if high < 0 {
