@@ -211,7 +211,9 @@ fn dispatch(args: Vec<OsString>) -> Result<()> {
     match options.action {
         Action::Up { .. } => project.up(&client, None),
         Action::Down { volumes, timeout } => project.down(&client, volumes, timeout),
-        Action::Ps { all, format } => project.ps(&client, all, format.as_deref()),
+        Action::Ps { all, format } => {
+            project.ps(&client, all, format.as_deref(), io::stdout().lock())
+        }
         Action::Logs { service } => project.logs(&client, service.as_deref()),
         Action::Exec {
             service,
