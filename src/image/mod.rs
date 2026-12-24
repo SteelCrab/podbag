@@ -57,11 +57,14 @@ pub enum PullEvent {
     LayerCached { index: usize, digest: String },
     /// Layer `index` was downloaded and unpacked; `bytes` is its size. Its regular files
     /// had `file_bytes`, of which `stored_bytes` were stored already: what a pull of only
-    /// the missing files could skip. Both are 0 from an older podbag.
+    /// the missing files could skip. Both are 0 from an older podbag. Such a partial pull
+    /// downloaded only `partial_bytes`.
     LayerDone {
         index: usize,
         digest: String,
         bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_bytes: Option<u64>,
         #[serde(default)]
         file_bytes: u64,
         #[serde(default)]
@@ -654,6 +657,7 @@ mod tests {
             index: 0,
             digest: "sha256:ab".to_string(),
             bytes: 10,
+            partial_bytes: None,
             file_bytes: 30,
             stored_bytes: 20,
         };
@@ -670,6 +674,7 @@ mod tests {
                 index: 0,
                 digest: "sha256:ab".to_string(),
                 bytes: 10,
+                partial_bytes: None,
                 file_bytes: 0,
                 stored_bytes: 0,
             }

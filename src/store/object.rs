@@ -358,6 +358,17 @@ impl ObjectStore {
         PathBuf::from(path)
     }
 
+    /// Whether the store has the object, plain or compressed, with all of its `size`
+    /// bytes: a crash can cut one short.
+    pub fn holds(&self, key: &str, size: u64) -> bool {
+        match std::fs::metadata(self.path(key)) {
+            Ok(plain) => plain.len() == size,
+            Err(_) => File::open(self.cold_path(key))
+                .and_then(|mut f| super::zstd::read_cold_header(&mut f))
+                .is_ok_and(|header| header.size == size),
+        }
+    }
+
     /// True when only the compressed form of the object is stored.
     pub fn is_cold(&self, key: &str) -> bool {
         !self.path(key).exists() && self.cold_path(key).exists()

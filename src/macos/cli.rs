@@ -45,6 +45,7 @@ const SETTINGS: &[&str] = &[
     "PODBAG_DNS_FILTER",
     "PODBAG_IMAGE_COMPRESSION",
     "PODBAG_COMPRESS_IDLE_AFTER",
+    "PODBAG_PARTIAL_PULL",
 ];
 
 /// Input sent ahead of what the command took.

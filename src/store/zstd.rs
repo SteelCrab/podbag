@@ -23,6 +23,11 @@ impl<R: BufRead> ZstdFrames<R> {
             in_frame: false,
         }
     }
+
+    /// The source. When it had ended and gives more bytes now, reading goes on with them.
+    pub fn source_mut(&mut self) -> &mut R {
+        &mut self.source
+    }
 }
 
 impl<R: BufRead> Read for ZstdFrames<R> {
