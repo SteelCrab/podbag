@@ -343,20 +343,47 @@ pub fn apply(
             }
         }
         Cmd::Expose(ports) => {
+            let mut exposed: BTreeSet<_> = config.exposed_ports.iter().cloned().collect();
             for p in ports {
                 let p = x(stage, config, p)?;
                 for p in p.split_whitespace() {
-                    let p = if p.contains('/') {
-                        p.to_ascii_lowercase()
-                    } else {
-                        format!("{p}/tcp")
+                    let (port, protocol) = p.split_once('/').unwrap_or((p, "tcp"));
+                    let protocol = protocol.to_ascii_lowercase();
+                    let protocol = match protocol.as_str() {
+                        "" | "tcp" => "tcp",
+                        "udp" => "udp",
+                        "sctp" => "sctp",
+                        _ => {
+                            return Err(invalid(line, format!("invalid EXPOSE protocol in {p:?}")));
+                        }
                     };
-                    if !config.exposed_ports.contains(&p) {
-                        config.exposed_ports.push(p);
+                    let endpoint = |value: &str| {
+                        value.parse::<u16>().map_err(|_| {
+                            invalid(
+                                line,
+                                format!(
+                                    "invalid EXPOSE port {p:?}: expected a port from 0 to 65535, got {value:?}"
+                                ),
+                            )
+                        })
+                    };
+                    if let Some((first, last)) = port.split_once('-') {
+                        let first = endpoint(first)?;
+                        let last = endpoint(last)?;
+                        if first > last {
+                            return Err(invalid(
+                                line,
+                                format!("invalid EXPOSE port range {p:?}: start exceeds end"),
+                            ));
+                        }
+                        exposed.extend((first..=last).map(|n| format!("{n}/{protocol}")));
+                    } else {
+                        let port = endpoint(port)?;
+                        exposed.insert(format!("{port}/{protocol}"));
                     }
                 }
             }
-            config.exposed_ports.sort();
+            config.exposed_ports = exposed.into_iter().collect();
         }
         Cmd::Volume(paths) => {
             for p in paths {
@@ -660,6 +687,78 @@ mod tests {
             actions.push(apply(ins, &mut config, &mut stage, &mut args, df.escape).unwrap());
         }
         (config, stage, args, actions)
+    }
+
+    #[test]
+    fn invalid_expose_ports_report_the_line_and_leave_ports_unchanged() -> Result<()> {
+        for port in [
+            "8000-abc/udp",
+            "8000-70000/udp",
+            "8002-8000/udp",
+            "abc-8000/udp",
+            "8000-/udp",
+            "65536",
+            "abc",
+            "8000-8002/udpp",
+            "80/tcp/udp",
+        ] {
+            let df = parse(&format!("FROM scratch\nEXPOSE 80 {port}\n"), "Dockerfile")?;
+            let mut config = ImageConfig::default();
+            config.exposed_ports.push("443/tcp".to_string());
+            let err = apply(
+                &df.stages[0].instructions[0],
+                &mut config,
+                &mut Stage::default(),
+                &mut Args::default(),
+                df.escape,
+            )
+            .expect_err("an invalid port must reject the entire EXPOSE instruction");
+            assert_eq!(err.kind, ErrorKind::InvalidInput);
+            assert!(err.why.contains("line 2:"), "{err}");
+            assert!(err.why.contains(port), "{err}");
+            assert_eq!(config.exposed_ports, ["443/tcp"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expose_normalizes_ports_and_protocols_before_deduplication() {
+        let (config, _, _, _) = run(&["EXPOSE 8000-8002/UDP 08001/udp"], &[]);
+        assert_eq!(config.exposed_ports, ["8000/udp", "8001/udp", "8002/udp"]);
+
+        let (config, _, _, _) = run(&["EXPOSE 080-081/ 80/TCP 81/SCTP"], &[]);
+        assert_eq!(config.exposed_ports, ["80/tcp", "81/sctp", "81/tcp"]);
+    }
+
+    #[test]
+    fn expose_ranges_default_to_tcp_and_deduplicate_overlaps() {
+        let (config, _, _, _) = run(&["EXPOSE 8001", "EXPOSE 8000-8002 8002/udp"], &[]);
+        assert_eq!(
+            config.exposed_ports,
+            ["8000/tcp", "8001/tcp", "8002/tcp", "8002/udp"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expose_range_serializes_like_individual_ports() -> std::result::Result<(), serde_json::Error>
+    {
+        let ports = |line: &str| {
+            let (config, _, _, _) = run(&[line], &[]);
+            let bytes = crate::image::manifest::config_json(&config, &[], 0, &[]);
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+        };
+        let range = ports("EXPOSE 8000-8002/UDP")?;
+        let explicit = ports("EXPOSE 8000/udp 8001/udp 8002/udp")?;
+        assert_eq!(
+            range["config"]["ExposedPorts"],
+            explicit["config"]["ExposedPorts"]
+        );
+        assert_eq!(
+            range["config"]["ExposedPorts"]["8001/udp"],
+            serde_json::json!({})
+        );
+        Ok(())
     }
 
     #[test]
