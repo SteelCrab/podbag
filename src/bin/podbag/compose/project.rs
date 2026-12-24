@@ -329,6 +329,56 @@ impl File {
     }
 }
 
+/// Whether a key names a Compose extension (`x-…`). The Compose specification reserves such
+/// keys for users and tells a parser to ignore them.
+fn is_extension(key: &Yaml) -> bool {
+    key.as_str().is_some_and(|key| key.starts_with("x-"))
+}
+
+/// The Compose model without its extension keys, at the places the specification allows
+/// them and podbag reads Compose keys: the top level, each service, network and volume, and
+/// a service's `build`, `healthcheck`, `depends_on` entries and `env_file` options. Keys the
+/// user names, such as environment variables or service names, are kept.
+fn without_extensions(source: &Yaml) -> Yaml {
+    let drop_extensions = |fields: &mut Mapping| fields.retain(|key, _| !is_extension(key));
+    let mut model = source.clone();
+    let Some(root) = model.as_mapping_mut() else {
+        return model;
+    };
+    drop_extensions(root);
+    for section in ["services", "networks", "volumes"] {
+        if let Some(Yaml::Mapping(entries)) = root.get_mut(section) {
+            entries
+                .values_mut()
+                .filter_map(Yaml::as_mapping_mut)
+                .for_each(drop_extensions);
+        }
+    }
+    let Some(Yaml::Mapping(services)) = root.get_mut("services") else {
+        return model;
+    };
+    for service in services.values_mut().filter_map(Yaml::as_mapping_mut) {
+        for field in ["build", "healthcheck"] {
+            if let Some(Yaml::Mapping(fields)) = service.get_mut(field) {
+                drop_extensions(fields);
+            }
+        }
+        if let Some(Yaml::Mapping(dependencies)) = service.get_mut("depends_on") {
+            dependencies
+                .values_mut()
+                .filter_map(Yaml::as_mapping_mut)
+                .for_each(drop_extensions);
+        }
+        if let Some(Yaml::Sequence(env_files)) = service.get_mut("env_file") {
+            env_files
+                .iter_mut()
+                .filter_map(Yaml::as_mapping_mut)
+                .for_each(drop_extensions);
+        }
+    }
+    model
+}
+
 impl Project {
     pub fn load(
         paths: Vec<PathBuf>,
@@ -340,7 +390,7 @@ impl Project {
             Ok(loaded) => loaded,
             Err(error) => return Err(error),
         };
-        let mut file = match File::deserialize(&source) {
+        let mut file = match File::deserialize(&without_extensions(&source)) {
             Ok(file) => file,
             Err(error) => return Err(error.into()),
         };
