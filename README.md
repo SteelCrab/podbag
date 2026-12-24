@@ -128,6 +128,7 @@ Other line editors can read the same candidates as JSON. For example, after load
 
 ### Other installation options
 
+- **Homebrew on macOS (Apple Silicon) and Linux.** Run `brew install steelcrab/tap/podbag` to install the CLI, and `brew upgrade podbag` to update it. On a Mac, `brew install --cask steelcrab/tap/podbag-desktop` installs Podbag Desktop.
 - **Cargo on Linux.** Run `cargo install --locked podbag` to install the published CLI.
 - **Build from source.** Build the CLI and Podbag Desktop with Rust. [Build guide](docs/build.md)
 

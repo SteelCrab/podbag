@@ -97,6 +97,7 @@ podbag --version
 
 ### Другие способы установки
 
+- **Homebrew в macOS (Apple Silicon) и Linux.** Выполните `brew install steelcrab/tap/podbag`, чтобы установить CLI, и `brew upgrade podbag`, чтобы обновить его. На Mac команда `brew install --cask steelcrab/tap/podbag-desktop` устанавливает Podbag Desktop.
 - **Cargo в Linux.** Выполните `cargo install --locked podbag`, чтобы установить опубликованный CLI.
 - **Сборка из исходного кода.** Соберите CLI и Podbag Desktop с помощью Rust. [Руководство по сборке](docs/build.md) (на английском)
 
