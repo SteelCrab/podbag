@@ -240,7 +240,9 @@ impl Location {
 }
 
 /// Azure CLI takes the resource name. A protected login server adds a DNS hash.
+/// The host may name the default HTTPS port.
 fn acr_resource_name(host: &str) -> Option<&str> {
+    let host = host.strip_suffix(":443").unwrap_or(host);
     let (label, suffix) = host.split_once('.')?;
     if !matches!(suffix, "azurecr.io" | "azurecr.cn" | "azurecr.us") {
         return None;
@@ -713,6 +715,8 @@ mod tests {
             "contoso-a1b2.azurecr.io",
             "contoso.azurecr.us",
             "contoso.azurecr.cn",
+            "contoso.azurecr.io:443",
+            "contoso-a1b2.azurecr.io:443",
         ] {
             let acr = blank.with_host(host);
             let image = format!("{host}/team/app:1");
@@ -724,6 +728,7 @@ mod tests {
             "contoso.azurecr.io.example.org",
             "contoso.eastus.data.azurecr.io",
             "contoso-.azurecr.io",
+            "contoso.azurecr.io:5000",
         ] {
             assert_eq!(Location::of(host), Location::Custom(host.into()));
         }
