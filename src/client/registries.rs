@@ -164,7 +164,7 @@ impl Location {
                 } else {
                     h
                 };
-                let region = host.split('.').nth(3).unwrap_or("<region>");
+                let region = ecr_region(host).unwrap_or("<region>");
                 Some(format!(
                     "aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {host}"
                 ))
@@ -205,11 +205,7 @@ impl Location {
             "ghcr.io" => Location::GitHub,
             "quay.io" => Location::Quay,
             "registry.gitlab.com" => Location::GitLab,
-            h if h.contains(".dkr.ecr.")
-                && (h.ends_with(".amazonaws.com") || h.ends_with(".amazonaws.com.cn")) =>
-            {
-                Location::Ecr(host)
-            }
+            h if ecr_region(h).is_some() => Location::Ecr(host),
             h if h.ends_with("-docker.pkg.dev") => Location::Gar(host),
             h if acr_resource_name(h).is_some() => Location::Acr(host),
             _ => match PRESETS.iter().find(|preset| preset.recognizes(&host)) {
@@ -237,6 +233,59 @@ impl Location {
             })
             .map(|(_, user)| user.as_str())
     }
+}
+
+/// AWS Region of an Amazon ECR private registry host: standard
+/// (`<account>.dkr.ecr.<region>.amazonaws.com`) or dual-stack
+/// (`<account>.dkr-ecr.<region>.on.aws`), including FIPS variants.
+fn ecr_region(host: &str) -> Option<&str> {
+    let host = host.strip_suffix(":443").unwrap_or(host);
+    let (account, rest) = host.split_once('.')?;
+    if account.is_empty() || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (after_service, dual_stack) = if let Some(r) = rest
+        .strip_prefix("dkr.ecr.")
+        .or_else(|| rest.strip_prefix("dkr.ecr-fips."))
+    {
+        (r, false)
+    } else if let Some(r) = rest
+        .strip_prefix("dkr-ecr.")
+        .or_else(|| rest.strip_prefix("dkr-ecr-fips."))
+    {
+        (r, true)
+    } else {
+        return None;
+    };
+    let (region, suffix) = after_service.split_once('.')?;
+    let valid_suffix = if dual_stack {
+        matches!(
+            suffix,
+            "on.aws" | "on.amazonwebservices.com.cn" | "on.amazonaws.eu"
+        )
+    } else {
+        matches!(
+            suffix,
+            "amazonaws.com"
+                | "amazonaws.com.cn"
+                | "amazonaws.eu"
+                | "c2s.ic.gov"
+                | "sc2s.sgov.gov"
+                | "cloud.adc-e.uk"
+                | "csp.hci.ic.gov"
+        )
+    };
+    if !valid_suffix
+        || region.is_empty()
+        || region.starts_with('-')
+        || region.ends_with('-')
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(region)
 }
 
 /// Azure CLI takes the resource name. A protected login server adds a DNS hash.
@@ -681,11 +730,58 @@ mod tests {
 
     #[test]
     fn hints_for_cloud_registries() {
-        let ecr = Location::Ecr("1.dkr.ecr.eu-west-1.amazonaws.com".into());
-        assert_eq!(
-            ecr.login_hint().unwrap(),
-            "aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin 1.dkr.ecr.eu-west-1.amazonaws.com"
-        );
+        for (host, region) in [
+            ("1.dkr.ecr.eu-west-1.amazonaws.com", "eu-west-1"),
+            (
+                "123456789012.dkr.ecr.cn-north-1.amazonaws.com.cn",
+                "cn-north-1",
+            ),
+            (
+                "123456789012.dkr.ecr-fips.us-gov-west-1.amazonaws.com",
+                "us-gov-west-1",
+            ),
+            ("123456789012.dkr-ecr.us-west-1.on.aws", "us-west-1"),
+            ("123456789012.dkr-ecr-fips.us-west-2.on.aws", "us-west-2"),
+            (
+                "123456789012.dkr-ecr.cn-northwest-1.on.amazonwebservices.com.cn",
+                "cn-northwest-1",
+            ),
+            ("123456789012.dkr-ecr.us-west-1.on.aws:443", "us-west-1"),
+        ] {
+            let ecr = Location::Ecr(String::new()).with_host(host);
+            let image = format!("{host}/team/app:1");
+            assert_eq!(Location::of(host), ecr);
+            assert_eq!(Location::of(&image), ecr);
+            assert_eq!(ecr.qualify("team/app:1"), image);
+            assert_eq!(
+                ecr.login_hint().as_deref(),
+                Some(
+                    format!(
+                        "aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {host}"
+                    )
+                    .as_str()
+                )
+            );
+        }
+        for invalid in [
+            "123456789012.dkr-ecr.us-west-1.on.aws.example.org",
+            "123456789012.dkr.ecr.us-west-1.on.aws",
+            "123456789012.dkr-ecr.us-west-1.amazonaws.com",
+            "123456789012.dkr-ecr..on.aws",
+            "123456789012.dkr-ecr.-us-west-1.on.aws",
+            "notdigits.dkr-ecr.us-west-1.on.aws",
+        ] {
+            assert_eq!(Location::of(invalid), Location::Custom(invalid.into()));
+            assert_eq!(
+                Location::Ecr(invalid.into()).login_hint().as_deref(),
+                Some(
+                    format!(
+                        "aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin {invalid}"
+                    )
+                    .as_str()
+                )
+            );
+        }
         let gar = Location::Gar("asia-docker.pkg.dev".into());
         assert_eq!(
             gar.login_hint().unwrap(),

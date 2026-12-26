@@ -438,6 +438,25 @@ fn a_registry_login_shows_its_error_then_logs_in() {
 }
 
 #[test]
+fn ecr_dual_stack_login_hint_uses_host_region() {
+    let mut h = window();
+    let host = "123456789012.dkr-ecr.us-west-1.on.aws";
+    let expected = "aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin 123456789012.dkr-ecr.us-west-1.on.aws";
+    h.view_mut().app.command("nav images");
+    h.view_mut()
+        .app
+        .command(&format!("registry-host ecr {host}"));
+    h.view_mut().app.command("login ecr");
+    h.repaint();
+    let p = app(&h).pull.as_ref().expect("pull panel open");
+    assert_eq!(p.step, pull::Step::Login);
+    assert_eq!(p.current().host, host);
+    assert_eq!(p.current().hint.as_deref(), Some(expected));
+    assert!(h.shows(expected));
+    assert!(!h.shows("--region on"));
+}
+
+#[test]
 fn docker_images_are_imported() {
     let mut h = window();
     h.click_id(shell::nav_id(Page::Images));
