@@ -208,6 +208,19 @@ mod tests {
         // ECR with no host yet: any ECR login.
         assert_eq!(all[2].account.as_deref(), Some("AWS"));
         assert!(all[2].needs_host && all[2].hint.as_deref().unwrap().contains("aws ecr"));
+        let ecr_dual_host = "123456789012.dkr-ecr.us-west-1.on.aws";
+        let ecr_dual = locations(&[], &[("ecr".into(), ecr_dual_host.into())]);
+        let ecr_dual = ecr_dual
+            .iter()
+            .find(|l| l.id == "ecr")
+            .expect("ECR location");
+        assert_eq!(ecr_dual.host, ecr_dual_host);
+        assert_eq!(
+            ecr_dual.hint.as_deref(),
+            Some(
+                "aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin 123456789012.dkr-ecr.us-west-1.on.aws"
+            )
+        );
         assert!(all[4].hint.as_deref().unwrap().contains("gcloud"));
         let acr_host = "contoso-hash.azurecr.io";
         let logins = [(acr_host.into(), "azure-user".into())];

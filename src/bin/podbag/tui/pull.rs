@@ -419,3 +419,74 @@ mod tests {
         assert_eq!(app.mode, Mode::List);
     }
 }
+
+#[cfg(test)]
+mod login_hint_tests {
+    use super::super::app::{App, Effect};
+    use super::super::view;
+    use podbag::client::Location;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn code(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn ecr_dual_stack_login_hint_uses_host_region() {
+        let mut app = App::new("podbag".into(), "offline".into());
+        app.on_key(key('2'));
+        assert_eq!(app.on_key(key('p')), Effect::Login(Location::DockerHub));
+        let index = Location::all()
+            .iter()
+            .position(|l| matches!(l, Location::Ecr(_)))
+            .expect("ECR location exists");
+        for _ in 1..index {
+            app.on_key(code(KeyCode::Tab));
+        }
+        assert_eq!(
+            app.on_key(code(KeyCode::Tab)),
+            Effect::Login(Location::Ecr(String::new()))
+        );
+        let host = "123456789012.dkr-ecr.us-west-1.on.aws";
+        for c in host.chars() {
+            app.on_key(key(c));
+        }
+        assert_eq!(
+            app.on_key(code(KeyCode::Enter)),
+            Effect::Login(Location::Ecr(host.into()))
+        );
+        let mut terminal =
+            Terminal::new(TestBackend::new(100, 30)).expect("infallible test backend");
+        terminal
+            .draw(|f| view::draw(f, &mut app))
+            .expect("infallible test draw");
+        let text = view::buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("aws ecr get-login-password --region us-west-1"),
+            "expected us-west-1 region in login hint:\n{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "docker login --username AWS --password-stdin {host}"
+            )),
+            "expected full dual-stack host in docker login target:\n{text}"
+        );
+        assert!(
+            !text.contains("--region on"),
+            "unexpected --region on in login hint:\n{text}"
+        );
+        for c in "team/app:1".chars() {
+            app.on_key(key(c));
+        }
+        assert_eq!(
+            app.on_key(code(KeyCode::Enter)),
+            Effect::Pull(format!("{host}/team/app:1"))
+        );
+    }
+}
