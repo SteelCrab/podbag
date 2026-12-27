@@ -422,7 +422,7 @@ mod tests {
 
 #[cfg(test)]
 mod login_hint_tests {
-    use super::super::app::{App, Effect};
+    use super::super::app::{App, Effect, Mode};
     use super::super::view;
     use podbag::client::Location;
     use ratatui::Terminal;
@@ -449,10 +449,15 @@ mod login_hint_tests {
         for _ in 1..index {
             app.on_key(code(KeyCode::Tab));
         }
-        assert_eq!(
+        assert!(matches!(
             app.on_key(code(KeyCode::Tab)),
-            Effect::Login(Location::Ecr(String::new()))
-        );
+            Effect::Login(Location::Ecr(_))
+        ));
+        // Tab restores the last ECR host from the user's preferences.
+        let Mode::Pull(form) = &mut app.mode else {
+            panic!("expected the pull form");
+        };
+        form.host.clear();
         let host = "123456789012.dkr-ecr.us-west-1.on.aws";
         for c in host.chars() {
             app.on_key(key(c));
