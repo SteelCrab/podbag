@@ -117,6 +117,45 @@ expect_file() {
 [ ! -e "$work/unsupported-download" ]
 echo 'PASS  Reject an unsupported CPU before downloading'
 
+# Expose only the installer's tools so even a system curl cannot win over wget.
+(
+  bin="$work/wget-only"
+  mkdir -p "$bin"
+  for tool in sh awk cp cut id install mkdir mktemp mv rm grep cmp cat; do
+    ln -s "$(command -v "$tool")" "$bin/$tool"
+  done
+  if command -v sha256sum >/dev/null 2>&1; then
+    ln -s "$(command -v sha256sum)" "$bin/sha256sum"
+  else
+    ln -s "$(command -v shasum)" "$bin/shasum"
+  fi
+  cp "$work/bin/uname" "$work/bin/sysctl" "$bin/"
+  export wget_log="$work/wget.log"
+  cat > "$bin/wget" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$wget_log"
+[ "$1" = -q ] && [ "$2" = -O ] || exit 1
+case "$4" in
+  */SHA256SUMS) cp "$fixture/SHA256SUMS" "$3" ;;
+  */podbag-aarch64-macos) cp "$fixture/podbag" "$3" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$bin/wget"
+  export PATH="$bin" PODBAG_INSTALL_DIR="$work/wget install"
+  expect_file arm64 0 podbag-aarch64-macos
+  grep -F '/podbag-aarch64-macos' "$wget_log" >/dev/null
+  grep -F '/SHA256SUMS' "$wget_log" >/dev/null
+  cmp "$fixture/podbag" "$PODBAG_INSTALL_DIR/podbag"
+  echo 'PASS  Install a verified release through wget without curl'
+
+  rm "$wget_log"
+  fake_cpu=riscv64 expect_failure 'there is no podbag build for this CPU (riscv64)'
+  [ ! -e "$wget_log" ]
+  echo 'PASS  Reject an unsupported CPU before calling wget'
+)
+
 expect_file arm64 0 podbag-aarch64-macos
 echo 'PASS  Install the Apple Silicon build on Apple Silicon'
 for desktop_mode in 0 1; do
