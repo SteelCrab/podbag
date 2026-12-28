@@ -80,7 +80,7 @@ pub(super) fn load(
     };
     let mut project = Yaml::Mapping(Mapping::new());
     for path in paths {
-        match read_file(&path, &vars).and_then(|file| merge(&mut project, file, "")) {
+        match read_file(&path, &vars).and_then(|file| merge(&mut project, file, &mut Vec::new())) {
             Ok(()) => continue,
             Err(source) => return Err(FileError { path, source }.into()),
         }
@@ -200,19 +200,34 @@ fn normalize_bindings(fields: &mut Mapping, key: &str, vars: &Environment<'_>) -
     Ok(())
 }
 
-fn merge(base: &mut Yaml, next: Yaml, field: &str) -> Result<()> {
+/// Merge `next` into `base`, which stand at `path` in the Compose file. The rules for single
+/// fields, such as `volumes` by target, are for a service's own fields. The same names inside
+/// an `x-` extension are the user's data, whose lists are only joined.
+fn merge(base: &mut Yaml, next: Yaml, path: &mut Vec<String>) -> Result<()> {
+    let field = match path.as_slice() {
+        [section, _, field] if section == "services" => field.as_str(),
+        [section, _, parent, field]
+            if section == "services" && parent == "healthcheck" && field == "test" =>
+        {
+            "test"
+        }
+        _ => "",
+    };
     match (base, next) {
         (Yaml::Mapping(old), Yaml::Mapping(new)) => {
             for (key, value) in new {
                 let name = match key.as_str() {
-                    Some(name) => name,
+                    Some(name) => name.to_owned(),
                     None => return Err("expected a string key".into()),
                 };
                 match old.get_mut(&key) {
-                    Some(previous) => match merge(previous, value, name) {
-                        Ok(()) => continue,
-                        Err(error) => return Err(error),
-                    },
+                    Some(previous) => {
+                        path.push(name);
+                        match merge(previous, value, path) {
+                            Ok(()) => path.pop(),
+                            Err(error) => return Err(error),
+                        };
+                    }
                     None => {
                         old.insert(key, value);
                     }

@@ -299,6 +299,53 @@ volumes:
 }
 
 #[test]
+fn extension_payloads_merge_without_the_rules_for_service_fields() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("compose.yml");
+    std::fs::write(
+        &base,
+        r#"
+name: test
+x-shared: {volumes: [cache], ports: [{target: 80}]}
+services:
+  x-web:
+    image: alpine
+    command: [sleep, "1"]
+    volumes: ["one:/data"]
+    healthcheck: {test: [CMD, "false"]}
+    x-note: {volumes: [cache]}
+volumes: {one: {}, two: {}}
+"#,
+    )?;
+    let extra = dir.path().join("compose.override.yml");
+    std::fs::write(
+        &extra,
+        r#"
+x-shared: {volumes: [cache, logs], ports: [{target: 81}]}
+services:
+  x-web:
+    command: [sleep, "2"]
+    volumes: ["two:/data"]
+    healthcheck: {test: [CMD, "true"]}
+    x-note: {volumes: [logs]}
+"#,
+    )?;
+    let project = Project::load(vec![base, extra], &[], None, super::Selection::default())?;
+    let shared = serde_json::to_value(&project.source["x-shared"])?;
+    assert_eq!(
+        shared,
+        json!({"volumes": ["cache", "logs"], "ports": [{"target": 80}, {"target": 81}]})
+    );
+    // A service may be named x-…: its own fields keep their rules.
+    let service = serde_json::to_value(&project.source["services"]["x-web"])?;
+    assert_eq!(service["volumes"], json!(["two:/data"]));
+    assert_eq!(service["command"], json!(["sleep", "2"]));
+    assert_eq!(service["healthcheck"]["test"], json!(["CMD", "true"]));
+    assert_eq!(service["x-note"]["volumes"], json!(["cache", "logs"]));
+    Ok(())
+}
+
+#[test]
 fn unknown_fields_other_than_extensions_are_still_rejected() -> Result<()> {
     for (source, field) in [
         (
