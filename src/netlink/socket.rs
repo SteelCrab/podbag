@@ -1,5 +1,6 @@
 //! A netlink socket that sends one request at a time and reads the kernel's answer.
 
+use super::diag::Kind;
 use super::{Message, NLMSG_DONE, NLMSG_ERROR};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -10,8 +11,9 @@ pub struct Socket {
 }
 
 impl Socket {
-    /// `protocol`: `libc::NETLINK_ROUTE` or `libc::NETLINK_NETFILTER`. The socket belongs
-    /// to the calling thread's network namespace.
+    /// `protocol`: `libc::NETLINK_ROUTE`, `libc::NETLINK_NETFILTER` or
+    /// `libc::NETLINK_SOCK_DIAG`. The socket belongs to the calling thread's network
+    /// namespace.
     pub fn open(protocol: i32) -> io::Result<Socket> {
         // SAFETY: plain socket creation; the result is checked.
         let fd = unsafe {
@@ -101,7 +103,13 @@ impl Socket {
                             return Ok(answers);
                         }
                     }
-                    NLMSG_DONE => return Ok(answers),
+                    // The end of a listing says how it went, too.
+                    NLMSG_DONE => {
+                        return match body.first_chunk().map(|n| i32::from_ne_bytes(*n)) {
+                            Some(errno) if errno < 0 => Err(io::Error::from_raw_os_error(-errno)),
+                            _ => Ok(answers),
+                        };
+                    }
                     _ => answers.push(body.to_vec()),
                 }
                 at += (len + 3) & !3;
@@ -127,6 +135,20 @@ impl Socket {
     pub fn dump(&mut self, msg: Message) -> io::Result<Vec<Vec<u8>>> {
         let seq = self.next_seq();
         self.exchange_until(&msg.finish(seq), 0, true)
+    }
+
+    /// Whether the kernel has the list of these sockets. (On a socket for
+    /// `libc::NETLINK_SOCK_DIAG`.)
+    pub fn has_list(&mut self, sockets: Kind) -> io::Result<bool> {
+        match self.dump(sockets.probe()) {
+            Ok(_) => Ok(true),
+            Err(e) => match e.raw_os_error() {
+                Some(libc::ENOENT) => Ok(false),
+                // The list is there, and does not take the short request.
+                Some(libc::EINVAL) => Ok(true),
+                _ => Err(e),
+            },
+        }
     }
 
     pub fn next_seq(&mut self) -> u32 {

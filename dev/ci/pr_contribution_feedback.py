@@ -4,7 +4,14 @@ import json
 import subprocess
 import sys
 
-from pr_contribution import assess, contribution_report, github_api, load_pr
+from pr_contribution import (
+    assess,
+    contribution_report,
+    earlier_open_pr,
+    github_api,
+    load_pr,
+    one_pr_report,
+)
 
 COMMENT_MARKER = "<!-- podbag-pr-contribution -->"
 BOT_LOGIN = "github-actions[bot]"
@@ -15,6 +22,14 @@ def write_comment(method, endpoint, body):
         ["gh", "api", "--method", method, endpoint, "--input", "-", "--silent"],
         input=json.dumps({"body": body}),
         text=True,
+        check=True,
+    )
+
+
+def close_pr(repository, number):
+    subprocess.run(
+        ["gh", "api", "--method", "PATCH", f"repos/{repository}/pulls/{number}",
+         "-f", "state=closed", "--silent"],
         check=True,
     )
 
@@ -43,6 +58,15 @@ def publish(repository, number):
     pr = load_pr(repository, number)
     if not pr or pr["state"] != "OPEN" or pr["baseRefName"] != "main":
         print("No matching open pull request targeting main.")
+        return
+
+    # Drafts count too: a first-time author keeps only their oldest open pull request.
+    if earlier := earlier_open_pr(pr, repository):
+        report = one_pr_report(repository, earlier)
+        print(f"PR #{number}\n{report}")
+        # Comment first, so a rerun still closes the pull request if closing fails.
+        update_comment(repository, number, report)
+        close_pr(repository, number)
         return
 
     problems, reason = assess(pr, repository)

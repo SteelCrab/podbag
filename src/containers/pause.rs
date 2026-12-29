@@ -32,6 +32,8 @@ impl ContainerHandle {
     /// Freeze every process of the running container (`docker pause`).
     pub fn pause(&self) -> Result<()> {
         let dirs = paths::dirs()?;
+        // A checkpoint freezes and thaws the container too: after it.
+        let _saved = crate::checkpoint::lock(&dirs, &self.id)?;
         let info = self.info()?;
         if info.state.status != Status::Running {
             return Err(refused(
@@ -75,6 +77,7 @@ impl ContainerHandle {
     /// Let the processes of a paused container run again (`docker unpause`).
     pub fn unpause(&self) -> Result<()> {
         let dirs = paths::dirs()?;
+        let _saved = crate::checkpoint::lock(&dirs, &self.id)?;
         let info = self.info()?;
         if info.state.status != Status::Running {
             return Err(refused(

@@ -41,6 +41,9 @@ flowchart LR
 
 ## Report a problem
 
+If you attach screenshots, show the current bug in English. Describe the expected
+behavior in words. Leave the before-and-after comparison for the pull request.
+
 Open an issue. Include:
 
 - the command you ran,
@@ -90,7 +93,9 @@ dev/vm.sh static       # the static release binary, and a check of its size
 ### More tests
 
 - `PODBAG_TEST_NETWORK=1` adds the tests that pull images or use the network.
-- `PODBAG_TEST_MACOS_VM=1 cargo test --test macos_vm` tests the macOS VM.
+- `PODBAG_TEST_MACOS_VM=1 cargo test --test macos_vm` tests the macOS VM
+  on an Apple Silicon Mac with the [arm64 guest](docs/build.md#macos). Hosted CI builds
+  the guest and packages but does not boot the VM in the release workflow.
 - The `Windows Training coverage` workflow does every Training course on Windows through
   the CLI, the TUI and Podbag Desktop (`dev/qa/windows_training.py`). Start it from the
   Actions page for a CI run of main or for a release. A failure whose cause is known is a
@@ -111,12 +116,13 @@ On Linux, `--all-features` builds the tray item: install `libgtk-3-dev` first.
 
 The packages, one script each ([docs/build.md](docs/build.md) has the details):
 
-- macOS: `desktop/bundle-macos.sh release` makes `podbag.app`;
+- macOS (Apple Silicon): `desktop/bundle-macos.sh release` makes `podbag.app`;
   `dev/macos/release-files.sh` makes the release ZIP with the CLI and its VM guest.
 - Windows: `desktop/windows/build-msi.ps1` makes the MSI with WiX, and
   `desktop/windows/test-installed.ps1` installs, opens and removes it (CI runs it on a
   fresh install and on an upgrade from 0.3.2).
-- Linux: `desktop/linux/package.sh` makes the `.deb` and the `.rpm` with nFPM;
+- Linux: `desktop/linux/package.sh` makes the `.deb` and the `.rpm` with nFPM.
+  [Build the Arch package](docs/build.md#build-the-arch-package) from the same RPM with `makepkg`.
   `desktop/linux/test-installed.sh` opens the installed app under Xvfb.
 
 ### End-to-end tests
@@ -138,8 +144,12 @@ In the VM: `dev/vm.sh run bash -c 'cargo build && PODBAG=$CARGO_TARGET_DIR/debug
 - Link a Podbag issue with `Closes #123` in the PR body.
 - Use the branch format `type/issue-number-description`, such as `fix/123-startup-time`.
 - Write short English bullets under `## Summary` and `## Verification`.
-- Embed an English screenshot of the changed UI, command output, or test results under `## Verification`.
+- Follow the [verification screenshot requirements](#verification-screenshots).
 - The **PR contribution bot** updates one comment on ready pull requests targeting `main`. It lists any items to fix without failing CI. Maintainers can rerun just the bot from Actions with the PR number.
+- First-time contributors can have one open pull request at a time, drafts included.
+  Until one of your pull requests is merged, the bot closes any newer one and names the open one.
+  You can open it again after that pull request is merged or closed.
+  Authors who opened a pull request before 04:40 UTC on December 17, 2026 have no such limit.
 - One change per pull request, with tests for new behavior.
 - Handle every error explicitly, including in tests. Use `?` to propagate errors or
   `match` to handle them locally. Never silently discard an error.
@@ -151,6 +161,28 @@ In the VM: `dev/vm.sh run bash -c 'cargo build && PODBAG=$CARGO_TARGET_DIR/debug
   store's integration tests, the end-to-end tests and nginx, without root and as root.
 - Commit messages are one line: `type: what changed`. Types: `feat`, `fix`, `docs`,
   `test`, `refactor`, `chore`.
+
+### Verification screenshots
+
+Embed screenshots under `## Verification` in the PR body. Use English for all visible
+text, including menus, error messages, terminal output, and test results. Write captions
+and alt text in English. Check that each image renders on GitHub.
+
+For a **bug fix**, include a **Before** and **After** screenshot for each affected
+interface. Repeat the same steps with the same input, data, and environment. Label
+each pair and point out the value or behavior that changed.
+
+| Interface | Before | After |
+| --- | --- | --- |
+| CLI | Command and incorrect output | Same command and corrected output |
+| GUI (Podbag Desktop) | Screen showing the bug | Same screen showing the fix |
+| TUI (terminal interface) | Terminal view showing the bug | Same view after the same key sequence |
+
+If the bug affects all three interfaces, include six screenshots. For a bug with no
+visible interface, show the same command or regression test failing and then passing.
+
+For **other changes**, include at least one screenshot of the changed screen,
+command output, or test results.
 
 ## Release
 

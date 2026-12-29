@@ -2,7 +2,7 @@
 //! network, `post-<network>`, holding `ip saddr <subnet> oifname != <bridge> masquerade`.
 //! A chain per network makes removal simple: flush the chain, then delete it.
 
-use super::{Message, NLA_F_NESTED, NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST};
+use super::{Message, NLA_F_NESTED, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REQUEST};
 
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
@@ -12,8 +12,6 @@ const NFT_MSG_NEWCHAIN: u16 = 3;
 pub(super) const NFT_MSG_DELCHAIN: u16 = 5;
 const NFT_MSG_NEWRULE: u16 = 6;
 const NFT_MSG_GETRULE: u16 = 7;
-/// `NLM_F_ROOT | NLM_F_MATCH`: a listing.
-const NLM_F_DUMP: u16 = 0x300;
 /// NFTA_RULE_USERDATA.
 const RULE_USERDATA: u16 = 7;
 
