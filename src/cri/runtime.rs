@@ -893,11 +893,15 @@ impl Runtime {
             };
             ContainerHandle::from_id(id)
                 .checkpoint(&request)
-                .map_err(|e| match e.what.as_str() {
-                    crate::checkpoint::criu::TOO_SLOW => {
-                        Status::new(Code::DeadlineExceeded, e.to_string())
+                .map_err(|e| {
+                    // Into the server's log as well as the answer.
+                    eprintln!("podbag: {e}");
+                    match e.what.as_str() {
+                        crate::checkpoint::criu::TOO_SLOW => {
+                            Status::new(Code::DeadlineExceeded, e.to_string())
+                        }
+                        _ => err(e),
                     }
-                    _ => err(e),
                 })
         }
         #[cfg(not(target_os = "linux"))]
@@ -1624,6 +1628,7 @@ mod tests {
                 uts: Kind::Pod,
             },
             mounts: Vec::new(),
+            networks: Vec::new(),
         };
         // The restore's refusal comes first: no SELinux check, no relabel.
         let err = prepare_spec(&mut spec, &mounts, Some((&dump, tmp.path())), false).unwrap_err();

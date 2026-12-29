@@ -55,11 +55,20 @@ pub enum PullEvent {
     },
     /// Layer `index` (from 0) was stored already.
     LayerCached { index: usize, digest: String },
-    /// Layer `index` was downloaded and unpacked; `bytes` is its size.
+    /// Layer `index` was downloaded and unpacked; `bytes` is its size. Its regular files
+    /// had `file_bytes`, of which `stored_bytes` were stored already: what a pull of only
+    /// the missing files could skip. Both are 0 from an older podbag. Such a partial pull
+    /// downloaded only `partial_bytes`.
     LayerDone {
         index: usize,
         digest: String,
         bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_bytes: Option<u64>,
+        #[serde(default)]
+        file_bytes: u64,
+        #[serde(default)]
+        stored_bytes: u64,
     },
 }
 
@@ -541,6 +550,12 @@ pub struct DiskUsage {
     /// What the compressed objects would take as plain files.
     #[serde(default)]
     pub original_bytes: u64,
+    /// How many containers have a checkpoint.
+    #[serde(default)]
+    pub checkpoints: u64,
+    /// What the checkpoints take on disk.
+    #[serde(default)]
+    pub checkpoint_bytes: u64,
 }
 
 /// What `prune` removed.
@@ -639,6 +654,38 @@ pub struct ImageConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store helper sends one event per line; a helper from an older podbag sends a
+    /// finished layer without the counts of its files.
+    #[test]
+    fn a_finished_layer_event_carries_its_file_bytes() {
+        let done = PullEvent::LayerDone {
+            index: 0,
+            digest: "sha256:ab".to_string(),
+            bytes: 10,
+            partial_bytes: None,
+            file_bytes: 30,
+            stored_bytes: 20,
+        };
+        let line = serde_json::to_string(&done).unwrap();
+        assert_eq!(
+            line,
+            r#"{"event":"layer_done","index":0,"digest":"sha256:ab","bytes":10,"file_bytes":30,"stored_bytes":20}"#
+        );
+        assert_eq!(serde_json::from_str::<PullEvent>(&line).unwrap(), done);
+        let older = r#"{"event":"layer_done","index":0,"digest":"sha256:ab","bytes":10}"#;
+        assert_eq!(
+            serde_json::from_str::<PullEvent>(older).unwrap(),
+            PullEvent::LayerDone {
+                index: 0,
+                digest: "sha256:ab".to_string(),
+                bytes: 10,
+                partial_bytes: None,
+                file_bytes: 0,
+                stored_bytes: 0,
+            }
+        );
+    }
 
     #[test]
     fn a_build_login_is_picked_by_the_image_registry() {

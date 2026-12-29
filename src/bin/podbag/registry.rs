@@ -260,6 +260,6 @@ pub fn search(term: &str, limit: u32, no_trunc: bool) -> i32 {
             ]
         })
         .collect();
-    crate::image::print_table(&["NAME", "DESCRIPTION", "STARS", "OFFICIAL"], &rows);
-    0
+    crate::image::print_table(&["NAME", "DESCRIPTION", "STARS", "OFFICIAL"], &rows)
+        .map_or_else(|e| report(&e), |()| 0)
 }

@@ -24,6 +24,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 - [Registries](#registries)
   - [Log in and out](#log-in-and-out)
   - [Pull and push](#pull-and-push)
+  - [Partial pulls](#partial-pulls)
   - [How a push works](#how-a-push-works)
   - [Registry proxies](#registry-proxies)
 - [Builds](#builds)
@@ -54,6 +55,12 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [pause and unpause](#pause-and-unpause)
   - [rename](#rename)
   - [update](#update)
+- [Checkpoints and restore of containers](#checkpoints-and-restore-of-containers)
+  - [Save a container](#save-a-container)
+  - [Check the system](#check-the-system)
+  - [What a checkpoint holds](#what-a-checkpoint-holds)
+  - [What cannot be saved](#what-cannot-be-saved)
+  - [List and remove checkpoints](#list-and-remove-checkpoints)
 - [Networks](#networks)
   - [Options](#options-1)
   - [Names and addresses](#names-and-addresses)
@@ -143,6 +150,9 @@ podbag exec -it web sh
 podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes
 podbag pause web && podbag unpause web       # freeze and continue
+sudo podbag checkpoint web                   # save the running container with its memory
+sudo podbag checkpoint check                 # can this system save containers? (exit code 1 if not)
+sudo podbag checkpoint ls                    # the checkpoints and their sizes
 podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
@@ -509,7 +519,8 @@ podbag system decompress myapp:1      # decompress now: the next container start
 - Images that are not compressed start as fast as with the feature off (alpine: the
   same time within 1 ms).
 - `podbag system df` has a `Compressed` row: the count of compressed files, and
-  `<compressed size> (<size before>)`.
+  `<compressed size> (<size before>)`. Its `Checkpoints` row is for the
+  [checkpoints of containers](#list-and-remove-checkpoints).
 - All sizes (`store_limit`, `system df`, freed bytes of a prune) are bytes on disk, so a
   compressed image counts less.
 - `save`, `push` and `podbag system verify` work on compressed images. They read the
@@ -585,6 +596,30 @@ podbag search --limit 5 nginx
   others use HTTPS.
 - `search` uses Docker Hub's search. `search localhost:5000/name` asks that registry, if it
   has the same search API.
+
+### Partial pulls
+
+- A pull can download only the files that are not stored yet. It is off by default.
+- It works for layers published as zstd:chunked. Podman, Buildah and Skopeo can write them.
+  Most images on Docker Hub are gzip: their layers are always downloaded whole.
+- Turn it on with `partial_pull = true` in `config.toml`. On Linux and macOS,
+  `PODBAG_PARTIAL_PULL=1` turns it on for one command:
+
+```sh
+$ PODBAG_PARTIAL_PULL=1 podbag pull registry.example.com/python:3.13.18
+Pulling registry.example.com/python:3.13.18 (4 layers)
+  layer 1 04441ed33bfd: done (10.1MB of 32.1MB); 79.7MB of its 101MB of files were stored already (78%)
+```
+
+- podbag still downloads a layer whole when that is better: a layer of at most 128 KiB, or
+  one where a partial pull would skip less than a tenth.
+- It also downloads the layer whole when the partial pull fails, for example when the
+  registry does not support range requests. `podbag pull` then shows why, and downloads the
+  other layers of the image whole too.
+- The stored image is the same either way: podbag checks each file it downloads, and the
+  whole layer against the image's config.
+- A partial pull makes more requests (up to 512 for a layer). With a fast connection to a
+  registry that is far away, a full pull can take less time.
 
 ### How a push works
 
@@ -962,6 +997,128 @@ image still supplies the application and CUDA runtime it needs.
 - Values are checked like Docker checks them.
 - A container without a cgroup can change its restart policy only.
 
+## Checkpoints and restore of containers
+
+### Save a container
+
+```sh
+sudo podbag run -d --name web nginx:alpine
+sudo podbag checkpoint web                   # prints web
+```
+
+- `podbag checkpoint CONTAINER` saves a running container with its processes and their
+  memory. The container keeps running.
+- It needs root and [CRIU](https://criu.org) 4 on Linux (`apt install criu`).
+  `PODBAG_CRIU` names another CRIU program. podbag's VM on macOS has no CRIU.
+- The container is frozen while podbag saves its memory and files. More memory takes
+  longer: 1 GiB took less than one second in a test. Clients of a published port wait,
+  and their connections stay open.
+- Files in tmpfs mounts (`--tmpfs`) are saved too, and take much longer than memory,
+  because CRIU compresses them: 500 MB took about 20 seconds in a test.
+- CRIU packs these files with GNU `tar` and `gzip`. Both must be installed, also for
+  containers without `--tmpfs`: each container has a tmpfs at `/dev`.
+- A paused container is saved, too, and stays paused.
+- `--timeout SECONDS` limits the save (default: 120). Use more for a container with a lot
+  of memory, changed files or tmpfs files.
+- Each container has one checkpoint. A new one replaces it only when the new one is
+  complete. After an error, a timeout or Ctrl+C the container runs on, and the old
+  checkpoint is still there.
+- When CRIU cannot save the container, its log is in the container's folder
+  (`checkpoint.log`). The error says where.
+- Only one save of a container runs at a time. `pause`, `unpause`, `stop`, `restart`,
+  `network connect` and `network disconnect` wait for it. The time that `stop` gives the
+  container to end starts after the save. `kill` and `rm -f` end the container at once, and
+  the save fails; `kill` with a signal other than `KILL` waits.
+
+### Check the system
+
+```sh
+sudo podbag checkpoint check                 # this system
+sudo podbag checkpoint check web             # this system, and the container web
+```
+
+- Lists what a checkpoint needs, one line each, as [`podbag check`](#podbag-check) does:
+  - podbag runs as root, and cgroup v2,
+  - CRIU, version 4 or later,
+  - GNU `tar` and `gzip`, which CRIU runs. BusyBox `tar` does not work,
+  - the kernel: `CONFIG_CHECKPOINT_RESTORE`, and CRIU's own check (`criu check`),
+  - the kernel's lists of open sockets: `CONFIG_UNIX_DIAG`, `CONFIG_INET_TCP_DIAG`,
+    `CONFIG_INET_UDP_DIAG`, `CONFIG_PACKET_DIAG` and `CONFIG_NETLINK_DIAG`. CRIU's own
+    check passes without them.
+- Each problem comes with its fix.
+- The exit code is 1 when a checkpoint cannot work.
+- With a container, it also names the setting that blocks this container, or says that the
+  container is not running. It does not save or stop the container.
+- Without the lists of sockets, only containers with `--network host` can be saved. A missing
+  `CONFIG_NETLINK_DIAG` is only a warning: the container is saved, but a program that listens
+  to network changes (a netlink socket) can miss them after a restore.
+- `memory tracking` is for information: podbag saves all memory each time.
+- A container with the name `check`: `podbag checkpoint -- check`.
+
+### What a checkpoint holds
+
+- The checkpoint is one file, `checkpoint.tar`, in the container's folder:
+  `/var/lib/podbag/containers/<ID>/`. `podbag rm` removes it with the container.
+- It holds:
+  - the processes with their memory and open files,
+  - the files in tmpfs mounts,
+  - the files that the container changed in its image,
+  - the container's addresses on its networks, and its settings.
+- **The memory can hold passwords, tokens and keys.** Only root can read the file
+  (mode 0600). Keep copies of it as safe as those secrets.
+- Volumes and bind mounts are not in it. Back them up separately.
+- It needs about as much disk space as the container uses memory, and twice that during
+  the save.
+- The layout is CRI-O's, as for the [checkpoints of Kubernetes](#checkpoints):
+  `checkpointctl show` reads it.
+
+### What cannot be saved
+
+podbag refuses these containers and says why:
+
+- rootless containers,
+- containers that are not running, or were started with `--rm`,
+- containers with `-i` and no terminal (`-it` works),
+- containers of a folder (`--rootfs`), and containers with an NFS or driver volume,
+- containers with `--gpus`: CRIU cannot save what is in a GPU without a plugin of its vendor.
+
+`podbag checkpoint check CONTAINER` tells you before you save.
+
+CRIU also cannot save some states. The container runs on, and a later try can work:
+
+- A program outside the container is connected to a Unix socket in it. An open
+  `podbag exec` with `tmux attach` does this: detach first.
+- Alpine's `sh` (BusyBox) on a terminal while it runs a program in the foreground, or
+  inside tmux or screen. `bash` and `zsh` work there.
+- The container was paused at the moment when a process in it started a program. Unpause
+  it first.
+
+Other `podbag exec` sessions stop during the save, like the container, and go on after it.
+
+### List and remove checkpoints
+
+```sh
+sudo podbag checkpoint ls                    # newest first; -q prints only the names
+sudo podbag checkpoint rm web                # remove the checkpoint, not the container
+sudo podbag system df                        # the row Checkpoints: how many, and their size
+```
+
+- `podbag checkpoint ls` shows the container, its image, when it was saved, the size, and
+  the versions of CRIU and the kernel that saved it.
+- A size is the space that the checkpoint takes on the disk. The memory in it is not
+  compressed, so a few checkpoints can fill a disk.
+- `podbag checkpoint rm CONTAINER...` removes checkpoints. It refuses when the container is
+  not running: the checkpoint is then the only copy of its memory. `-f` removes it anyway.
+- While a container is saved, `ls` shows its last checkpoint, and `rm` waits for the save
+  and removes the new one.
+- A save that was killed, or that ended with the host, can leave files that are as big as
+  the memory of the container. `ls` and `system df` do not show them. The next save removes
+  them, and so does `podbag checkpoint rm`, also when it refuses to remove a checkpoint.
+- The list comes from a small file beside each checkpoint, `checkpoint.json`. A checkpoint
+  without it is good, and shows `-` for both versions.
+- For a container that is named `ls`, `rm` or `help`, put `--` before the name:
+  `podbag checkpoint -- ls`.
+
 ## Networks
 
 ### Options
@@ -1172,32 +1329,108 @@ podbag system docker restore    # back to the context you had (Docker Desktop, â
 
 ### Docker Compose
 
-On Linux and macOS, `podbag compose` runs the Docker CLI with its Compose plugin.
-It sends requests to Podbag's default Docker API socket and leaves the current Docker
-context unchanged. Install the Docker CLI and Compose plugin first. On Linux, run
-`podbag system service --timeout 0` in another terminal or enable the systemd socket.
-On macOS, the Podbag VM or its standby provides the socket. Use `podbag vm start` if
-neither is running.
+On Linux and macOS, Podbag can build and run Compose projects on its own.
+If `docker compose version` succeeds, `podbag compose` keeps using that plugin.
+Otherwise it uses the built-in commands. Both use Podbag's socket and leave the
+current Docker context unchanged.
+
+To use the built-in commands even with Docker installed, run:
 
 ```sh
+export PODBAG_COMPOSE_PROVIDER=native
 podbag compose version
-podbag compose -f compose.yaml up -d
-podbag compose -f compose.yaml ps
-podbag compose -f compose.yaml down -v
+podbag compose config --services
+podbag compose up -d
+podbag compose ps
+podbag compose logs
+podbag compose down
 ```
 
-- Use `podbag compose --help` for Compose options. File discovery, project options and
-  environment files follow Docker Compose.
-- `up`, `down` (`-v`), `ps`, `logs`, `exec` and `run` work through the Docker API.
-- Supports the project's networks and volumes, several networks per service, service and
-  container names, `depends_on` with `condition: service_healthy`, restart policies and
-  health checks.
+The built-in commands start Podbag's service on Linux or its VM on macOS as needed.
+`version` and `config` work offline. Keep the same provider throughout a project's
+lifetime. Each provider manages its own resources.
+
+To build a service from a local Dockerfile and apply a development override:
+
+```sh
+podbag compose -f compose.yaml -f dev.yaml config
+podbag compose -f compose.yaml -f dev.yaml build web
+podbag compose -f compose.yaml -f dev.yaml up -d
+```
+
+- Repeat `-f FILE` in merge order, or use a colon-separated `COMPOSE_FILE`.
+  Without either, Podbag searches the current directory and its parents for
+  `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` and
+  loads a matching `.override.yaml` or `.override.yml` when present. Relative bind
+  paths, local build contexts and service `env_file` paths start at the first
+  file's directory.
+- Podbag expands variables in each file's values before merging. The shell takes
+  precedence over the first file's `.env`. Repeat `--env-file PATH` to load specific
+  files instead. Later files win. Use single-line `NAME=VALUE` assignments.
+  Single quotes preserve literal values. Use `$VAR`, `${VAR}`, `${VAR:-default}`,
+  `${VAR:?message}`, `${VAR:+alternative}` or `$$` for a literal dollar sign.
+  Omit the colon to distinguish an empty value from an unset variable.
+  `config` prints expanded values, including values from service environment
+  files. Use `config -q` to validate without printing secrets.
+- Set `env_file: app.env` on a service to pass variables to its containers.
+  A list loads files in order, including entries appended by override files.
+  Later entries win and `environment` takes precedence even for empty values.
+  Use `{path: dev.env, required: false}` to skip a missing file or
+  `{path: literal.env, format: raw}` to keep quotes and dollar signs as written.
+  Each service has its own environment. These files do not supply variables
+  for expanding the Compose YAML.
+- Services without `profiles` start by default. For `profiles: [dev, debug]`,
+  enable either profile with `podbag compose --profile dev up -d`.
+  Repeat `--profile`, use `--profile '*'` for all profiles or set a comma-separated
+  `COMPOSE_PROFILES` when no flag is given. List names with `config --profiles`.
+  Starting a service by name enables its profiles and starts just that service
+  and its dependencies. Enable any other profiles its dependencies require.
+  Use the same profile flags with `down`.
+- Later files override individual environment variables, build arguments and
+  mounts at the same container path. Commands, entrypoints and health check
+  tests replace earlier ones. Set the project name with `-p NAME`,
+  `COMPOSE_PROJECT_NAME` or top-level `name`. The default is the directory name.
+- `build [SERVICE...]` uses `podbag build` and accepts `--no-cache` and `--pull`.
+  Use `build: ./app` or a mapping with `context`, `dockerfile` (relative to the
+  context), `args`, `target`, `network`, `no_cache` and `pull`. Without `image`,
+  Podbag tags the result as `PROJECT-SERVICE`. On macOS, share the local build
+  directory with the VM.
+- A remote `build.context` can point to an HTTP(S) tar archive (plain, gzip or
+  zstd, up to 1 GiB) or a text Dockerfile (up to 4 MiB). The latter has an empty
+  context. For a Git repository, install Git and use a URL such as
+  `https://example.org/app.git#main:backend`. The part after `#` selects a
+  branch, tag or commit and an optional subdirectory. Omit it to build from
+  the default branch. Use `git+https://` for repositories without a `.git`
+  suffix. For an archive or Git tree, keep `dockerfile` inside the selected
+  context. Only a build fetches remote data.
+- Git contexts include nested submodules at the commits recorded by their
+  parent repositories. A subdirectory can point inside a submodule. Podbag
+  skips unrelated submodules and excludes Git metadata directories and files
+  named `.git`. Use HTTP(S), SSH, Git or relative submodule URLs. A local
+  file URL or an unavailable commit stops the build before the builder runs.
+- `up -d [SERVICE...]` builds missing images, pulls other missing images and starts one
+  container per service in dependency order. `up -d --build` rebuilds first.
+  A changed image ID replaces the built service's container. Keep persistent
+  data in volumes. Run `down` before changing other container settings.
+  `down` removes project containers and networks. Add `-v` to remove named volumes.
+- `exec SERVICE COMMAND` runs in a service container. `run --rm SERVICE COMMAND`
+  starts its dependencies and runs a temporary container without publishing ports.
+- Services support `image`, `command`, `entrypoint`, `container_name`, `hostname`,
+  `user`, `working_dir`, `read_only`, `environment`, short-form `ports`, bind mounts
+  and named volumes, `tmpfs` lists, network lists, `restart`, `stop_grace_period`,
+  health checks and `depends_on` with `service_started` or `service_healthy`.
+  A health wait lasts up to two minutes. Declare networks and volumes with empty
+  settings.
+- Use `PODBAG_COMPOSE_PROVIDER=docker` for attached `up`. This requires the Docker
+  CLI with its Compose plugin. Start
+  `podbag system service --timeout 0` or enable socket activation on Linux.
+  On macOS, run `podbag vm start` if neither the VM nor its standby is running.
+  Use `podbag compose --help` to see the selected provider's options.
 - By default, names live in each container's `/etc/hosts`. When replicas share a name,
   the first one answers. The optional embedded DNS resolver returns every matching
   address for direct DNS queries.
-- `podbag compose build` works with the classic builder (see below), or with a buildx
-  builder (`--builder`).
-
+- With the plugin, `podbag compose build` works with the classic builder (see below)
+  or a buildx builder (`--builder`).
 - Compose's `stop_grace_period` is saved in `Config.StopTimeout`. Stop and restart
   use it unless the caller supplies a timeout. With neither setting, podbag waits
   10 seconds. A zero timeout allows immediate killing; a negative timeout waits
@@ -2048,7 +2281,8 @@ in each Desktop session.
       writable (`/Applications` is, for an administrator). A running VM keeps the old
       engine until it restarts or powers off when idle.
     - Linux: `pkexec apt-get install` (.deb) or `pkexec dnf install` (.rpm). The system
-      asks for the administrator password.
+      asks for the administrator password. On Arch, [install the new package](build.md#install-a-package)
+      manually with `pacman -U`.
     - Windows: the app ends, `msiexec` installs the .msi, and the new app starts.
   - An app built from source cannot update itself. Update podbag then updates the podbag
     it uses, and Open releases opens the release page.
@@ -2150,7 +2384,7 @@ cargo test -p podbag-ui -p podbag-desktop-core -p podbag-desktop --all-features
   3. `PATH`, then `~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin`, `/opt/homebrew/bin`
      and `/usr/bin`.
 - Each release has packages: a `.zip` with `podbag.app` for macOS, an `.msi` for
-  Windows, and a `.deb` and an `.rpm` for Linux. See [Install](../README.md#install).
+  Windows, and `.deb`, `.rpm` and `.pkg.tar.zst` packages for Linux. See [Install](../README.md#install).
 
 #### Its name: podbag
 
@@ -2171,9 +2405,6 @@ open target/release/podbag.app
   dev/vm.sh run dev/macos/build-guest.sh
   desktop/bundle-macos.sh release --with-cli
   ```
-
-- For an Intel Mac, set `CARGO_BUILD_TARGET=x86_64-apple-darwin` and `PODBAG_GUEST_DIR`
-  to an x86_64 guest ([Building on macOS](build.md#macos)).
 
 - Run bare, the executable's menu says About, Hide and Quit podbag, but macOS shows
   `podbag-desktop` as the menu bar's title and in the Dock. Only a bundle changes that.
@@ -2740,10 +2971,8 @@ spec:
 
 ### The VM
 
-- On a Mac (Apple silicon or Intel), podbag runs containers in a small Linux VM of its own
-  (Virtualization.framework, Linux 6.18).
-- The VM has the Mac's CPU. Images are pulled for it: `linux/arm64` on Apple silicon,
-  `linux/amd64` on an Intel Mac.
+- podbag supports macOS on Apple Silicon only. It runs containers in an arm64
+  Linux VM using Virtualization.framework and pulls `linux/arm64` images.
 - The first command starts the VM in about half a second.
 - The VM powers off 60 seconds after the last container. `podbag vm set --idle` changes
   this.
@@ -2957,8 +3186,7 @@ docker buildx build --load -t app .
 ### Build it yourself
 
 - Release files carry the VM already. To build one: [build.md](build.md#macos).
-- Images must be for the VM's CPU: `linux/arm64` on Apple silicon, `linux/amd64` on an
-  Intel Mac. The VM has no Rosetta.
+- Use `linux/arm64` images. The VM does not provide Rosetta.
 
 ## Windows (experimental)
 
@@ -3042,6 +3270,8 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 
 - `install.sh` puts podbag in `/usr/local/bin`. Writing there needs root, so run
   `sudo podbag upgrade`. podbag says so, with the exact command (exit code 77).
+- For a CLI from Homebrew, run `brew upgrade podbag`. `podbag upgrade` replaces the file that
+  Homebrew manages.
 - On Windows, use an administrator terminal when podbag is in a protected folder.
 - On Android ARM64, `podbag upgrade` updates the CLI using the Android release binary.
 - `podbag upgrade` also updates an installed Podbag Desktop release package. A separate

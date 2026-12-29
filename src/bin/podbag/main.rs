@@ -758,8 +758,8 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
                 f.stdin = true;
             } else {
                 f.paths.push(a.context.clone());
+                f.paths.extend(a.file.clone());
             }
-            f.paths.extend(a.file.clone());
         }
         Cmd::System {
             cmd: args::SystemCmd::RegistryProxy { set },
@@ -995,6 +995,7 @@ fn dispatch(cmd: Cmd) -> i32 {
             containers,
         } => manage::stats(&containers, all, no_stream),
         Cmd::Top { container, ps_args } => manage::top(&container, &ps_args),
+        Cmd::Checkpoint(a) => manage::checkpoint(&a),
         Cmd::Pause { containers } => manage::pause(&containers),
         Cmd::Unpause { containers } => manage::unpause(&containers),
         Cmd::Rename {

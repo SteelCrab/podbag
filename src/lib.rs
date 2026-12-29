@@ -15,7 +15,7 @@ pub mod build;
 pub mod caps;
 #[doc(hidden)]
 pub mod cgroup;
-/// Container checkpoints with CRIU (`podbag cri`): the archive, the dump and the restore.
+/// Container checkpoints with CRIU: the archive, the dump and the restore.
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod checkpoint;
@@ -120,7 +120,7 @@ pub mod windows;
 #[doc(hidden)]
 pub mod wsl;
 
-pub use container::{Container, Output, Running};
+pub use container::{Container, Output, Running, check_name as check_container_name};
 #[cfg(unix)]
 pub use containers::{
     ContainerHandle, ContainerInfo, CopyOut, ExecOptions, LogFollower, LogLine, MountInfo, Stream,

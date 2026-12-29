@@ -11,6 +11,7 @@ mod load;
 pub mod method;
 pub mod object;
 pub mod ops;
+mod partial;
 pub(crate) mod perm;
 #[cfg(unix)]
 mod push;
@@ -126,10 +127,23 @@ pub enum Progress<'a> {
         index: usize,
         digest: &'a str,
     },
+    /// Layer `index` was downloaded (`bytes`) and stored. Its regular files had
+    /// `file_bytes`, of which `stored_bytes` were stored already. A partial pull downloaded
+    /// only `partial_bytes` of the layer.
     LayerDone {
         index: usize,
         digest: &'a str,
         bytes: u64,
+        partial_bytes: Option<u64>,
+        file_bytes: u64,
+        stored_bytes: u64,
+    },
+    /// The partial pull of layer `index` failed: it and the layers after it are downloaded
+    /// whole.
+    PartialFailed {
+        index: usize,
+        digest: &'a str,
+        why: &'a str,
     },
 }
 
@@ -145,6 +159,8 @@ pub struct Store {
     can_build: bool,
     /// Whether commands compress idle images, and after how many idle seconds.
     compression: (ImageCompression, u64),
+    /// Whether pulls download only the missing files of zstd:chunked layers.
+    partial_pull: bool,
 }
 
 /// The two ways an image's tree is kept for containers.
@@ -405,6 +421,7 @@ impl Store {
             mounts: None,
             can_build: true,
             compression: (ImageCompression::Off, DEFAULT_COMPRESS_IDLE_AFTER),
+            partial_pull: false,
         })
     }
 
@@ -420,6 +437,7 @@ impl Store {
             mounts: Some(dirs.runtime.join("images")),
             can_build: false,
             compression: (ImageCompression::Off, DEFAULT_COMPRESS_IDLE_AFTER),
+            partial_pull: false,
         })
     }
 
@@ -481,6 +499,12 @@ impl Store {
     /// it looks after the store (`maintain`, and after removals).
     pub fn use_compression(&mut self, mode: ImageCompression, idle_after: u64) {
         self.compression = (mode, idle_after);
+    }
+
+    /// Choose whether pulls download only the files that are not stored yet, for layers
+    /// published as zstd:chunked.
+    pub fn use_partial_pull(&mut self, on: bool) {
+        self.partial_pull = on;
     }
 
     pub fn mount_method(&self) -> MountMethod {
@@ -862,11 +886,13 @@ impl Store {
                 }
             }
         }
-        let name = Reference::parse(name_or_digest)
-            .map(|r| r.name())
-            .map_err(|_| not_pulled(name_or_digest))?;
-        match refs.get(&name) {
-            Some(r) => Ok((name, self.read_record(&r.digest)?)),
+        let stored_name = match Reference::parse(name_or_digest) {
+            Ok(reference) => reference.name(),
+            Err(_) if refs.contains_key(name_or_digest) => name_or_digest.to_string(),
+            Err(_) => return Err(not_pulled(name_or_digest)),
+        };
+        match refs.get(&stored_name) {
+            Some(entry) => Ok((stored_name, self.read_record(&entry.digest)?)),
             None => Err(not_pulled(name_or_digest)),
         }
     }
@@ -891,6 +917,10 @@ impl Store {
             .map(|d| d.count() as u64)
             .unwrap_or(0);
         let cold = usage.cold;
+        #[cfg(unix)]
+        let (checkpoints, checkpoint_bytes) = crate::checkpoint::record::usage(dirs);
+        #[cfg(not(unix))]
+        let (checkpoints, checkpoint_bytes) = (0, 0);
         Ok(DiskUsage {
             images,
             objects: usage.objects,
@@ -899,6 +929,8 @@ impl Store {
             compressed_objects: cold.objects,
             compressed_bytes: cold.bytes,
             original_bytes: cold.original_bytes,
+            checkpoints,
+            checkpoint_bytes,
         })
     }
 
@@ -930,7 +962,7 @@ impl Store {
         let stored = {
             let _shared = self.lock(false)?;
             self.store_image(&r, registry, &resolved, progress)
-                .and_then(|()| {
+                .and_then(|leftovers| {
                     self.update_refs(|refs| {
                         refs.insert(
                             full_name.clone(),
@@ -939,28 +971,39 @@ impl Store {
                                 last_used: now(),
                             },
                         );
+                        leftovers
                     })
                 })
         };
-        if let Err(e) = stored {
-            // Remove what this pull left behind. The exclusive lock waits for other pulls,
-            // so their work in progress is never mistaken for leftovers.
-            if let Ok(_exclusive) = self.lock(true) {
-                let _ = self.collect_garbage();
+        // Remove what this pull left behind. The exclusive lock waits for other pulls,
+        // so their work in progress is never mistaken for leftovers.
+        match stored {
+            Ok(false) => {}
+            Ok(true) => {
+                // `maintain` would remove an image to make room for them.
+                let _exclusive = self.lock(true)?;
+                self.collect_garbage()?;
             }
-            return Err(e);
+            Err(e) => {
+                if let Ok(_exclusive) = self.lock(true) {
+                    let _ = self.collect_garbage();
+                }
+                return Err(e);
+            }
         }
         self.maintain(limit, in_use, &digest)?;
         Ok((full_name, self.read_record(&digest)?))
     }
 
+    /// Store the image. True when a partial pull failed after it stored files: some may
+    /// be of no layer.
     fn store_image(
         &self,
         r: &Reference,
         registry: &mut Registry,
         resolved: &crate::image::registry::Resolved,
         progress: &mut dyn FnMut(Progress),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Where these blobs are, for a push to the same registry later.
         let repo = format!("{}/{}", r.registry, r.repository);
         for (desc, diff_id) in resolved.layers.iter().zip(&resolved.config.diff_ids) {
@@ -983,8 +1026,11 @@ impl Store {
         {
             // Pulled before, maybe before history was stored or with another mount method.
             self.remember_history(&resolved.manifest_digest, resolved.config.history.clone())?;
-            return self.ensure_artifact(&resolved.manifest_digest);
+            self.ensure_artifact(&resolved.manifest_digest)?;
+            return Ok(false);
         }
+        let mut partial_pull = self.partial_pull;
+        let mut leftovers = false;
         for (i, desc) in resolved.layers.iter().enumerate() {
             let diff_id = &resolved.config.diff_ids[i];
             if self.has_layer(diff_id) {
@@ -995,8 +1041,46 @@ impl Store {
                 continue;
             }
             let compression = manifest::layer_compression(&desc.media_type)?;
+            if partial_pull && compression == Compression::Zstd {
+                let plan = partial::plan(desc, &self.objects, &mut |range| {
+                    registry.open_blob_range(r, desc, range)
+                });
+                let pulled = match plan {
+                    Ok(Some(plan)) => {
+                        let pulled = self.ingest_missing_files(plan, r, registry, desc, diff_id);
+                        leftovers = pulled.is_err();
+                        pulled.map(Some)
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                match pulled {
+                    Ok(Some((bytes, files))) => {
+                        progress(Progress::LayerDone {
+                            index: i,
+                            digest: &desc.digest,
+                            bytes: desc.size,
+                            partial_bytes: Some(bytes),
+                            file_bytes: files.total,
+                            stored_bytes: files.stored,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // What broke one layer (a registry that ignores ranges) would
+                        // likely break the next ones.
+                        partial_pull = false;
+                        progress(Progress::PartialFailed {
+                            index: i,
+                            digest: &desc.digest,
+                            why: &e.why,
+                        });
+                    }
+                }
+            }
             let blob = registry.open_blob(r, desc)?;
-            let bytes = self.ingest_layer(
+            let (bytes, files) = self.ingest_layer(
                 Source::Registry(r),
                 blob,
                 compression,
@@ -1008,6 +1092,9 @@ impl Store {
                 index: i,
                 digest: &desc.digest,
                 bytes,
+                partial_bytes: None,
+                file_bytes: files.total,
+                stored_bytes: files.stored,
             });
         }
         self.assemble(
@@ -1022,10 +1109,39 @@ impl Store {
                 oci: resolved.oci,
             },
             true,
-        )
+        )?;
+        Ok(leftovers)
+    }
+
+    /// Store a zstd:chunked layer, downloading only the files that are not stored yet.
+    /// Returns the bytes downloaded, and the bytes of its files with those stored already.
+    /// After an error a full pull may still work: the files stored by then are whole, and
+    /// no layer index names them.
+    fn ingest_missing_files(
+        &self,
+        plan: partial::Plan,
+        r: &Reference,
+        registry: &mut Registry,
+        desc: &manifest::Descriptor,
+        diff_id: &str,
+    ) -> Result<(u64, layer::FileBytes)> {
+        let mut open = |range: &std::ops::Range<u64>| registry.open_blob_range(r, desc, range);
+        let bytes = plan.bytes;
+        let mut tar = HashingReader::new(plan.tar(&self.objects, &mut open));
+        let (entries, files) = layer::read_layer_counted(&mut tar, &self.objects)?;
+        std::io::copy(&mut tar, &mut std::io::sink())
+            .map_err(|e| Error::io("cannot read image layer", &e, "try again"))?;
+        // Nobody checked the blob's digest, and every image with this diff_id will use the
+        // layer index: only the exact tar may get it.
+        if tar.digest() != diff_id {
+            return Err(Source::Registry(r).mismatch(diff_id));
+        }
+        self.write_layer_index(diff_id, entries)?;
+        Ok((bytes, files))
     }
 
     /// Read one layer blob: check its digest and diff_id while storing its files.
+    /// Returns the bytes read, and the bytes of its files with those stored already.
     fn ingest_layer(
         &self,
         source: Source<'_>,
@@ -1034,7 +1150,7 @@ impl Store {
         digest: &str,
         size: u64,
         diff_id: &str,
-    ) -> Result<u64> {
+    ) -> Result<(u64, layer::FileBytes)> {
         let read_error = |e: std::io::Error| {
             Error::new(
                 ErrorKind::Runtime,
@@ -1045,7 +1161,7 @@ impl Store {
         };
         // Read at most one byte more than promised, so an endless stream cannot fill the disk.
         let mut compressed = HashingReader::new(blob.take(size.saturating_add(1)));
-        let parsed: Result<(Vec<layer::Entry>, String)> = (|| {
+        let parsed: Result<(Vec<layer::Entry>, layer::FileBytes, String)> = (|| {
             let decoder: Box<dyn Read + '_> = match compression {
                 Compression::None => Box::new(&mut compressed),
                 Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(&mut compressed)),
@@ -1054,9 +1170,9 @@ impl Store {
                 ))),
             };
             let mut plain = HashingReader::new(decoder);
-            let entries = layer::read_layer(&mut plain, &self.objects)?;
+            let (entries, files) = layer::read_layer_counted(&mut plain, &self.objects)?;
             std::io::copy(&mut plain, &mut std::io::sink()).map_err(read_error)?;
-            Ok((entries, plain.digest()))
+            Ok((entries, files, plain.digest()))
         })();
         // Check the blob digest before reporting any parse error: a corrupted download
         // usually shows up first as a broken gzip or tar stream, and the digest names the
@@ -1083,12 +1199,12 @@ impl Store {
         if compressed.digest() != digest {
             return Err(source.mismatch(digest));
         }
-        let (entries, plain_digest) = parsed?;
+        let (entries, files, plain_digest) = parsed?;
         if plain_digest != diff_id {
             return Err(source.mismatch(diff_id));
         }
         self.write_layer_index(diff_id, entries)?;
-        Ok(compressed.count)
+        Ok((compressed.count, files))
     }
 
     fn write_layer_index(&self, diff_id: &str, entries: Vec<layer::Entry>) -> Result<()> {
@@ -2669,6 +2785,49 @@ mod tests {
         b.into_inner().unwrap()
     }
 
+    /// A pull reports, for each layer it downloads, how many bytes of its files the store
+    /// had already: here `lib`, which the first layer brought.
+    #[test]
+    fn a_downloaded_layer_counts_its_files_stored_already() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(&tmp);
+        let r = Reference::parse("example.com/app:v2").unwrap();
+        let ingest = |layer: Vec<u8>| {
+            let id = format!("sha256:{}", crate::image::registry::sha256_hex(&layer));
+            let size = layer.len() as u64;
+            let source = Box::new(std::io::Cursor::new(layer));
+            store
+                .ingest_layer(
+                    Source::Registry(&r),
+                    source,
+                    Compression::None,
+                    &id,
+                    size,
+                    &id,
+                )
+                .unwrap()
+        };
+        let (_, files) = ingest(file_layer(&[("lib", b"shared"), ("app", b"v1")]));
+        assert_eq!(
+            files,
+            layer::FileBytes {
+                total: 8,
+                stored: 0
+            }
+        );
+        let second = file_layer(&[("lib", b"shared"), ("app", b"v2!")]);
+        let size = second.len() as u64;
+        let (bytes, files) = ingest(second);
+        assert_eq!(bytes, size);
+        assert_eq!(
+            files,
+            layer::FileBytes {
+                total: 9,
+                stored: 6
+            }
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn image_files_client_reports_visible_objects_and_distinct_images() {
@@ -3507,6 +3666,35 @@ mod tests {
         assert!(after.object_bytes < before.object_bytes);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_counts_checkpoints() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = open(&tmp);
+        let dirs = Dirs {
+            data: tmp.path().join("data"),
+            runtime: tmp.path().join("run"),
+            config: tmp.path().join("config"),
+        };
+        let mut bytes = 0;
+        for (id, size) in [("a", 1), ("b", 100_000), ("c", 0)] {
+            let id = id.repeat(64);
+            std::fs::create_dir_all(dirs.container_dir(&id)).unwrap();
+            if size > 0 {
+                let archive = crate::checkpoint::archive_path(&dirs, &id);
+                std::fs::write(&archive, vec![7; size]).unwrap();
+                bytes += std::fs::metadata(&archive).unwrap().blocks() * 512;
+            }
+        }
+        // One that cannot be read does not end the count of the images.
+        std::fs::write(dirs.container_dir(&"d".repeat(64)), "").unwrap();
+        let usage = s.disk_usage(&dirs).unwrap();
+        assert_eq!(usage.containers, 4);
+        assert_eq!(usage.checkpoints, 2);
+        assert_eq!(usage.checkpoint_bytes, bytes);
+    }
+
     /// `system df`, Docker's `/system/df` and CRI `ImageFsInfo` (every few seconds) read
     /// the objects once: with compression off they cost what they did before it.
     #[test]
@@ -3826,6 +4014,32 @@ mod tests {
         assert_eq!(s.find("b").unwrap().1.digest, a.digest);
         assert!(!s.image_dir(&b.digest).exists());
         assert_eq!(s.objects.total_size().unwrap().0, 1, "b's object is swept");
+    }
+
+    #[test]
+    fn tagging_rejects_three_underscores_without_changing_the_store() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|error| {
+            Error::io(
+                "cannot create a temporary store",
+                &error,
+                "check the temporary directory",
+            )
+        })?;
+        let store = Store::open_at(tmp.path().join("store"), false, false)?;
+        let source_image = store.import_for_test("app:1", vec![file_layer(&[("x", b"1")])], 1)?;
+        let images_before = store.list()?;
+        let objects_before = store.objects.total_size()?;
+        let invalid_target = "qa___one:latest";
+
+        match store.tag("app:1", invalid_target, &HashMap::new) {
+            Err(error) => assert_eq!(error.kind, ErrorKind::InvalidInput),
+            Ok(name) => panic!("unexpectedly tagged the image as {name}"),
+        }
+
+        assert_eq!(store.list()?, images_before);
+        assert_eq!(store.objects.total_size()?, objects_before);
+        assert_eq!(store.find("app:1")?.1.digest, source_image.digest);
+        Ok(())
     }
 
     #[test]

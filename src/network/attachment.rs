@@ -173,6 +173,8 @@ impl AttachmentChange {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             {
+                // The checkpoint records the networks that the saved processes see.
+                let _saved = crate::checkpoint::wait_for_save(dirs, id)?;
                 // Rename and resource updates also write the settings under the name lock.
                 let _names = state::lock_names(dirs)?;
                 let idle = state::try_shim_lock(dirs, id)?;

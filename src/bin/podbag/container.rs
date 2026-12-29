@@ -31,8 +31,8 @@ pub fn ps(all: bool, quiet: bool) -> i32 {
             "NAMES",
         ],
         &rows,
-    );
-    0
+    )
+    .map_or_else(|e| report(&e), |()| 0)
 }
 
 pub fn inspect(target: &str) -> i32 {
@@ -272,7 +272,7 @@ fn each(targets: &[String], f: impl Fn(&ContainerHandle) -> podbag::Result<()>) 
     code
 }
 
-fn short_image(image: &str) -> String {
+pub(crate) fn short_image(image: &str) -> String {
     image
         .strip_prefix("docker.io/library/")
         .or_else(|| image.strip_prefix("docker.io/"))
@@ -352,8 +352,11 @@ fn status(c: &ContainerInfo, now: u64) -> String {
 }
 
 /// The container tables: cells separated by three spaces.
-pub(crate) fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
-    crate::table::print_table(header, rows, "   ");
+pub(crate) fn print_table<const N: usize>(
+    header: &[&str; N],
+    rows: &[[String; N]],
+) -> podbag::Result<()> {
+    crate::table::print_table(header, rows, "   ")
 }
 
 #[cfg(test)]
