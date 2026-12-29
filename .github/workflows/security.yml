@@ -1,0 +1,54 @@
+name: Security
+
+on:
+  pull_request:
+    paths:
+      - "swarmkit/**"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - "src-tauri/deny.toml"
+      - ".github/workflows/security.yml"
+  push:
+    branches: [main]
+    paths:
+      - "swarmkit/**"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - "src-tauri/deny.toml"
+      - ".github/workflows/security.yml"
+  schedule:
+    # Weekly, so a newly published advisory fails CI even without code changes.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    name: govulncheck (swarmkit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run govulncheck
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-file: swarmkit/go.mod
+          work-dir: swarmkit
+          go-package: ./...
+
+  cargo-deny:
+    name: cargo deny advisories (src-tauri)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Rust advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: src-tauri/Cargo.toml
+          command: check advisories
+          

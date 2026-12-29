@@ -1,9 +1,9 @@
 //! A small fake OCI registry for tests, and builders for test images.
 //!
 //! It speaks just enough of the distribution API: manifests, blobs, uploads (monolithic,
-//! chunked and cross-repository mounts), search, Basic authentication and the Bearer token
-//! flow, anonymous or with a user and password (or a refresh token). Each request is
-//! answered on its own connection (`Connection: close`).
+//! chunked and cross-repository mounts), ranges of blobs, search, Basic authentication and
+//! the Bearer token flow, anonymous or with a user and password (or a refresh token). Each
+//! request is answered on its own connection (`Connection: close`).
 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +17,7 @@ const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const OCI_LAYER_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 const TOKEN: &str = "t0k";
 /// The refresh token the token server gives at a login (`offline_token=true`).
 pub const REFRESH_TOKEN: &str = "refresh-1";
@@ -75,6 +76,13 @@ struct State {
     stalled: HashSet<String>,
     delays: HashMap<String, Duration>,
     padded: HashMap<String, usize>,
+    ranges: Ranges,
+    /// Redirect requests for blobs to `/storage/`, to an address good for so many requests.
+    redirect: Option<usize>,
+    /// How often each of those addresses was used.
+    addresses: HashMap<String, usize>,
+    /// The ranges of blobs sent: digest, first byte, length.
+    ranges_sent: Vec<(String, usize, usize)>,
     requests: Vec<String>,
     auth: Auth,
     /// (repository, digest): the blobs each repository holds, for HEAD, mounts and
@@ -83,6 +91,19 @@ struct State {
     /// Upload sessions: their bytes so far.
     uploads: HashMap<String, Vec<u8>>,
     next_upload: u64,
+}
+
+/// What the fake registry does when asked for a range of a blob.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ranges {
+    /// Send the range.
+    #[default]
+    Sent,
+    /// Send the whole blob, like a registry that does not know ranges.
+    Ignored,
+    /// Send the range with a byte in its middle changed, but the lists at the end of a
+    /// zstd:chunked blob as they are.
+    Corrupt,
 }
 
 pub struct FakeRegistry {
@@ -187,6 +208,52 @@ impl FakeRegistry {
         self.put_manifest(repo, tag, OCI_MANIFEST, body.clone());
         self.put_manifest(repo, &digest, OCI_MANIFEST, body);
         digest
+    }
+
+    /// Push an image under `repo:tag` with zstd:chunked layers. `edit` may change the file
+    /// list of each layer before it is packed. Returns the digests of the layer blobs.
+    pub fn push_chunked(
+        &self,
+        repo: &str,
+        tag: &str,
+        image: &TestImage,
+        edit: impl Fn(&mut serde_json::Value),
+    ) -> Vec<String> {
+        let (arch, _) = host_arch();
+        let mut layers = Vec::new();
+        for tar in &image.layers {
+            let (blob, annotations) = chunked(tar, &edit);
+            layers.push(serde_json::json!({
+                "mediaType": OCI_LAYER_ZSTD, "digest": sha256(&blob), "size": blob.len(),
+                "annotations": annotations
+            }));
+            let mut st = self.state.lock().unwrap();
+            st.blobs.insert(sha256(&blob), blob);
+        }
+        let digests = layers
+            .iter()
+            .map(|l| l["digest"].as_str().unwrap().to_string())
+            .collect();
+        let (_, body) = self.store_manifest(image, layers, arch, None);
+        self.hold_all(repo);
+        self.put_manifest(repo, tag, OCI_MANIFEST, body);
+        digests
+    }
+
+    /// Answer requests for a range of a blob like this from now on.
+    pub fn answer_ranges(&self, ranges: Ranges) {
+        self.state.lock().unwrap().ranges = ranges;
+    }
+
+    /// Redirect requests for blobs from now on, like Docker Hub: to an address in a storage
+    /// that wants no login and serves `uses` requests.
+    pub fn redirect_blobs(&self, uses: usize) {
+        self.state.lock().unwrap().redirect = Some(uses);
+    }
+
+    /// The ranges of blobs sent so far: digest, first byte and length.
+    pub fn ranges_sent(&self) -> Vec<(String, usize, usize)> {
+        self.state.lock().unwrap().ranges_sent.clone()
     }
 
     /// Push a single-platform image built for `arch` (no index).
@@ -310,14 +377,24 @@ impl FakeRegistry {
         variant: Option<&str>,
     ) -> (String, Vec<u8>) {
         let mut layers = Vec::new();
-        let mut diff_ids = Vec::new();
         for tar in &image.layers {
             let gz = gzip(tar);
             let digest = sha256(&gz);
             layers.push(serde_json::json!({"mediaType": OCI_LAYER_GZIP, "digest": digest, "size": gz.len()}));
-            diff_ids.push(sha256(tar));
             self.state.lock().unwrap().blobs.insert(digest, gz);
         }
+        self.store_manifest(image, layers, arch, variant)
+    }
+
+    /// Store the config of `image` and make the manifest that names its `layers`.
+    fn store_manifest(
+        &self,
+        image: &TestImage,
+        layers: Vec<serde_json::Value>,
+        arch: &str,
+        variant: Option<&str>,
+    ) -> (String, Vec<u8>) {
+        let diff_ids: Vec<String> = image.layers.iter().map(|tar| sha256(tar)).collect();
         let mut config = serde_json::json!({
             "architecture": arch, "os": "linux", "config": image.config,
             "rootfs": {"type": "layers", "diff_ids": diff_ids}
@@ -361,6 +438,120 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     enc.write_all(data).unwrap();
     enc.finish().unwrap()
+}
+
+/// `tar` as a zstd:chunked blob, and the annotations of its descriptor. `edit` may change
+/// the file list before it is packed.
+fn chunked(
+    tar: &[u8],
+    edit: &impl Fn(&mut serde_json::Value),
+) -> (Vec<u8>, HashMap<&'static str, String>) {
+    use serde_json::json;
+    let zstd = |data: &[u8]| {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    };
+    let mut blob = Vec::new();
+    let mut entries = Vec::new();
+    let mut split = String::new();
+    let mut record = |r: serde_json::Value| split.push_str(&format!("{r}\n"));
+    let mut done = 0;
+    let mut archive = tar::Archive::new(tar);
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let start = entry.raw_file_position() as usize;
+        let size = entry.size() as usize;
+        let name = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+        blob.extend(zstd(&tar[done..start]));
+        record(json!({"type": 2, "payload": base64(&tar[done..start])}));
+        record(json!({"type": 1, "name": name, "size": size, "payload": null}));
+        done = start + size;
+        let header = entry.header();
+        let mut listed = json!({
+            "type": match header.entry_type() {
+                tar::EntryType::Regular => "reg",
+                tar::EntryType::Directory => "dir",
+                tar::EntryType::Symlink => "symlink",
+                tar::EntryType::Link => "hardlink",
+                other => panic!("{other:?} is not in the test images"),
+            },
+            "name": name, "size": size, "mode": header.mode().unwrap(),
+            "uid": header.uid().unwrap(), "gid": header.gid().unwrap(),
+        });
+        let xattrs: serde_json::Map<String, serde_json::Value> = entry
+            .pax_extensions()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|x| x.unwrap())
+            .filter_map(|x| {
+                let name = x.key().unwrap().strip_prefix("SCHILY.xattr.")?;
+                Some((name.to_string(), base64(x.value_bytes()).into()))
+            })
+            .collect();
+        if !xattrs.is_empty() {
+            listed["xattrs"] = xattrs.into();
+        }
+        if size == 0 {
+            entries.push(listed);
+            continue;
+        }
+        let contents = &tar[start..done];
+        listed["digest"] = sha256(contents).into();
+        listed["offset"] = blob.len().into();
+        // Large files are cut into chunks, each with frames of its own.
+        let chunks: Vec<&[u8]> = contents.chunks(100_000).collect();
+        let mut more = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let place = json!({
+                "type": "chunk", "name": name, "offset": blob.len(),
+                "chunkOffset": i * 100_000, "chunkSize": chunk.len(),
+                "chunkDigest": sha256(chunk)
+            });
+            if i > 0 {
+                more.push(place);
+            }
+            blob.extend(zstd(chunk));
+        }
+        listed["endOffset"] = blob.len().into();
+        entries.push(listed);
+        entries.extend(more);
+    }
+    blob.extend(zstd(&tar[done..]));
+    record(json!({"type": 2, "payload": base64(&tar[done..])}));
+
+    let packed_split = zstd(split.as_bytes());
+    let mut list = json!({
+        "version": 1, "entries": entries, "tarSplitDigest": sha256(&packed_split)
+    });
+    edit(&mut list);
+    let list = list.to_string();
+    let packed_list = zstd(list.as_bytes());
+    // Both lists are in skippable frames: a header of 8 bytes, then the list.
+    let mut skippable = |data: &[u8]| {
+        blob.extend(0x184D_2A50u32.to_le_bytes());
+        blob.extend((data.len() as u32).to_le_bytes());
+        let at = blob.len();
+        blob.extend(data);
+        at
+    };
+    let list_at = skippable(&packed_list);
+    let split_at = skippable(&packed_split);
+    skippable(&[0; 64]);
+    let annotations = HashMap::from([
+        (
+            "io.github.containers.zstd-chunked.manifest-checksum",
+            sha256(&packed_list),
+        ),
+        (
+            "io.github.containers.zstd-chunked.manifest-position",
+            format!("{list_at}:{}:{}:1", packed_list.len(), list.len()),
+        ),
+        (
+            "io.github.containers.zstd-chunked.tarsplit-position",
+            format!("{split_at}:{}:{}", packed_split.len(), split.len()),
+        ),
+    ]);
+    (blob, annotations)
 }
 
 struct HttpRequest {
@@ -503,6 +694,38 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// The first and the last byte of a `Range` header.
+fn requested_range(req: &HttpRequest) -> Option<(usize, usize)> {
+    let (first, last) = req
+        .header("range")?
+        .strip_prefix("bytes=")?
+        .split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
+fn send_range(
+    st: &mut State,
+    digest: &str,
+    (first, last): (usize, usize),
+    respond: &dyn Fn(&str, &[(&str, String)], &[u8]),
+) {
+    let body = &st.blobs[digest];
+    let total = body.len();
+    let mut part = body[first..=last].to_vec();
+    // The lists end just before the footer, in a frame of 8 + 64 bytes.
+    if st.ranges == Ranges::Corrupt && last + 1 + 72 != total {
+        let middle = part.len() / 2;
+        part[middle] ^= 0xff;
+    }
+    st.ranges_sent.push((digest.to_string(), first, part.len()));
+    let content_range = format!("bytes {first}-{last}/{total}");
+    respond(
+        "206 Partial Content",
+        &[("Content-Range", content_range)],
+        &part,
+    );
+}
+
 fn serve(stream: TcpStream, state: &Mutex<State>, host: &str) {
     let Some(req) = read_request(&stream) else {
         return;
@@ -578,6 +801,20 @@ fn serve(stream: TcpStream, state: &Mutex<State>, host: &str) {
             "num_results": results.len(), "query": q, "results": results
         });
         return respond("200 OK", &[json_type()], reply.to_string().as_bytes());
+    }
+    if let Some(digest) = req.path.strip_prefix("/storage/") {
+        let address = req.param("signature").unwrap_or("").to_string();
+        let left = st.addresses.get_mut(&address).filter(|uses| **uses > 0);
+        // As S3 does, refuse a signed address with a login too.
+        let (Some(left), None) = (left, req.header("authorization")) else {
+            return respond("403 Forbidden", &[], b"");
+        };
+        *left -= 1;
+        let digest = digest.to_string();
+        return match requested_range(&req) {
+            Some(range) => send_range(&mut st, &digest, range, &respond),
+            None => respond("200 OK", &[], &st.blobs[&digest]),
+        };
     }
     let Some(rest) = req.path.strip_prefix("/v2/") else {
         return respond("404 Not Found", &[], b"");
@@ -735,6 +972,18 @@ fn serve(stream: TcpStream, state: &Mutex<State>, host: &str) {
                 let mut long = body.clone();
                 long.extend(std::iter::repeat_n(0u8, *extra));
                 return respond("200 OK", &[], &long);
+            }
+            if let Some(uses) = st.redirect {
+                let signature = st.addresses.len().to_string();
+                let address = format!("http://{host}/storage/{reference}?signature={signature}");
+                st.addresses.insert(signature, uses);
+                return respond("307 Temporary Redirect", &[("Location", address)], b"");
+            }
+            if let Some(range) = requested_range(&req)
+                && st.ranges != Ranges::Ignored
+                && st.blobs.contains_key(&reference)
+            {
+                return send_range(&mut st, &reference, range, &respond);
             }
             match st.blobs.get(&reference) {
                 Some(body) if st.corrupt.contains(&reference) => {

@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dev" / "ci"))
 import pr_contribution
@@ -19,7 +19,9 @@ SCREENSHOT = '<p><a href="https://example.org"><img src="https://example.org/tes
 
 def pull_request(**fields):
     return {
-        "author": {"__typename": "User"},
+        "number": 11,
+        "author": {"__typename": "User", "login": "contributor"},
+        "authorAssociation": "CONTRIBUTOR",
         "isDraft": False,
         "headRefName": "fix/123-startup-time",
         "bodyHTML": SUMMARY + VERIFICATION + SCREENSHOT,
@@ -97,6 +99,68 @@ class ContributionTest(unittest.TestCase):
                         self.assertEqual(pr_contribution.main([REPO, "123"]), status)
 
 
+def open_prs(*prs):
+    return [[{"number": number, "user": {"login": login}} for number, login in prs]]
+
+
+def github(*prs, prs_before_limit=0):
+    """Answer the open pull request list and the search for earlier pull requests."""
+    def api(*args):
+        if args[0].startswith(f"repos/{REPO}/pulls"):
+            return open_prs(*prs)
+        return {"total_count": prs_before_limit}
+    return Mock(side_effect=api)
+
+
+SEARCH = (
+    "--method", "GET", "search/issues",
+    "-f", f"q=repo:{REPO} is:pr author:contributor created:<{pr_contribution.LIMIT_START}",
+    "-f", "per_page=1",
+)
+
+
+class OnePullRequestTest(unittest.TestCase):
+    def test_a_new_first_time_author_keeps_only_the_oldest_open_pr(self):
+        for association in ("FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"):
+            pr = pull_request(authorAssociation=association)
+            api = github((7, "someone-else"), (9, "contributor"), (5, "contributor"), (11, "contributor"))
+            with self.subTest(association=association), patch.object(pr_contribution, "github_api", api):
+                self.assertEqual(pr_contribution.earlier_open_pr(pr, REPO), 5)
+                self.assertEqual([call.args for call in api.call_args_list], [
+                    (f"repos/{REPO}/pulls?state=open&per_page=100", "--paginate", "--slurp"),
+                    SEARCH,
+                ])
+
+    def test_authors_with_a_pr_before_the_limit_started_are_left_alone(self):
+        pr = pull_request(authorAssociation="FIRST_TIME_CONTRIBUTOR")
+        api = github((5, "contributor"), (11, "contributor"), prs_before_limit=1)
+        with patch.object(pr_contribution, "github_api", api):
+            self.assertIsNone(pr_contribution.earlier_open_pr(pr, REPO))
+        self.assertEqual(api.call_args.args, SEARCH)
+
+    def test_the_oldest_pr_of_a_first_time_author_stays_open(self):
+        pr = pull_request(authorAssociation="FIRST_TIME_CONTRIBUTOR")
+        for prs in ([(11, "contributor"), (12, "contributor"), (3, "someone-else")], []):
+            api = github(*prs)
+            with self.subTest(prs=prs), patch.object(pr_contribution, "github_api", api):
+                self.assertIsNone(pr_contribution.earlier_open_pr(pr, REPO))
+            # Without an earlier open pull request, the search is not needed.
+            self.assertEqual(api.call_count, 1)
+
+    def test_returning_authors_and_bots_have_no_limit(self):
+        for fields in [
+            {"authorAssociation": "CONTRIBUTOR"},
+            {"authorAssociation": "MEMBER"},
+            {"authorAssociation": "OWNER"},
+            {"authorAssociation": "COLLABORATOR"},
+            {"authorAssociation": "FIRST_TIME_CONTRIBUTOR", "author": {"__typename": "Bot", "login": "dependabot"}},
+            {"authorAssociation": "FIRST_TIME_CONTRIBUTOR", "author": None},
+        ]:
+            with self.subTest(fields=fields), patch.object(pr_contribution, "github_api") as api:
+                self.assertIsNone(pr_contribution.earlier_open_pr(pull_request(**fields), REPO))
+                api.assert_not_called()
+
+
 class ContributionFeedbackTest(unittest.TestCase):
     def setUp(self):
         self.current_pr = pull_request(state="OPEN", baseRefName="main")
@@ -150,6 +214,48 @@ class ContributionFeedbackTest(unittest.TestCase):
         ):
             pr_contribution_feedback.publish(REPO, 11)
         write.assert_not_called()
+
+    def test_closes_a_newer_pr_from_a_first_time_author_with_one_comment(self):
+        # A draft counts as an open pull request.
+        newer = {**self.current_pr, "authorAssociation": "FIRST_TIME_CONTRIBUTOR", "isDraft": True}
+        calls = Mock()
+        with (
+            patch.object(pr_contribution_feedback, "load_pr", return_value=newer),
+            patch.object(pr_contribution, "github_api", github((9, "contributor"), (11, "contributor"))),
+            patch.object(pr_contribution_feedback, "github_api", return_value=[[]]),
+            patch.object(pr_contribution_feedback, "write_comment", calls.write_comment),
+            patch.object(pr_contribution_feedback, "close_pr", calls.close_pr),
+            redirect_stdout(io.StringIO()),
+        ):
+            pr_contribution_feedback.publish(REPO, 11)
+
+        self.assertEqual([name for name, _, _ in calls.mock_calls], ["write_comment", "close_pr"])
+        method, endpoint, body = calls.write_comment.call_args.args
+        self.assertEqual((method, endpoint), ("POST", f"repos/{REPO}/issues/11/comments"))
+        self.assertTrue(body.startswith(pr_contribution_feedback.COMMENT_MARKER + "\n## Contribution guidelines"))
+        self.assertIn("**Closed**", body)
+        self.assertIn("one open pull request at a time. #9 is still open.", body)
+        self.assertNotIn("View PR checks", body)
+        calls.close_pr.assert_called_once_with(REPO, 11)
+
+    def test_the_usual_check_for_an_oldest_pr_or_an_author_from_before_the_limit(self):
+        pr = {**self.current_pr, "authorAssociation": "FIRST_TIME_CONTRIBUTOR"}
+        for api in (
+            github((11, "contributor"), (12, "contributor")),
+            github((9, "contributor"), (11, "contributor"), prs_before_limit=4),
+        ):
+            with (
+                self.subTest(api=api),
+                patch.object(pr_contribution_feedback, "load_pr", return_value=pr),
+                patch.object(pr_contribution, "github_api", api),
+                patch.object(pr_contribution_feedback, "github_api", return_value=[[]]),
+                patch.object(pr_contribution_feedback, "write_comment") as write,
+                patch.object(pr_contribution_feedback, "close_pr") as close,
+                redirect_stdout(io.StringIO()),
+            ):
+                pr_contribution_feedback.publish(REPO, 11)
+                close.assert_not_called()
+                self.assertIn("**Passed**", write.call_args.args[2])
 
 
 if __name__ == "__main__":

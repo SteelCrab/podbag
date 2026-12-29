@@ -216,6 +216,13 @@ impl ContainerHandle {
     }
 
     fn kill_in(&self, dirs: &Dirs, signal: i32) -> Result<()> {
+        // A container cannot handle a signal while it is saved, and a paused one must not be
+        // thawed then: the signal comes after the save, and so does the time that `stop`
+        // gives for it. SIGKILL ends the container at once, and the save with it.
+        let _saved = match signal {
+            libc::SIGKILL => None,
+            _ => crate::checkpoint::wait_for_save(dirs, &self.id)?,
+        };
         // Before the signal: whoever cleans up after the end must see it.
         crate::restart::mark_stopped(dirs, &self.id);
         // An OCI runtime knows which process gets it.
@@ -701,8 +708,74 @@ impl ContainerHandle {
         }
     }
 
-    /// Checkpoint the running container with CRIU into an archive (`podbag cri`); the
-    /// container keeps running.
+    /// Save the running container (`podbag checkpoint`): its processes, their memory and
+    /// its changed files, as one archive in the container's folder
+    /// ([`crate::checkpoint::archive_path`]). The container keeps running. A failed save
+    /// leaves the archive of the last one. `timeout`: the seconds it may take; 0: the
+    /// default.
+    pub fn save_checkpoint(&self, timeout: u32) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let dirs = paths::dirs()?;
+            let created = self.info()?.state.created;
+            let spec = state::read_config(&dirs, &self.id)?;
+            crate::checkpoint::dump::stays(&spec)?;
+            self.checkpoint(&crate::checkpoint::dump::DumpRequest {
+                location: crate::checkpoint::archive_path(&dirs, &self.id)
+                    .display()
+                    .to_string(),
+                timeout,
+                created_ns: i64::try_from(created)
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000_000),
+                rootfs_image: spec.image_name.unwrap_or_default(),
+                rootfs_image_ref: spec.image.unwrap_or_default(),
+                annotations: Default::default(),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeout;
+            Err(Error::unsupported_os())
+        }
+    }
+
+    /// Remove the container's checkpoint (`podbag checkpoint rm`). Without `force` only while
+    /// the container runs: after that the checkpoint is the only copy of its memory.
+    pub fn remove_checkpoint(&self, force: bool) -> Result<()> {
+        use crate::checkpoint::{record, remove_unfinished, wait_for_save};
+        let dirs = paths::dirs()?;
+        // Before the checks: the container can end while it is saved.
+        let saved = wait_for_save(&dirs, &self.id)?;
+        // What a killed save left is no checkpoint, and takes as much space: it always goes.
+        // (None: there was no save yet, and one that starts now needs its files.)
+        let unfinished = saved.is_some() && remove_unfinished(&dirs, &self.id)?;
+        let info = self.info()?;
+        let what = format!("cannot remove the checkpoint of container {}", info.name);
+        if record::archive(&dirs, &self.id)?.is_none() {
+            if unfinished {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                what,
+                "it has no checkpoint",
+                "run `podbag checkpoint ls` to list the checkpoints",
+            ));
+        }
+        if !force && info.state.status != Status::Running {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                what,
+                "the container is not running: the checkpoint is the only copy of its memory",
+                "add -f to remove it anyway",
+            ));
+        }
+        record::remove(&dirs, &self.id)
+    }
+
+    /// Checkpoint the running container with CRIU into the archive that `request` names;
+    /// the container keeps running.
     #[cfg(target_os = "linux")]
     pub fn checkpoint(&self, request: &crate::checkpoint::dump::DumpRequest) -> Result<()> {
         let json = serde_json::to_string(request).map_err(|e| {
@@ -727,18 +800,32 @@ impl ContainerHandle {
         let pid = helper.pid();
         let (result, killed) = dump::run_with_deadline(pid, limit, || helper.wait_done());
         if killed {
-            dump::clean_after_timeout(&self.id, &request.location);
+            // Preserve a bounded excerpt of the dump log before cleanup removes the work
+            // folder, and carry it (or the explicit read failure) in the timeout error.
+            let dump_log = dump::staged_dump_log(&self.id);
+            dump::clean_after_helper(&self.id, &request.location);
+            let detail = match dump_log {
+                Ok(excerpt) if !excerpt.is_empty() => format!("\nCRIU dump log:\n{excerpt}"),
+                Ok(_) => "\nCRIU dump log was empty".to_string(),
+                Err(err) => format!("\nCRIU dump log unavailable ({err})"),
+            };
+            let why = format!(
+                "container {} was not checkpointed within {} seconds: the checkpoint \
+                 was stopped, and the container thawed{detail}",
+                self.id,
+                limit.as_secs()
+            );
             return Err(Error::new(
                 ErrorKind::Runtime,
                 crate::checkpoint::criu::TOO_SLOW,
-                format!(
-                    "container {} was not checkpointed within {} seconds: the checkpoint \
-                     was stopped, and the container thawed",
-                    self.id,
-                    limit.as_secs()
-                ),
+                why,
                 "give the checkpoint a longer timeout",
             ));
+        }
+        // 128 + a signal: something else killed the helper (the kernel, short of memory), and
+        // the container may be frozen still.
+        if result.is_err() && helper.wait().is_ok_and(|code| code > 128) {
+            dump::clean_after_helper(&self.id, &request.location);
         }
         result.map(drop)
     }
@@ -1019,6 +1106,8 @@ impl ContainerHandle {
         }
         #[cfg(target_os = "linux")]
         crate::swarm::peer::detach(&dirs, &self.id, None)?;
+        // A save that still writes the archive of the ended container.
+        let _saved = crate::checkpoint::wait_for_save(&dirs, &self.id)?;
         if state::remove_container_files(&dirs, &self.id).is_ok() {
             return Ok(());
         }

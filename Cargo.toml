@@ -1,6 +1,6 @@
 [package]
 name = "podbag"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "A container engine with no daemon, in one static binary, that stores images file by file"
 license = "Apache-2.0"
@@ -28,7 +28,7 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:auto-launch", "dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:carapace_spec_clap", "dep:ratatui", "dep:ratatui-image", "dep:image", "dep:shlex", "dep:sys-locale", "dep:rmcp", "dep:unicode-width", "dashboard"]
+cli = ["dep:auto-launch", "dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:carapace_spec_clap", "dep:ratatui", "dep:ratatui-image", "dep:image", "dep:shlex", "dep:yaml_serde", "dep:thiserror", "dep:sys-locale", "dep:rmcp", "dep:unicode-width", "dashboard"]
 dashboard = ["dep:tiny_http", "dep:open", "dep:unicode-normalization"]
 # macOS: the binary carries the VM's guest files from target/vm (or PODBAG_GUEST_DIR),
 # built first with `dev/vm.sh run dev/macos/build-guest.sh`.
@@ -68,6 +68,10 @@ csv = "1"
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 auto-launch = { version = "0.6", optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+thiserror = { version = "2", optional = true }
+yaml_serde = { version = "0.10", optional = true }
+
 [target.'cfg(unix)'.dependencies]
 shlex = { version = "2", optional = true }
 libc = "0.2"
@@ -84,6 +88,9 @@ hickory-proto = "0.26.3"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "process"] }
 rustix = { version = "1", features = ["fs", "mount", "net", "pipe", "process", "system", "thread"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { version = "1", features = ["time"] }
 
 # The macOS front end: Virtualization.framework for the Linux VM.
 [target.'cfg(target_os = "macos")'.dependencies]

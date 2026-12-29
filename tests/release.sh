@@ -29,12 +29,12 @@ put() { # ARTIFACT FILE
 for arch in x86_64 aarch64; do
   put "podbag-$arch-linux" podbag
   put "podbag-$arch-linux-glibc" podbag
-  put "podbag-$arch-macos" "podbag-$arch-macos"
-  put "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.zip"
-  put "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.dmg"
   put "podbag-$arch-windows" podbag.exe
-  put "podbag-vm-guest-$arch" Image
 done
+put podbag-aarch64-macos podbag-aarch64-macos
+put podbag-desktop-aarch64-macos podbag-desktop-aarch64-macos.zip
+put podbag-desktop-aarch64-macos podbag-desktop-aarch64-macos.dmg
+put podbag-vm-guest-aarch64 Image
 put podbag-desktop-x86_64-windows "Podbag Desktop_9.8.7_x64_en-US.msi"
 put podbag-desktop-aarch64-windows "Podbag Desktop_9.8.7_arm64_en-US.msi"
 put podbag-desktop-x86_64-windows-screenshot podbag-desktop-x86_64.png
@@ -43,6 +43,8 @@ put podbag-desktop-amd64 podbag-desktop_9.8.7-1_amd64.deb
 put podbag-desktop-amd64 podbag-desktop-9.8.7-1.x86_64.rpm
 put podbag-desktop-arm64 podbag-desktop_9.8.7-1_arm64.deb
 put podbag-desktop-arm64 podbag-desktop-9.8.7-1.aarch64.rpm
+put podbag-desktop-arch-arm64 podbag-desktop-9.8.7-1-aarch64.pkg.tar.zst
+put podbag-desktop-arch-amd64 podbag-desktop-9.8.7-1-x86_64.pkg.tar.zst
 
 sh "$repo/dev/ci/release-files.sh" "$artifacts" 9.8.7 "$work/out" > "$work/log"
 ls "$work/out" > "$work/names"
@@ -54,23 +56,23 @@ podbag-aarch64-linux-glibc
 podbag-aarch64-linux-musl
 podbag-aarch64-macos
 podbag-aarch64-windows.exe
+podbag-desktop-9.8.7-1-aarch64.pkg.tar.zst
+podbag-desktop-9.8.7-1-x86_64.pkg.tar.zst
 podbag-desktop-9.8.7-1.aarch64.rpm
 podbag-desktop-9.8.7-1.x86_64.rpm
 podbag-desktop-aarch64-macos.dmg
 podbag-desktop-aarch64-macos.zip
 podbag-desktop-aarch64-windows.msi
-podbag-desktop-x86_64-macos.dmg
-podbag-desktop-x86_64-macos.zip
 podbag-desktop-x86_64-windows.msi
 podbag-desktop_9.8.7-1_amd64.deb
 podbag-desktop_9.8.7-1_arm64.deb
 podbag-x86_64-linux
 podbag-x86_64-linux-glibc
 podbag-x86_64-linux-musl
-podbag-x86_64-macos
 podbag-x86_64-windows.exe
 EOF
 diff "$work/want" "$work/names"
+echo "PASS  Publish only Apple Silicon CLI, DMG and ZIP files for macOS"
 grep -Fx 'podbag-desktop-aarch64-windows/Podbag Desktop_9.8.7_arm64_en-US.msi' \
   "$work/out/podbag-desktop-aarch64-windows.msi" > /dev/null
 for arch in x86_64 aarch64; do
@@ -79,7 +81,7 @@ for arch in x86_64 aarch64; do
 done
 echo 'PASS  Publish both Linux C libraries and retain the existing musl filenames'
 
-[ "$(wc -l < "$work/out/SHA256SUMS")" -eq 21 ]
+[ "$(wc -l < "$work/out/SHA256SUMS")" -eq 20 ]
 if command -v sha256sum > /dev/null 2>&1; then
   (cd "$work/out" && sha256sum -c --quiet SHA256SUMS)
 else
@@ -93,6 +95,12 @@ echo 'PASS  Refuse to mix files into a folder that is not empty'
 expect_failure "podbag-desktop_9.9.9-*_amd64.deb, found 0" \
   sh "$repo/dev/ci/release-files.sh" "$artifacts" 9.9.9 "$work/out2"
 echo 'PASS  Refuse Linux packages of another version'
+
+mv "$artifacts/podbag-desktop-arch-arm64" "$work/arch"
+expect_failure "podbag-desktop-9.8.7-*-aarch64.pkg.tar.zst, found 0" \
+  sh "$repo/dev/ci/release-files.sh" "$artifacts" 9.8.7 "$work/out-no-arch"
+mv "$work/arch" "$artifacts/podbag-desktop-arch-arm64"
+echo 'PASS  Require the Arch Linux ARM package'
 
 mv "$artifacts/podbag-aarch64-android" "$work/android"
 expect_failure "artifact podbag-aarch64-android: want one file like podbag, found 0" \

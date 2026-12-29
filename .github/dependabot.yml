@@ -19,3 +19,12 @@ updates:
     groups:
       workflow-dependencies:
         patterns: ["*"]
+
+  - package-ecosystem: "gomod"
+    directory: "/swarmkit"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    groups:
+      gomod-dependencies:
+        patterns: ["*"]

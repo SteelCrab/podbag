@@ -909,7 +909,10 @@ mod tests {
             m.on(&PullEvent::LayerDone {
                 index: 1,
                 digest: LAYER.to_string(),
-                bytes: 10
+                bytes: 10,
+                partial_bytes: None,
+                file_bytes: 30,
+                stored_bytes: 20,
             }),
             vec![json!({"status": "Pull complete", "progressDetail": {}, "id": "0123456789ab"})]
         );

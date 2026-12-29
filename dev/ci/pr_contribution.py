@@ -11,12 +11,18 @@ import subprocess
 BRANCH = re.compile(r"[a-z][a-z0-9-]*/([1-9][0-9]*)-[^/]+")
 SECTIONS = ("Summary", "Verification")
 IGNORED_BLOCKS = ("blockquote", "pre")
+# GitHub gives these associations once an author has a commit on the default branch.
+RETURNING_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
+# The one-open-PR limit leaves out authors who opened a pull request before it started.
+LIMIT_START = "2026-12-17T04:40:00Z"
 
 QUERY = """
 query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      author { __typename }
+      number
+      author { __typename login }
+      authorAssociation
       isDraft
       headRefName
       baseRefName
@@ -123,17 +129,49 @@ def assess(pr, repository):
     return check(pr, repository), None
 
 
-def contribution_report(repository, problems, reason=None):
-    lines = ["## Contribution guidelines", ""]
-    if reason:
-        lines += ["**Skipped**", "", reason]
-    elif problems:
-        lines += ["**Failed**", "", *[f"- {problem}" for problem in problems]]
-    else:
-        lines += ["**Passed**", "", "All contribution requirements are met."]
+def earlier_open_pr(pr, repository):
+    """Return the oldest open pull request a new first-time author opened before this one."""
+    author = pr["author"] or {}
+    if author.get("__typename") != "User" or pr["authorAssociation"] in RETURNING_AUTHORS:
+        return None
+    pages = github_api(f"repos/{repository}/pulls?state=open&per_page=100", "--paginate", "--slurp")
+    earlier = [
+        other["number"] for page in pages for other in page
+        if (other.get("user") or {}).get("login") == author["login"]
+        and other["number"] < pr["number"]
+    ]
+    if not earlier or opened_before_limit(repository, author["login"]):
+        return None
+    return min(earlier)
+
+
+def opened_before_limit(repository, login):
+    query = f"repo:{repository} is:pr author:{login} created:<{LIMIT_START}"
+    found = github_api("--method", "GET", "search/issues", "-f", f"q={query}", "-f", "per_page=1")
+    return found["total_count"] > 0
+
+
+def report(repository, verdict, lines):
     link = f"https://github.com/{repository}/blob/main/CONTRIBUTING.md#pull-requests"
+    lines = ["## Contribution guidelines", "", f"**{verdict}**", "", *lines]
     lines += ["", f"[Podbag contribution guide]({link})"]
     return "\n".join(lines) + "\n"
+
+
+def contribution_report(repository, problems, reason=None):
+    if reason:
+        return report(repository, "Skipped", [reason])
+    if problems:
+        return report(repository, "Failed", [f"- {problem}" for problem in problems])
+    return report(repository, "Passed", ["All contribution requirements are met."])
+
+
+def one_pr_report(repository, earlier):
+    return report(repository, "Closed", [
+        f"First-time contributors can have one open pull request at a time. #{earlier} is still open.",
+        "",
+        f"You can open this pull request again after #{earlier} is merged or closed.",
+    ])
 
 
 def github_api(*args):
