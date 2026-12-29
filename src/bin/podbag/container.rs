@@ -2,7 +2,7 @@
 
 use crate::args::{ExecArgs, parse_env, parse_signal};
 use crate::image::report;
-use podbag::client::time::human_duration;
+pub(crate) use podbag::client::time::human_duration;
 use podbag::{
     ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, Status, Stream,
 };
