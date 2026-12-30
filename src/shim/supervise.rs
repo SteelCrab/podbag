@@ -933,6 +933,13 @@ pub(crate) fn finish(
     listener: UnixListener,
     waiters: &[UnixStream],
 ) {
+    // Docker reports a stopped container with a health check as unhealthy. Written before
+    // the state says "exited", so nobody reads an exited container that is still healthy.
+    if spec.health.is_some()
+        && let Err(e) = crate::health::stopped(dirs, &spec.id)
+    {
+        eprintln!("podbag: {e}");
+    }
     st.status = Status::Exited;
     st.pid_start = None;
     st.network_inode = None;

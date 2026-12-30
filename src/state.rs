@@ -687,10 +687,19 @@ fn settle(dirs: &Dirs, id: &str, seen: State) -> Result<State> {
         state.paused = false;
         state.exit_code = None;
         state.finished = Some(now());
+        let spec = read_config(dirs, id);
+        // The shim did not mark its health as ended either (see `shim::finish`): a
+        // stopped container with a health check is unhealthy, also after a reboot.
+        if let Ok(spec) = &spec
+            && spec.health.is_some()
+            && let Err(e) = crate::health::stopped(dirs, id)
+        {
+            eprintln!("podbag: {e}");
+        }
         write_state(dirs, id, &state)?;
         // The shim did not give back the container's address (or, rootless, its place
         // in the network session); do it now.
-        if let Ok(spec) = read_config(dirs, id) {
+        if let Ok(spec) = spec {
             let networks = spec.bridge_networks();
             if !networks.is_empty() {
                 let _ = crate::network::release_container(dirs, id, &[]);
@@ -963,6 +972,51 @@ mod tests {
                 read_state(&dirs, &spec.id).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn reconcile_makes_a_dead_shims_health_unhealthy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let running = |id: &str| {
+            let mut st = read_state(&dirs, id).unwrap();
+            st.status = Status::Running;
+            st.pid = Some(10);
+            st.shim_pid = Some(11);
+            st.started = Some(2);
+            write_state(&dirs, id, &st).unwrap();
+        };
+        let record = |id: &str| dirs.container_dir(id).join("health.json");
+
+        // With a health check: its last status was healthy.
+        let mut checked = spec_named('a', "web");
+        checked.health = Some(crate::health::HealthConfig {
+            test: vec!["CMD".into(), "true".into()],
+            interval_ms: 1000,
+            timeout_ms: 1000,
+            retries: 3,
+            start_period_ms: 0,
+            start_interval_ms: 5000,
+        });
+        create(&dirs, &checked).unwrap();
+        running(&checked.id);
+        let healthy = crate::health::Health {
+            status: crate::health::Status::Healthy,
+            ..Default::default()
+        };
+        std::fs::write(record(&checked.id), serde_json::to_vec(&healthy).unwrap()).unwrap();
+
+        let fixed = reconcile(&dirs, &checked.id).unwrap();
+        assert_eq!(fixed.status, Status::Exited);
+        let health = crate::health::read(&dirs, &checked.id).unwrap();
+        assert_eq!(health.status, crate::health::Status::Unhealthy);
+
+        // Without one: no record appears.
+        let plain = spec_named('b', "db");
+        create(&dirs, &plain).unwrap();
+        running(&plain.id);
+        assert_eq!(reconcile(&dirs, &plain.id).unwrap().status, Status::Exited);
+        assert!(!record(&plain.id).exists());
     }
 
     #[test]

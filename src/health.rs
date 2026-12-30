@@ -322,6 +322,15 @@ fn write(dirs: &Dirs, id: &str, health: &Health) -> Result<()> {
         })
 }
 
+/// The container has ended: its health becomes unhealthy, as Docker sets it when it
+/// closes the health monitor of a stopped container. The streak and the log stay. A start
+/// resets it to starting again ([`reset`]).
+pub fn stopped(dirs: &Dirs, id: &str) -> Result<()> {
+    let mut health = read(dirs, id).unwrap_or_default();
+    health.status = Status::Unhealthy;
+    write(dirs, id, &health)
+}
+
 /// A start begins a new health: the old record goes.
 pub fn reset(dirs: &Dirs, id: &str) {
     let _ = std::fs::remove_file(dirs.container_dir(id).join(RECORD));
@@ -630,6 +639,52 @@ mod tests {
             exit_code: code,
             output: format!("{code}"),
         }
+    }
+
+    fn dirs_in(tmp: &std::path::Path) -> Dirs {
+        Dirs {
+            data: tmp.join("data"),
+            runtime: tmp.join("run"),
+            config: tmp.join("cfg"),
+        }
+    }
+
+    #[test]
+    fn a_stopped_container_is_unhealthy_until_it_starts_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let id = "ab".repeat(32);
+        std::fs::create_dir_all(dirs.container_dir(&id)).unwrap();
+
+        // Healthy while it runs.
+        let healthy = after(None, probe(0), &config(3), false);
+        write(&dirs, &id, &healthy).unwrap();
+        stopped(&dirs, &id).unwrap();
+        let ended = read(&dirs, &id).unwrap();
+        assert_eq!(ended.status, Status::Unhealthy);
+        // The streak and the log of the last run are kept.
+        assert_eq!(ended.failing_streak, healthy.failing_streak);
+        assert_eq!(ended.log, healthy.log);
+
+        // The next start begins again at starting.
+        reset(&dirs, &id);
+        assert_eq!(
+            read(&dirs, &id).unwrap_or_default().status,
+            Status::Starting
+        );
+    }
+
+    #[test]
+    fn a_container_that_stops_before_its_first_check_is_unhealthy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let id = "cd".repeat(32);
+        std::fs::create_dir_all(dirs.container_dir(&id)).unwrap();
+
+        stopped(&dirs, &id).unwrap();
+        let ended = read(&dirs, &id).unwrap();
+        assert_eq!(ended.status, Status::Unhealthy);
+        assert!(ended.log.is_empty());
     }
 
     #[test]

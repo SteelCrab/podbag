@@ -1284,6 +1284,49 @@ fn a_healthy_container_says_so() {
 }
 
 #[test]
+fn a_stopped_or_killed_container_is_unhealthy() {
+    let sb = Sandbox::new();
+    let c = start(
+        &sb,
+        &["--health-cmd", "true", "--health-interval", "1s"],
+        &["sleep", "300"],
+    );
+    wait_until(15, "healthy", || {
+        (health(&inspect(&sb, &c)) == "healthy").then_some(())
+    });
+
+    // As in Docker, a container with a health check that stops is unhealthy.
+    ok(&podbag(&sb, &["stop", "-t", "1", &c]));
+    let info = wait_for_status(&sb, &c, "exited");
+    assert_eq!(health(&info), "unhealthy", "{info}");
+
+    // The next start begins again at starting.
+    ok(&podbag(&sb, &["start", &c]));
+    wait_for_status(&sb, &c, "running");
+    assert_eq!(health(&inspect(&sb, &c)), "starting");
+    wait_until(15, "healthy again", || {
+        (health(&inspect(&sb, &c)) == "healthy").then_some(())
+    });
+
+    // A kill ends it the same way.
+    ok(&podbag(&sb, &["kill", &c]));
+    let info = wait_for_status(&sb, &c, "exited");
+    assert_eq!(health(&info), "unhealthy", "{info}");
+    ok(&podbag(&sb, &["rm", "-f", &c]));
+}
+
+#[test]
+fn a_stopped_container_without_a_health_check_has_no_health() {
+    let sb = Sandbox::new();
+    let c = start(&sb, &[], &["sleep", "300"]);
+    wait_for_status(&sb, &c, "running");
+    ok(&podbag(&sb, &["stop", "-t", "1", &c]));
+    let info = wait_for_status(&sb, &c, "exited");
+    assert!(info["health"].is_null(), "{info}");
+    ok(&podbag(&sb, &["rm", "-f", &c]));
+}
+
+#[test]
 fn an_unhealthy_container_says_so_after_its_retries() {
     let sb = Sandbox::new();
     let c = start(
