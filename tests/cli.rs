@@ -152,6 +152,20 @@ fn info_help_lists_the_json_option() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("--json"));
 }
 
+#[test]
+fn inspect_help_mentions_containers_and_images() -> std::io::Result<()> {
+    let out = Command::new(BIN).args(["inspect", "--help"]).output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("Show a container or image"), "{help}");
+    assert!(help.contains("<CONTAINER_OR_IMAGE>"), "{help}");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn info_reports_local_state_without_an_api_service() {

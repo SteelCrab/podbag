@@ -174,8 +174,11 @@ pub enum Cmd {
         #[arg(short, long)]
         quiet: bool,
     },
-    /// Show a container's details as JSON
-    Inspect { container: String },
+    /// Show a container or image as JSON
+    Inspect {
+        #[arg(value_name = "CONTAINER_OR_IMAGE")]
+        target: String,
+    },
     /// Show a container's output
     Logs {
         /// Keep printing new output until the container ends

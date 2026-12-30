@@ -1052,7 +1052,7 @@ fn dispatch(cmd: Cmd) -> i32 {
         | Cmd::Secret(_)
         | Cmd::Config(_) => unsupported(),
         Cmd::Ps { all, quiet } => container::ps(all, quiet),
-        Cmd::Inspect { container: c } => container::inspect(&c),
+        Cmd::Inspect { target } => container::inspect(&target),
         Cmd::Logs {
             follow,
             tail,
