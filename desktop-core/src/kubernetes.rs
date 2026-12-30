@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 pub use podbag::dashboard::kubernetes::{Resource, Snapshot, route_url, unreachable};
 pub use podbag::dashboard::local_kubernetes::{
-    LocalAction, LocalCluster, Provider, Runtime, change as local_change, podbag_runtime_possible,
-    status as local_status,
+    ClusterState, LocalAction, LocalCluster, Provider, Runtime, change as local_change,
+    podbag_runtime_possible, status as local_status,
 };
 
 /// The contexts of the kubeconfig.

@@ -132,17 +132,22 @@ impl Screen<'_> {
         Ok(self.select(title, rows, false)?[0])
     }
     pub fn select(&mut self, title: &str, rows: &[String], multi: bool) -> Result<Vec<usize>> {
-        self.select_rows(title, multi, false, |q| {
-            Ok(rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| {
-                    let text = row.to_lowercase();
-                    q.split_whitespace().all(|word| text.contains(word))
-                })
-                .map(|(i, row)| (i, row.clone()))
-                .collect())
-        })
+        self.select_rows(
+            || title.to_owned(),
+            multi,
+            false,
+            |q| {
+                Ok(rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        let text = row.to_lowercase();
+                        q.split_whitespace().all(|word| text.contains(word))
+                    })
+                    .map(|(i, row)| (i, row.clone()))
+                    .collect())
+            },
+        )
     }
 
     /// A searchable picker whose rows may change while it is open.
@@ -151,12 +156,21 @@ impl Screen<'_> {
         title: &str,
         rows: impl FnMut(&str) -> Result<Vec<(usize, String)>>,
     ) -> Result<usize> {
+        Ok(self.select_rows(|| title.to_owned(), false, true, rows)?[0])
+    }
+
+    /// A searchable picker whose title and rows may change while it is open.
+    pub fn pick_live_title(
+        &mut self,
+        title: impl FnMut() -> String,
+        rows: impl FnMut(&str) -> Result<Vec<(usize, String)>>,
+    ) -> Result<usize> {
         Ok(self.select_rows(title, false, true, rows)?[0])
     }
 
     fn select_rows(
         &mut self,
-        title: &str,
+        mut title: impl FnMut() -> String,
         multi: bool,
         live: bool,
         mut rows: impl FnMut(&str) -> Result<Vec<(usize, String)>>,
@@ -171,6 +185,7 @@ impl Screen<'_> {
         let mut back = Rect::default();
         let theme = self.look.palette();
         loop {
+            let current_title = title();
             let visible = rows(&query.to_lowercase())?;
             cursor = cursor.min(visible.len().saturating_sub(1));
             state.select((!visible.is_empty()).then_some(cursor));
@@ -193,7 +208,7 @@ impl Screen<'_> {
                 let panel = dialog_area(f, theme);
                 let [body, foot] =
                     Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(panel);
-                let heading = Paragraph::new(title)
+                let heading = Paragraph::new(current_title.as_str())
                     .wrap(Wrap { trim: false })
                     .style(theme.title());
                 let height = heading
@@ -208,7 +223,7 @@ impl Screen<'_> {
                     f.render_widget(heading, top);
                     (theme.panel(), list)
                 } else {
-                    (theme.dialog(title), body)
+                    (theme.dialog(&current_title), body)
                 };
                 list_area = block.inner(body);
                 if items.is_empty() {

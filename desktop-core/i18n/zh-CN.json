@@ -77,6 +77,8 @@
   "kube.localReset": "重置集群",
   "kube.localProvisioned": "集群已创建",
   "kube.localIncomplete": "设置尚未完成",
+  "kube.localStopped": "集群已停止",
+  "kube.localMissing": "未找到集群",
   "kube.localCreating": "正在创建集群…",
   "kube.localResetting": "正在重置集群…",
   "kube.localRemoving": "正在删除集群…",

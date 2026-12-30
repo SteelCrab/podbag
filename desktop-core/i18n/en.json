@@ -77,6 +77,8 @@
   "kube.localReset": "Reset cluster",
   "kube.localProvisioned": "Cluster created",
   "kube.localIncomplete": "Setup incomplete",
+  "kube.localStopped": "Cluster stopped",
+  "kube.localMissing": "Cluster missing",
   "kube.localCreating": "Creating cluster…",
   "kube.localResetting": "Resetting cluster…",
   "kube.localRemoving": "Removing cluster…",

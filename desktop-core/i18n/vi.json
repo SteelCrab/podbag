@@ -77,6 +77,8 @@
   "kube.localReset": "Đặt lại cụm",
   "kube.localProvisioned": "Đã tạo cụm",
   "kube.localIncomplete": "Thiết lập chưa hoàn tất",
+  "kube.localStopped": "Cụm đã dừng",
+  "kube.localMissing": "Không tìm thấy cụm",
   "kube.localCreating": "Đang tạo cụm…",
   "kube.localResetting": "Đang đặt lại cụm…",
   "kube.localRemoving": "Đang xóa cụm…",
