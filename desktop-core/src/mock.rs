@@ -2707,6 +2707,16 @@ mod tests {
         let acr = b.registries(&[("acr".into(), "contoso.azurecr.io".into())]);
         let acr = acr.iter().find(|r| r.id == "acr").unwrap();
         assert_eq!(acr.hint.as_deref(), Some("az acr login --name contoso"));
+        let ecr_host = "123456789012.dkr-ecr.us-west-1.on.aws";
+        let ecr = b.registries(&[("ecr".into(), ecr_host.into())]);
+        let ecr = ecr.iter().find(|r| r.id == "ecr").expect("ECR entry");
+        assert_eq!(ecr.host, ecr_host);
+        assert_eq!(
+            ecr.hint.as_deref(),
+            Some(
+                "aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin 123456789012.dkr-ecr.us-west-1.on.aws"
+            )
+        );
         let counts = b.kube_counts(None, false).unwrap();
         assert_eq!(counts.values().sum::<usize>(), 4);
         assert_eq!(b.kube_counts(None, true).unwrap()["pods"], 2);

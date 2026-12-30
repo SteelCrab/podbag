@@ -147,3 +147,23 @@ pub fn run(args: Args) -> Result {
         Cmd::Registry { cmd } => registry(cmd),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ecr_dual_stack_login_command_uses_host_region() -> Result {
+        let host = "123456789012.dkr-ecr.us-west-1.on.aws";
+        let saved = json!({ "ecr": host });
+        let loc = place("ecr", None, &saved)?;
+        assert_eq!(loc.host(), host);
+        assert_eq!(
+            loc.login_hint().as_deref(),
+            Some(
+                "aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin 123456789012.dkr-ecr.us-west-1.on.aws"
+            )
+        );
+        Ok(())
+    }
+}
