@@ -804,31 +804,37 @@ mod tests {
     }
 
     #[test]
-    fn seccomp_without_a_filter_for_the_cpu_is_refused() {
+    fn seccomp_without_a_filter_for_the_cpu_is_refused() -> Result<()> {
         let spec = pod_spec();
-        let keep = kept_capabilities(&spec).unwrap();
+        let keep = kept_capabilities(&spec)?;
         // RuntimeDefault and a Localhost profile alike: no filter, no container.
-        let refused = seccomp(&spec, keep, None).unwrap_err();
-        assert_eq!(refused.kind, ErrorKind::Unsupported);
-        assert_eq!(refused.why, "podbag has no filter for this CPU type");
+        match seccomp(&spec, keep, None) {
+            Err(refused) => {
+                assert_eq!(refused.kind, ErrorKind::Unsupported);
+                assert_eq!(refused.why, "podbag has no filter for this CPU type");
+            }
+            Ok(profile) => {
+                panic!("RuntimeDefault profile unexpectedly succeeded: {profile:?}")
+            }
+        }
         let mut localhost = spec.clone();
-        localhost.security.seccomp_profile = Some(
-            crate::seccomp::profile::parse(
-                r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            seccomp(&localhost, keep, None).unwrap_err().kind,
-            ErrorKind::Unsupported
-        );
+        localhost.security.seccomp_profile = Some(crate::seccomp::profile::parse(
+            r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#,
+        )?);
+        match seccomp(&localhost, keep, None) {
+            Err(refused) => assert_eq!(refused.kind, ErrorKind::Unsupported),
+            Ok(profile) => {
+                panic!("Localhost profile unexpectedly succeeded: {profile:?}")
+            }
+        }
         // Unconfined and privileged containers still get no profile.
         let mut unconfined = spec.clone();
         unconfined.security.seccomp = false;
-        assert!(seccomp(&unconfined, keep, None).unwrap().is_none());
+        assert!(seccomp(&unconfined, keep, None)?.is_none());
         let mut privileged = spec;
         privileged.security.privileged = true;
-        assert!(seccomp(&privileged, keep, None).unwrap().is_none());
+        assert!(seccomp(&privileged, keep, None)?.is_none());
+        Ok(())
     }
 
     #[test]
