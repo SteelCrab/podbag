@@ -63,6 +63,36 @@ fn shell_completions_follow_the_public_cli_without_an_engine() {
     assert!(out.stdout.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn images_reports_output_failures_but_allows_closed_pipes() -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+
+    let tmp = tempfile::tempdir()?;
+    let images = || {
+        let mut command = Command::new(BIN);
+        command
+            .arg("images")
+            .env("PODBAG_DATA_DIR", tmp.path().join("data"))
+            .env("PODBAG_RUNTIME_DIR", tmp.path().join("run"))
+            .env("PODBAG_CONFIG_DIR", tmp.path().join("config"));
+        command
+    };
+
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let out = images().stdout(full).output()?;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{error}");
+    assert!(error.contains("cannot write the table"), "{error}");
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let out = images().stdout(writer).output()?;
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+    Ok(())
+}
+
 #[test]
 fn version_prints_package_version() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
@@ -75,17 +105,17 @@ fn version_prints_package_version() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn help_lists_compose_and_its_dependency() {
-    let out = Command::new(BIN).arg("--help").output().unwrap();
+fn help_lists_both_compose_providers() -> std::io::Result<()> {
+    let out = Command::new(BIN).arg("--help").output()?;
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Run Docker Compose against Podbag"));
 
-    let out = Command::new(BIN)
-        .args(["help", "compose"])
-        .output()
-        .unwrap();
+    let out = Command::new(BIN).args(["help", "compose"]).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Docker CLI with the Compose plugin"));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("PODBAG_COMPOSE_PROVIDER=native"), "{help}");
+    assert!(help.contains("Docker Compose plugin"), "{help}");
+    Ok(())
 }
 
 #[test]

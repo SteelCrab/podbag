@@ -1,0 +1,18 @@
+# cargo-deny configuration, used by .github/workflows/security.yml.
+#
+# Only the advisories check is enabled in CI for now
+# (`cargo deny check advisories`); the other sections keep their
+# defaults until the project decides to enforce them.
+
+[advisories]
+# Fail on yanked crates: a yank usually means the release was pulled
+# for a reason, and Cargo.lock should move off it.
+yanked = "deny"
+ignore = [
+    # RUSTSEC-2024-0429: glib < 0.20 unsoundness in VariantStrIter.
+    # Pulled in transitively by the Tauri/GTK stack; the fixed glib
+    # needs a newer gtk-rs than Tauri currently pins, so this cannot
+    # be resolved from this repo yet. Revisit when Tauri bumps gtk-rs,
+    # and remove this entry as soon as the lockfile leaves glib < 0.20.
+    { id = "RUSTSEC-2024-0429", reason = "glib < 0.20 via Tauri/GTK; fixed glib needs a gtk-rs newer than Tauri pins" },
+]

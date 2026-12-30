@@ -110,7 +110,7 @@ pub fn externals(
                 ErrorKind::Unsupported,
                 format!("cannot checkpoint a mount at {}", m.mount_point),
                 "its file system is mounted nowhere on the host",
-                "see `podbag cri` limits in docs/usage.md",
+                "run the container without this mount",
             ));
         };
         let rest = m.root[from.root.len()..].trim_start_matches('/');
@@ -127,7 +127,7 @@ pub fn externals(
                 ErrorKind::Unsupported,
                 format!("two mounts at {}", m.mount_point),
                 "CRIU names external mounts by their path in the container",
-                "see `podbag cri` limits in docs/usage.md",
+                "run the container with one mount at this path",
             ));
         }
         found.push((m.mount_point.clone(), source));

@@ -17,7 +17,9 @@ use crate::{Error, ErrorKind, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::ops::Range;
 use std::time::Duration;
+use ureq::ResponseExt;
 
 /// Manifests and configs are small; refuse anything larger.
 const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
@@ -58,6 +60,10 @@ pub struct Registry {
     offline: bool,
     /// A refresh token a token server gave.
     refresh_token: Option<String>,
+    /// Where the registry redirected the last range request: the blob's digest and its
+    /// address in the registry's storage. The next ranges of the blob come from there:
+    /// asking the registry each time took 10 times as long (Docker Hub).
+    blob_address: Option<(String, http::Uri)>,
 }
 
 impl Default for Registry {
@@ -111,6 +117,7 @@ impl Registry {
             basic: HashSet::new(),
             offline: false,
             refresh_token: None,
+            blob_address: None,
         }
     }
 
@@ -279,6 +286,55 @@ impl Registry {
         Ok(Box::new(response.into_body().into_reader()))
     }
 
+    /// Open the bytes `range` (not empty) of a blob as a stream. An error when the registry
+    /// sends anything else: one that ignores ranges sends the whole blob.
+    pub fn open_blob_range(
+        &mut self,
+        r: &Reference,
+        d: &Descriptor,
+        range: &Range<u64>,
+    ) -> Result<Box<dyn Read + Send>> {
+        let asked = format!("{}-{}", range.start, range.end.saturating_sub(1));
+        let wanted = format!("bytes={asked}");
+        let is_asked = |response: &Response| {
+            let sent = header(response, "content-range").unwrap_or_default();
+            let sent = sent
+                .strip_prefix("bytes ")
+                .and_then(|s| s.split('/').next());
+            response.status().as_u16() == 206 && sent == Some(asked.as_str())
+        };
+        if let Some((digest, address)) = &self.blob_address
+            && *digest == d.digest
+            // No login: the address is signed, and the storage is another server.
+            && let Ok(response) = self.agent.get(address).header("Range", &wanted).call()
+            && is_asked(&response)
+        {
+            return Ok(Box::new(response.into_body().into_reader()));
+        }
+        // No address yet, or one that ran out.
+        self.blob_address = None;
+        let target = url(r, "blobs", &d.digest);
+        let response = self.get(r, &target, Some(("Range", &wanted)))?;
+        let status = response.status().as_u16();
+        check_status(r, status, "blobs", &d.digest)?;
+        if !is_asked(&response) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("cannot pull {}", r.name()),
+                format!(
+                    "the registry answered HTTP {status} when asked for the bytes {asked} of {}",
+                    d.digest
+                ),
+                "turn partial_pull off",
+            ));
+        }
+        let address = response.get_uri();
+        if *address != target.as_str() {
+            self.blob_address = Some((d.digest.clone(), address.clone()));
+        }
+        Ok(Box::new(response.into_body().into_reader()))
+    }
+
     /// GET a manifest or config. Returns its content type and body.
     fn document(
         &mut self,
@@ -287,20 +343,21 @@ impl Registry {
         reference: &str,
         accept: Option<&str>,
     ) -> Result<(Option<String>, Vec<u8>)> {
-        let response = self.get(r, &url(r, kind, reference), accept)?;
+        let response = self.get(r, &url(r, kind, reference), accept.map(|a| ("Accept", a)))?;
         check_status(r, response.status().as_u16(), kind, reference)?;
         let content_type = header(&response, "content-type");
         let body = read_small(response).map_err(|e| unreachable_registry(r.api_host(), e))?;
         Ok((content_type, body))
     }
 
-    fn get(&mut self, r: &Reference, url: &str, accept: Option<&str>) -> Result<Response> {
+    /// GET `url`, with one more header (name and value) if given.
+    fn get(&mut self, r: &Reference, url: &str, extra: Option<(&str, &str)>) -> Result<Response> {
         let agent = self.agent.clone();
         let scopes = [pull_scope(&r.repository)];
         self.send(&r.registry, &scopes, &r.name(), &mut |auth| {
             let mut req = agent.get(url);
-            if let Some(a) = accept {
-                req = req.header("Accept", a);
+            if let Some((name, value)) = extra {
+                req = req.header(name, value);
             }
             if let Some(a) = auth {
                 req = req.header("Authorization", a);

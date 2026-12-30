@@ -168,10 +168,14 @@ pub fn find_login(logins: &[(String, AuthConfig)], registry: &str) -> Option<Aut
 /// (`localhost:5000`, `ghcr.io`). Takes `https://…/v1/`, plain hosts and Hub's aliases.
 pub fn registry_of(server: &str) -> String {
     let s = server.trim();
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(s);
+    let lower = s.to_ascii_lowercase();
+    let s = if lower.starts_with("https://") {
+        &s[8..]
+    } else if lower.starts_with("http://") {
+        &s[7..]
+    } else {
+        s
+    };
     let host = s.split('/').next().unwrap_or("");
     match host {
         ""
@@ -686,6 +690,14 @@ mod tests {
             assert_eq!(key_of(hub), DOCKER_HUB_KEY);
         }
         assert_eq!(registry_of("https://ghcr.io"), "ghcr.io");
+        assert_eq!(
+            registry_of("HTTPS://Registry.Example.com:5000"),
+            "registry.example.com:5000"
+        );
+        assert_eq!(
+            registry_of("Http://Registry.Example.com:5000/v2/"),
+            "registry.example.com:5000"
+        );
         assert_eq!(registry_of("http://localhost:5000/v2/"), "localhost:5000");
         assert_eq!(key_of("localhost:5000"), "localhost:5000");
     }

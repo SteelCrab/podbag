@@ -107,6 +107,38 @@ fn blob_stream_matches_its_digest() {
     assert_eq!(sha256(&bytes), d.digest);
 }
 
+/// The registry redirects a range request to its storage. The next ranges are asked for
+/// there, without the login, until the address runs out.
+#[test]
+fn ranges_of_a_blob_come_from_where_the_registry_sent_the_first() {
+    let reg = FakeRegistry::start_with(Auth::token("u", "pw"));
+    reg.push("t", "v1", &small_image(&"layer ".repeat(100)));
+    reg.redirect_blobs(3);
+    let r = reference(&reg, "t:v1");
+    let mut client = Registry::with_auth(login("u", "pw"));
+    let layer = client.resolve(&r).unwrap().layers[0].clone();
+    let blob = reg.blob(&layer.digest).unwrap();
+    reg.clear_requests();
+    for first in 0..5u64 {
+        let range = first * 10..first * 10 + 7;
+        let mut got = Vec::new();
+        client
+            .open_blob_range(&r, &layer, &range)
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, blob[range.start as usize..range.end as usize]);
+    }
+    let requests = reg.requests();
+    let to = |path: &str| requests.iter().filter(|r| r.contains(path)).count();
+    // Three ranges from the first address, a refusal, and two from the second.
+    assert_eq!(
+        (to("/v2/t/blobs/"), to("/storage/")),
+        (2, 6),
+        "{requests:?}"
+    );
+}
+
 #[test]
 fn single_platform_image_for_another_arch_is_rejected() {
     let reg = FakeRegistry::start(false);

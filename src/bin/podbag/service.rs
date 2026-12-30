@@ -37,6 +37,7 @@ pub fn cli_activity(cmd: &crate::args::Cmd) -> Option<std::fs::File> {
             | Cmd::Exec(_)
             | Cmd::Stats { .. }
             | Cmd::Top { .. }
+            | Cmd::Checkpoint(_)
             | Cmd::Pause { .. }
             | Cmd::Unpause { .. }
             | Cmd::Rename { .. }

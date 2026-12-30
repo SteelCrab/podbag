@@ -55,7 +55,7 @@
 从[最新版本](https://github.com/SteelCrab/podbag/releases/latest)下载适合当前系统的安装包。
 
 - **Linux（x86_64、arm64）。** Debian 和 Ubuntu 使用 `.deb`，Fedora 使用 `.rpm`。安装包内含引擎。
-- **macOS（Apple 芯片、Intel）。** 打开 `podbag-desktop-aarch64-macos.dmg`（Apple 芯片）或 `podbag-desktop-x86_64-macos.dmg`（Intel）。将 `podbag` 拖到“应用程序”文件夹，然后从那里打开。首次打开时需要允许一次：[在 macOS 上首次打开](#在-macos-上首次打开)。
+- **macOS（Apple 芯片）。** 打开 `podbag-desktop-aarch64-macos.dmg`。将 `podbag` 拖到“应用程序”文件夹，然后从那里打开。首次打开时需要允许一次：[在 macOS 上首次打开](#在-macos-上首次打开)。
 - **Windows（x86_64、ARM64，实验性支持）。** 运行与 CPU 架构匹配的 `.msi`。如果发行版没有提供 MSI，可从成功的 [CI 运行记录](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain)下载。运行容器前请启用 WSL 2。
 
 应用内含 CLI。如果终端中没有 `podbag`，应用会提示安装 `podbag` 命令。该命令使用应用自带的 CLI，因此会随应用一起更新。
@@ -74,7 +74,7 @@ curl -fsSL https://podbag.dev/install.sh | PODBAG_DESKTOP=1 sh   # Podbag Deskto
 curl -fsSL https://podbag.dev/install.sh | sh                    # 仅 CLI
 ```
 
-### Linux（x86_64、arm64）和 macOS（Apple 芯片、Intel）的 CLI
+### Linux（x86_64、arm64）和 macOS（Apple 芯片）的 CLI
 
 ```sh
 curl -fsSL https://podbag.dev/install.sh | sh
@@ -99,6 +99,7 @@ Linux CLI 静态链接了 musl。x86-64 用户请下载 `podbag-x86_64-linux`，
 
 ### 其他安装方式
 
+- **macOS（Apple 芯片）和 Linux 上的 Homebrew。** 运行 `brew install steelcrab/tap/podbag` 可安装 CLI，运行 `brew upgrade podbag` 可更新。在 Mac 上，运行 `brew install --cask steelcrab/tap/podbag-desktop` 可安装 Podbag Desktop。
 - **Linux 上的 Cargo 安装。** 运行 `cargo install --locked podbag` 可安装已发布的 CLI。
 - **从源码构建。** 使用 Rust 构建 CLI 和 Podbag Desktop。 [构建指南](docs/build.md)
 
@@ -188,7 +189,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 | | podbag | Docker | OrbStack | Colima | Kiri |
 |---|---|---|---|---|---|
-| 运行平台 | Linux、macOS、Windows¹ | Linux；macOS 和 Windows 用 Docker Desktop | macOS | macOS、Linux | Linux、macOS、Windows |
+| 运行平台 | Linux、macOS（Apple 芯片）、Windows¹ | Linux；macOS 和 Windows 用 Docker Desktop | macOS | macOS、Linux | Linux、macOS、Windows |
 | 后台运行的进程 | 最后一个容器结束后无（Mac：2 MiB 的待机进程） | `dockerd`、`containerd`，每个容器一个 shim | 带 Docker Engine 的 Linux 虚拟机 | 带 Docker 或 containerd 的 Lima 虚拟机 | 一个守护进程；在 macOS 和 Windows 上还有一个小虚拟机 |
 | 镜像存储 | 文件，每个只存一份 | 层 | 层 | 层 | 层，首次使用时解压 |
 | Mac：`docker run` 启动，中位数² | 14.4 ms | 97.4 ms | 90.4 ms | 73.6 ms | 11.8 ms |

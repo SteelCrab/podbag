@@ -279,10 +279,14 @@ pub fn registry_host(reference: &str) -> String {
 /// plain host; Docker Hub's names are all `docker.io`.
 fn normalize(server: &str) -> String {
     let s = server.trim();
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(s);
+    let lower = s.to_ascii_lowercase();
+    let s = if lower.starts_with("https://") {
+        &s[8..]
+    } else if lower.starts_with("http://") {
+        &s[7..]
+    } else {
+        s
+    };
     let host = s.split('/').next().unwrap_or("").to_ascii_lowercase();
     match host.as_str() {
         "index.docker.io" | "registry-1.docker.io" | "registry.hub.docker.com" => {
@@ -650,6 +654,16 @@ mod tests {
         assert_eq!(registry_host("index.docker.io/library/nginx"), "docker.io");
         assert_eq!(registry_host("localhost:5000/a"), "localhost:5000");
         assert_eq!(Location::of("ghcr.io/me/app"), Location::GitHub);
+        assert_eq!(
+            Location::Custom(String::new())
+                .with_host("HTTPS://Registry.Example.com:5000")
+                .host(),
+            "registry.example.com:5000"
+        );
+        assert_eq!(
+            Location::of("HTTPS://Registry.Example.com:5000"),
+            Location::Custom("registry.example.com:5000".into())
+        );
         assert_eq!(Location::of("alpine"), Location::DockerHub);
         assert_eq!(
             Location::of("1.dkr.ecr.ap-south-1.amazonaws.com/app"),

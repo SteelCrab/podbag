@@ -40,6 +40,13 @@ const MAX_LINKS: usize = 40;
 /// Space an unpacking archive leaves free on the store's disk.
 pub(crate) const DISK_RESERVE: u64 = 512 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum ArchiveNames {
+    AllowLegacyDockerTags,
+    #[cfg(target_os = "linux")]
+    Strict,
+}
+
 /// One image of the archive, as its index or manifest names it.
 #[derive(Debug)]
 struct Found {
@@ -49,6 +56,7 @@ struct Found {
     config: String,
     config_digest: Option<String>,
     layers: Vec<Blob>,
+    /// Validated, canonical reference names.
     names: Vec<String>,
 }
 
@@ -70,9 +78,12 @@ impl Store {
         limit: u64,
         in_use: &dyn Fn() -> HashMap<String, String>,
     ) -> Result<LoadReport> {
-        let (report, maintenance) = self.load_archive(limit, in_use, |scratch| {
-            Files::unpack(input, scratch, limit)
-        })?;
+        let (report, maintenance) = self.load_archive(
+            limit,
+            in_use,
+            ArchiveNames::AllowLegacyDockerTags,
+            |scratch| Files::unpack(input, scratch, limit),
+        )?;
         maintenance?;
         Ok(report)
     }
@@ -86,7 +97,9 @@ impl Store {
         limit: u64,
         in_use: &dyn Fn() -> HashMap<String, String>,
     ) -> Result<Option<Error>> {
-        let (_, maintenance) = self.load_archive(limit, in_use, |_| Files::index(file, limit))?;
+        let (_, maintenance) = self.load_archive(limit, in_use, ArchiveNames::Strict, |_| {
+            Files::index(file, limit)
+        })?;
         Ok(maintenance.err())
     }
 
@@ -94,6 +107,7 @@ impl Store {
         &self,
         limit: u64,
         in_use: &dyn Fn() -> HashMap<String, String>,
+        archive_names: ArchiveNames,
         read: impl FnOnce(&Path) -> Result<Files>,
     ) -> Result<(LoadReport, Result<()>)> {
         let scratch = self.scratch_dir(&format!("load.{}", std::process::id()));
@@ -104,7 +118,7 @@ impl Store {
             let _ = remove_tree(&scratch);
             std::fs::create_dir_all(&scratch).map_err(|e| io_error(&scratch, e))?;
             let stored = read(&scratch).and_then(|files| {
-                let images = find_images(&files)?;
+                let images = find_images(&files, archive_names)?;
                 self.store_loaded(&files, &images)
             });
             let _ = remove_tree(&scratch);
@@ -350,9 +364,8 @@ impl Store {
                 )?;
             }
             for name in &image.names {
-                let full = Reference::parse(name)?.name();
-                names.push((full.clone(), digest.clone()));
-                report.names.push(full);
+                names.push((name.clone(), digest.clone()));
+                report.names.push(name.clone());
             }
             if image.names.is_empty() {
                 report.untagged.push(digest.clone());
@@ -387,7 +400,7 @@ impl Store {
 
 /// The images an archive holds: from its OCI index, then from `manifest.json` (whose names
 /// join the image with the same config).
-fn find_images(files: &Files) -> Result<Vec<Found>> {
+fn find_images(files: &Files, archive_names: ArchiveNames) -> Result<Vec<Found>> {
     let mut found = Vec::new();
     if files.find("index.json").is_ok() {
         found = from_index(files)?;
@@ -396,7 +409,19 @@ fn find_images(files: &Files) -> Result<Vec<Found>> {
         let entries: Vec<DockerEntry> = json(&files.read_small("manifest.json")?, "manifest.json")?;
         for e in entries {
             let config_digest = digest_in_name(&e.config);
-            let names = e.repo_tags.unwrap_or_default();
+            let names = e
+                .repo_tags
+                .unwrap_or_default()
+                .iter()
+                .map(|name| {
+                    let reference = match archive_names {
+                        ArchiveNames::AllowLegacyDockerTags => Reference::parse_archive_tag(name),
+                        #[cfg(target_os = "linux")]
+                        ArchiveNames::Strict => Reference::parse(name),
+                    }?;
+                    Ok(reference.name())
+                })
+                .collect::<Result<Vec<_>>>()?;
             if let Some(same) = found
                 .iter_mut()
                 .find(|f| config_digest.is_some() && f.config_digest == config_digest)
@@ -465,12 +490,16 @@ fn from_index(files: &Files) -> Result<Vec<Found>> {
     let (arch, variant) = manifest::host_platform();
     let mut found = Vec::new();
     for entry in index.manifests {
-        let names = names_of(&entry.annotations);
+        let names = names_of(&entry.annotations)
+            .iter()
+            .map(|name| Reference::parse(name).map(|reference| reference.name()))
+            .collect::<Result<Vec<_>>>()?;
         let mut desc = Descriptor {
             media_type: entry.media_type,
             digest: entry.digest,
             size: entry.size,
             platform: entry.platform,
+            annotations: None,
         };
         let mut fetched = read_manifest(files, &desc)?;
         if let Fetched::Index(list) = &fetched {
@@ -870,6 +899,29 @@ mod tests {
             }
         }
         b.into_inner().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_expose_range_matches_individual_ports()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let store = open(&tmp);
+        let tar = tar_of(&[("file", b"data")]);
+        let import = |name: &str, change: &str| -> Result<Vec<String>> {
+            let options = ImportOptions {
+                name: Some(name.to_string()),
+                changes: vec![change.to_string()],
+                ..ImportOptions::default()
+            };
+            store.import(&mut &tar[..], options, u64::MAX, &none)?;
+            Ok(store.find(name)?.1.config.exposed_ports)
+        };
+        let range = import("range:latest", "EXPOSE 8000-8002/UDP 08001/udp")?;
+        let explicit = import("explicit:latest", "EXPOSE 8000/udp 8001/udp 8002/udp")?;
+        assert_eq!(range, explicit);
+        assert_eq!(range, ["8000/udp", "8001/udp", "8002/udp"]);
+        Ok(())
     }
 
     /// A transfer that sent a whole tar and then failed must not name an image: the

@@ -65,13 +65,7 @@ pub struct RunSpec {
 pub const RESTART_POLICIES: [&str; 4] = ["no", "on-failure", "always", "unless-stopped"];
 
 fn is_host_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.starts_with('/')
-        || s.starts_with("\\\\")
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
+    s.starts_with('/') || s.starts_with("\\\\") || crate::wsl::is_drive_path(s)
 }
 
 /// A name as Docker allows it: a letter or digit, then letters, digits, `_`, `.` or `-`.
@@ -128,7 +122,7 @@ impl RunSpec {
         }
         for v in &self.volumes {
             let (source, target) = (v.source.trim(), v.target.trim());
-            if !is_host_path(source) && !plain_name(source, 1) {
+            if !is_host_path(source) && !plain_name(source, 2) {
                 return Err(format!(
                     "{source:?} is not a volume name or a full host path"
                 ));
@@ -203,25 +197,40 @@ impl Client {
             status: 400,
             message,
         })?;
+        self.run_config(spec.name.trim(), &spec.config())
+    }
+
+    /// Start a Docker API config and free the name if startup fails.
+    pub fn run_config(&self, name: &str, config: &Value) -> Result<String> {
+        let id = self.create_container(name, config)?;
+        match self.container_action(&id, "start") {
+            Ok(()) => Ok(id),
+            Err(mut error) => {
+                if let Err(cleanup) = self.remove(Kind::Containers, &id, true) {
+                    error
+                        .message
+                        .push_str(&format!(", cannot remove {id}: {cleanup}"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Create a container from a Docker API config without starting it.
+    pub fn create_container(&self, name: &str, config: &Value) -> Result<String> {
         let mut path = String::from("/containers/create");
-        let name = spec.name.trim();
         if !name.is_empty() {
             path.push_str(&format!("?name={}", encode(name)));
         }
-        let created = self.call("POST", &path, Some(&spec.config()))?;
-        let id = created["Id"]
+        let created = self.call("POST", &path, Some(config))?;
+        created["Id"]
             .as_str()
             .filter(|id| !id.is_empty())
+            .map(str::to_owned)
             .ok_or_else(|| ApiError {
                 status: 0,
                 message: "the engine gave no container id".into(),
-            })?
-            .to_string();
-        if let Err(e) = self.container_action(&id, "start") {
-            let _ = self.remove(Kind::Containers, &id, true);
-            return Err(e);
-        }
-        Ok(id)
+            })
     }
 }
 
@@ -345,6 +354,28 @@ mod tests {
         s.restart = "sometimes".into();
         s.auto_remove = false;
         assert!(s.check().unwrap_err().contains("sometimes"));
+    }
+
+    #[test]
+    fn named_volume_requires_two_characters_but_bind_paths_do_not() {
+        for (source, valid, kind) in [
+            ("x", false, "volume"),
+            ("1", false, "volume"),
+            ("xy", true, "volume"),
+            ("/x", true, "bind"),
+            (r"C:\x", true, "bind"),
+        ] {
+            let mut s = spec("nginx");
+            s.volumes = vec![VolumeMount {
+                source: source.into(),
+                target: "/data".into(),
+                read_only: false,
+            }];
+            assert_eq!(s.check().is_ok(), valid, "{source}");
+            if valid {
+                assert_eq!(s.config()["HostConfig"]["Mounts"][0]["Type"], kind);
+            }
+        }
     }
 
     #[test]
