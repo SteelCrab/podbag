@@ -365,7 +365,7 @@ impl RunForm {
             if source.is_empty() && target.is_empty() {
                 continue;
             }
-            if !is_host_path(source) && !plain_name(source) {
+            if !is_host_path(source) && (source.len() < 2 || !plain_name(source)) {
                 return Err(bad(row.source.id, "run.error.volumeSource"));
             }
             if !target.starts_with('/') || target == "/" {

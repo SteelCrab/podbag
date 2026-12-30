@@ -280,8 +280,8 @@ pub(crate) fn short_image(image: &str) -> String {
         .to_string()
 }
 
-fn command(c: &ContainerInfo) -> String {
-    let full = c.command.join(" ");
+fn command(args: &[String]) -> String {
+    let full = args.join(" ").replace('\r', "\\r").replace('\n', "\\n");
     let short: String = full.chars().take(20).collect();
     if full.chars().count() > 20 {
         format!("\"{short}…\"")
@@ -317,7 +317,7 @@ fn row(c: &ContainerInfo, now: u64) -> [String; 7] {
     [
         c.id[..12].to_string(),
         short_image(&c.image),
-        command(c),
+        command(&c.command),
         format!(
             "{} ago",
             human_duration(now.saturating_sub(c.state.created))
@@ -364,6 +364,27 @@ mod tests {
     use super::*;
     use podbag::state::State;
 
+    #[test]
+    fn command_preview_keeps_multiline_arguments_on_one_row() {
+        let args = vec!["echo".to_string(), "one\ntwo".to_string()];
+        assert_eq!(command(&args), r#""echo one\ntwo""#);
+        assert_eq!(args[1], "one\ntwo");
+
+        let args = vec!["echo".to_string(), "one\r\ntwo".to_string()];
+        assert_eq!(command(&args), r#""echo one\r\ntwo""#);
+        assert_eq!(args[1], "one\r\ntwo");
+
+        let args = vec!["echo".to_string(), "one two".to_string()];
+        assert_eq!(command(&args), r#""echo one two""#);
+    }
+
+    #[test]
+    fn command_preview_shortens_after_escaping_line_breaks() {
+        let args = vec!["echo".to_string(), "1234567890\nabcdef".to_string()];
+        assert_eq!(command(&args), r#""echo 1234567890\nabc…""#);
+        assert_eq!(args[1], "1234567890\nabcdef");
+    }
+
     fn state(status: Status, created: u64, started: Option<u64>) -> State {
         State {
             status,
@@ -400,7 +421,9 @@ mod tests {
     fn ps_row_uses_shared_duration_at_90_minutes() {
         // 90 minutes: the shared formatter reports "2 hours".
         let now = 10_000_000;
-        let c = info(state(Status::Created, now - 90 * 60, None));
+        let mut c = info(state(Status::Created, now - 90 * 60, None));
+        c.command = vec!["echo".into(), "a\nb".into()];
+        assert_eq!(row(&c, now)[2], r#""echo a\nb""#);
         assert_eq!(row(&c, now)[3], "2 hours ago");
         assert_eq!(row(&c, now)[4], "Created");
     }
