@@ -79,7 +79,8 @@ enum Action {
     Ps {
         #[arg(short, long)]
         all: bool,
-        /// Print fields such as {{.Service}} and {{.State}}
+        /// Print one JSON object per container with `json`, or fields such as
+        /// {{.Service}} and {{.State}}
         #[arg(long)]
         format: Option<String>,
     },

@@ -209,44 +209,110 @@ volumes: {cache: {}, data: {}}
     Ok(())
 }
 
-#[test]
-fn ps_json_writes_container_details() -> Result<()> {
-    let id = "a".repeat(64);
-    let container_id = id.clone();
-
+/// Runs `compose ps --format json` against a fake engine that answers the
+/// inspect request of the `web` service with `container`.
+fn ps_json(container: serde_json::Value, all: bool) -> Result<Vec<serde_json::Value>> {
     let engine = FakeEngine::start(move |method, path| match (method, path) {
-        ("GET", "/containers/test-web-1/json") => json(
-            200,
-            json!({
-                "Id": container_id,
-                "Name": "/test-web-1",
-                "State": {"Running": true, "Status": "running"},
-                "Config": {
-                    "Image": "alpine",
-                    "Labels": {
-                        "io.podbag.compose.project": "test",
-                        "io.podbag.compose.service": "web"
-                    }
-                }
-            }),
-        ),
+        ("GET", "/containers/test-web-1/json") => json(200, container.clone()),
         _ => json(400, json!({"message": "unexpected request"})),
     });
-
     let mut output = Vec::new();
-    project()?.ps(&engine.client, false, Some("json"), &mut output)?;
+    project()?.ps(&engine.client, all, Some("json"), &mut output)?;
+    let rows = serde_json::Deserializer::from_slice(&output)
+        .into_iter::<serde_json::Value>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
 
-    let row: serde_json::Value = serde_json::from_slice(&output)?;
-    assert_eq!(
-        row,
+fn web_container(state: serde_json::Value, ports: serde_json::Value) -> serde_json::Value {
+    json!({
+        "Id": "a".repeat(64),
+        "Name": "/test-web-1",
+        "State": state,
+        "Config": {
+            "Image": "alpine",
+            "Labels": {
+                "io.podbag.compose.project": "test",
+                "io.podbag.compose.service": "web"
+            }
+        },
+        "NetworkSettings": {"Ports": ports}
+    })
+}
+
+#[test]
+fn ps_json_writes_container_details() -> Result<()> {
+    let container = web_container(
         json!({
-            "ID": id,
+            "Running": true,
+            "Status": "running",
+            "ExitCode": 0,
+            "Health": {"Status": "healthy", "FailingStreak": 0, "Log": []}
+        }),
+        json!({
+            "80/tcp": [
+                {"HostIp": "0.0.0.0", "HostPort": "8080"},
+                {"HostIp": "::", "HostPort": "8080"}
+            ],
+            "53/udp": [{"HostIp": "127.0.0.1", "HostPort": "5353"}],
+            "9000/tcp": null
+        }),
+    );
+
+    let rows = ps_json(container, false)?;
+    assert_eq!(
+        rows,
+        [json!({
+            "ID": "a".repeat(64),
             "Name": "test-web-1",
             "Service": "web",
             "Image": "alpine",
-            "State": "running"
-        })
+            "State": "running",
+            "Health": "healthy",
+            "ExitCode": 0,
+            "Publishers": [
+                {"URL": "127.0.0.1", "TargetPort": 53, "PublishedPort": 5353, "Protocol": "udp"},
+                {"URL": "0.0.0.0", "TargetPort": 80, "PublishedPort": 8080, "Protocol": "tcp"},
+                {"URL": "::", "TargetPort": 80, "PublishedPort": 8080, "Protocol": "tcp"}
+            ]
+        })]
     );
 
+    Ok(())
+}
+
+#[test]
+fn ps_json_reports_a_stopped_container_without_a_health_check() -> Result<()> {
+    let container = web_container(
+        json!({"Running": false, "Status": "exited", "ExitCode": 3}),
+        json!({}),
+    );
+
+    let rows = ps_json(container.clone(), true)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["State"], "exited");
+    assert_eq!(rows[0]["Health"], "");
+    assert_eq!(rows[0]["ExitCode"], 3);
+    assert_eq!(rows[0]["Publishers"], json!([]));
+
+    // Without --all, a stopped container isn't listed.
+    assert!(ps_json(container, false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ps_json_lists_a_running_container_without_a_health_check() -> Result<()> {
+    let container = web_container(
+        json!({"Running": true, "Status": "running", "ExitCode": 0, "Health": null}),
+        json!({"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}),
+    );
+
+    let rows = ps_json(container, false)?;
+    assert_eq!(rows[0]["Health"], "");
+    assert_eq!(rows[0]["ExitCode"], 0);
+    assert_eq!(
+        rows[0]["Publishers"],
+        json!([{"URL": "0.0.0.0", "TargetPort": 8080, "PublishedPort": 8080, "Protocol": "tcp"}])
+    );
     Ok(())
 }

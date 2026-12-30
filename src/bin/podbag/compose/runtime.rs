@@ -184,6 +184,9 @@ impl Project {
                         "Service": &service.key,
                         "Image": image,
                         "State": status,
+                        "Health": current["State"]["Health"]["Status"].as_str().unwrap_or(""),
+                        "ExitCode": current["State"]["ExitCode"].as_i64().unwrap_or(0),
+                        "Publishers": publishers(&current["NetworkSettings"]["Ports"]),
                     });
 
                     writeln!(out, "{row}")?;
@@ -389,4 +392,41 @@ impl Service {
             }
         }
     }
+}
+
+/// The published ports of a container, in the shape of the `Publishers` field
+/// of `docker compose ps --format json`, from the `NetworkSettings.Ports` of its
+/// inspect response. A port that is exposed but not published has no binding,
+/// so it isn't listed.
+fn publishers(ports: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (key, bindings) in ports.as_object().into_iter().flatten() {
+        let (target, protocol) = key.split_once('/').unwrap_or((key, "tcp"));
+        let Ok(target) = target.parse::<u16>() else {
+            continue;
+        };
+        for binding in bindings.as_array().into_iter().flatten() {
+            let published = binding["HostPort"]
+                .as_str()
+                .and_then(|port| port.parse::<u16>().ok())
+                .unwrap_or(0);
+            out.push((
+                target,
+                protocol.to_owned(),
+                binding["HostIp"].as_str().unwrap_or("").to_owned(),
+                published,
+            ));
+        }
+    }
+    out.sort();
+    out.into_iter()
+        .map(|(target, protocol, url, published)| {
+            json!({
+                "URL": url,
+                "TargetPort": target,
+                "PublishedPort": published,
+                "Protocol": protocol,
+            })
+        })
+        .collect()
 }
