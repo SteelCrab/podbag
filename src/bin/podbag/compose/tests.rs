@@ -247,6 +247,128 @@ fn ps_json_writes_container_details() -> Result<()> {
             "State": "running"
         })
     );
+    Ok(())
+}
 
+/// Load `source` as the project's only Compose file.
+fn load_source(source: &str) -> Result<Project> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("compose.yml");
+    std::fs::write(&file, source)?;
+    Project::load(vec![file], &[], None, super::Selection::default())
+}
+
+#[test]
+fn extension_fields_are_ignored_and_their_anchors_still_apply() -> Result<()> {
+    let project = load_source(
+        r#"
+name: test
+x-anything: hello
+x-environment: &environment
+  SHARED: "1"
+services:
+  web:
+    image: alpine
+    x-note: ignored
+    environment: *environment
+    depends_on:
+      db: {condition: service_started, x-note: ignored}
+  db:
+    image: alpine
+    environment: {x-kept: "2"}
+    healthcheck: {test: [CMD, "true"], x-note: ignored}
+networks:
+  ci: {x-note: ignored}
+volumes:
+  data: {x-note: ignored}
+"#,
+    )?;
+    let keys: Vec<_> = project.services.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(keys, ["db", "web"]);
+    let web = &project.services[1];
+    assert_eq!(web.config["Env"], json!(["SHARED=1"]));
+    // A variable is named by the user, so an x- name is not an extension.
+    let db = &project.services[0];
+    assert_eq!(db.config["Env"], json!(["x-kept=2"]));
+    assert_eq!(db.config["Healthcheck"]["Test"], json!(["CMD", "true"]));
+    assert!(project.networks.contains("ci"), "{:?}", project.networks);
+    assert_eq!(project.volumes, ["data".to_owned()].into());
+    // `compose config` prints the file as it was, extensions included.
+    assert_eq!(project.source["x-anything"], "hello");
+    Ok(())
+}
+
+#[test]
+fn extension_payloads_merge_without_the_rules_for_service_fields() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("compose.yml");
+    std::fs::write(
+        &base,
+        r#"
+name: test
+x-shared: {volumes: [cache], ports: [{target: 80}]}
+services:
+  x-web:
+    image: alpine
+    command: [sleep, "1"]
+    volumes: ["one:/data"]
+    healthcheck: {test: [CMD, "false"]}
+    x-note: {volumes: [cache]}
+volumes: {one: {}, two: {}}
+"#,
+    )?;
+    let extra = dir.path().join("compose.override.yml");
+    std::fs::write(
+        &extra,
+        r#"
+x-shared: {volumes: [cache, logs], ports: [{target: 81}]}
+services:
+  x-web:
+    command: [sleep, "2"]
+    volumes: ["two:/data"]
+    healthcheck: {test: [CMD, "true"]}
+    x-note: {volumes: [logs]}
+"#,
+    )?;
+    let project = Project::load(vec![base, extra], &[], None, super::Selection::default())?;
+    let shared = serde_json::to_value(&project.source["x-shared"])?;
+    assert_eq!(
+        shared,
+        json!({"volumes": ["cache", "logs"], "ports": [{"target": 80}, {"target": 81}]})
+    );
+    // A service may be named x-…: its own fields keep their rules.
+    let service = serde_json::to_value(&project.source["services"]["x-web"])?;
+    assert_eq!(service["volumes"], json!(["two:/data"]));
+    assert_eq!(service["command"], json!(["sleep", "2"]));
+    assert_eq!(service["healthcheck"]["test"], json!(["CMD", "true"]));
+    assert_eq!(service["x-note"]["volumes"], json!(["cache", "logs"]));
+    Ok(())
+}
+
+#[test]
+fn unknown_fields_other_than_extensions_are_still_rejected() -> Result<()> {
+    for (source, field) in [
+        (
+            "anything: hello\nservices: {web: {image: alpine}}\n",
+            "anything",
+        ),
+        (
+            "services: {web: {image: alpine, imagee: alpine}}\n",
+            "imagee",
+        ),
+        (
+            "services: {web: {image: alpine, healthcheck: {test: [CMD, \"true\"], retry: 1}}}\n",
+            "retry",
+        ),
+    ] {
+        let error = match load_source(source) {
+            Ok(_) => return Err(format!("accepted `{field}`").into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains(&format!("unknown field `{field}`")),
+            "{error}"
+        );
+    }
     Ok(())
 }
