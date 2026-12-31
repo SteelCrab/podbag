@@ -3392,6 +3392,30 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_name_is_not_found_as_a_nested_library_repository() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|e| io_error(Path::new("tempdir"), e))?;
+        let s = open(&tmp);
+        let rec = s.import_for_test("seed", vec![file_layer(&[("x", b"1")])], 1)?;
+        s.set_ref("index.docker.io/org/team:old", &rec.digest, 0)?;
+        s.set_ref("index.docker.io/alpine:old", &rec.digest, 0)?;
+        assert_eq!(
+            s.find("docker.io/org/team:old")?.0,
+            "index.docker.io/org/team:old"
+        );
+        assert_eq!(
+            s.find("docker.io/library/org/team:old")
+                .map(|(name, _)| name)
+                .map_err(|e| e.kind),
+            Err(ErrorKind::NotFound)
+        );
+        assert_eq!(
+            s.find("docker.io/library/alpine:old")?.0,
+            "index.docker.io/alpine:old"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn enforce_limit_removes_least_recently_used_first() {
         let tmp = tempfile::tempdir().unwrap();
         let s = open(&tmp);

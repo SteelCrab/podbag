@@ -121,14 +121,17 @@ impl Reference {
     }
 
     /// The names an earlier podbag stored for this Docker Hub image when it was written with
-    /// `index.docker.io/`, before that host meant `docker.io`: with and without `library/`.
+    /// `index.docker.io/`, before that host meant `docker.io`: for an official image with and
+    /// without `library/`. `library/org/team` is no official image, and `org/team` another one.
     /// None for other registries.
     pub fn legacy_names(&self) -> Vec<String> {
         if self.registry != DOCKER_HUB {
             return Vec::new();
         }
         let mut repositories = vec![self.repository.as_str()];
-        if let Some(official) = self.repository.strip_prefix("library/") {
+        if let Some(official) = self.repository.strip_prefix("library/")
+            && !official.contains('/')
+        {
             repositories.push(official);
         }
         repositories
@@ -322,6 +325,11 @@ mod tests {
         assert_eq!(
             Reference::parse("bitnami/redis:7")?.legacy_names(),
             ["index.docker.io/bitnami/redis:7"]
+        );
+        // Not `org/team`, which is another repository.
+        assert_eq!(
+            Reference::parse("library/org/team:old")?.legacy_names(),
+            ["index.docker.io/library/org/team:old"]
         );
         assert!(
             Reference::parse("ghcr.io/owner/app:v1")?
