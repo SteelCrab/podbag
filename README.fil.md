@@ -99,6 +99,7 @@ Patakbuhin ang `wsl --install` sa PowerShell bilang administrator, pagkatapos ay
 
 ### Iba pang paraan ng pag-install
 
+- **Homebrew sa macOS (Apple Silicon) at Linux.** Patakbuhin ang `brew install steelcrab/tap/podbag` para i-install ang CLI, at ang `brew upgrade podbag` para i-update ito. Sa Mac, ini-install ng `brew install --cask steelcrab/tap/podbag-desktop` ang Podbag Desktop.
 - **Cargo sa Linux.** Patakbuhin ang `cargo install --locked podbag` para i-install ang nailabas na bersiyon ng CLI.
 - **Pag-build mula sa source.** Gamitin ang Rust para i-build ang CLI at Podbag Desktop. [Gabay sa pag-build](docs/build.md)
 

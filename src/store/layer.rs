@@ -229,12 +229,17 @@ pub fn read_layer_counted(
 
 /// What an entry's PAX records add.
 struct Pax {
-    /// Only `security.capability` and `user.*`: other namespaces cannot be set inside a
-    /// user namespace.
+    /// Those [`is_kept_xattr`] keeps.
     xattrs: Vec<(String, Vec<u8>)>,
     /// The whole seconds of `mtime` (which may have a fraction, or a sign: a time before
     /// 1970 becomes 0).
     mtime: Option<u64>,
+}
+
+/// Only `security.capability` and `user.*`: other namespaces cannot be set inside a user
+/// namespace.
+pub(super) fn is_kept_xattr(name: &str) -> bool {
+    name == "security.capability" || name.starts_with("user.")
 }
 
 fn read_pax<R: Read>(item: &mut tar::Entry<R>) -> std::io::Result<Pax> {
@@ -253,7 +258,7 @@ fn read_pax<R: Read>(item: &mut tar::Entry<R>) -> std::io::Result<Pax> {
                     .and_then(|v| v.split('.').next()?.parse::<i64>().ok())
                     .map(|secs| secs.max(0) as u64);
             } else if let Some(name) = key.strip_prefix("SCHILY.xattr.")
-                && (name == "security.capability" || name.starts_with("user."))
+                && is_kept_xattr(name)
             {
                 pax.xattrs
                     .push((name.to_string(), ext.value_bytes().to_vec()));

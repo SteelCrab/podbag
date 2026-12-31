@@ -362,7 +362,10 @@ pub fn login(req: &Request) -> Reply {
             "a user name and a password (or an identity token) are required",
         );
     }
-    let registry = crate::image::auth::registry_of(&login.serveraddress);
+    let registry = match crate::image::auth::checked_registry(&login.serveraddress) {
+        Ok(host) => host,
+        Err(e) => return reply_error(&e),
+    };
     let checked = crate::paths::dirs()
         .and_then(|dirs| crate::image::registry::Registry::for_engine(&dirs, Some(login)))
         .and_then(|mut client| client.login(&registry));
@@ -910,6 +913,7 @@ mod tests {
                 index: 1,
                 digest: LAYER.to_string(),
                 bytes: 10,
+                partial_bytes: None,
                 file_bytes: 30,
                 stored_bytes: 20,
             }),

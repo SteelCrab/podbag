@@ -2,6 +2,29 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_podbag");
 
+#[test]
+fn run_and_create_report_a_missing_env_file_before_creating_a_container()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let env_file = dir.path().join("missing settings.env");
+    for command in ["run", "create"] {
+        let out = Command::new(BIN)
+            .args([command, "--env-file"])
+            .arg(&env_file)
+            .args(["--rootfs", "unavailable-rootfs", "/bin/true"])
+            .output()?;
+        assert_eq!(out.status.code(), Some(125));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot read environment file"), "{stderr}");
+        assert!(
+            stderr.contains(env_file.to_str().ok_or("non-UTF-8 test path")?),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wsl_keepalive_waits_for_its_host_connection() {
@@ -85,12 +108,43 @@ fn images_reports_output_failures_but_allows_closed_pipes() -> std::io::Result<(
     assert_eq!(out.status.code(), Some(125), "{error}");
     assert!(error.contains("cannot write the table"), "{error}");
 
+    // With stderr unwritable as well there is nowhere to print the error, but the exit
+    // status still reports it instead of a panic (101).
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let out = images().stdout(full.try_clone()?).stderr(full).output()?;
+    assert_eq!(out.status.code(), Some(125));
+
     let (reader, writer) = std::io::pipe()?;
     drop(reader);
     let out = images().stdout(writer).output()?;
     assert!(out.status.success(), "{:?}", out.stderr);
     assert!(out.stderr.is_empty(), "{:?}", out.stderr);
     Ok(())
+}
+
+#[test]
+fn short_shell_names_generate_the_same_completions_as_the_full_names() {
+    let completions = |shell: &str| {
+        Command::new(BIN)
+            .args(["completions", shell])
+            .output()
+            .unwrap()
+    };
+    for (short, full) in [("nu", "nushell"), ("pwsh", "powershell")] {
+        let short_out = completions(short);
+        assert!(
+            short_out.status.success(),
+            "{short}: {}",
+            String::from_utf8_lossy(&short_out.stderr)
+        );
+        let full_out = completions(full);
+        assert!(
+            full_out.status.success(),
+            "{full}: {}",
+            String::from_utf8_lossy(&full_out.stderr)
+        );
+        assert_eq!(short_out.stdout, full_out.stdout, "{short} != {full}");
+    }
 }
 
 #[test]
@@ -210,6 +264,46 @@ fn prune_requires_force() {
     assert_eq!(out.status.code(), Some(125));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("add -f to confirm"), "{err}");
+}
+
+#[test]
+fn image_history_json_is_advertised_and_unknown_formats_are_refused() -> std::io::Result<()> {
+    let help = Command::new(BIN)
+        .args(["image", "history", "--help"])
+        .output()?;
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--format <FORMAT>"), "{text}");
+    assert!(text.contains("json"), "{text}");
+
+    let out = Command::new(BIN)
+        .args(["image", "history", "--format", "yaml", "nginx"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("possible values: table, json"), "{err}");
+    assert!(out.stdout.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn image_history_json_reports_a_missing_image_without_printing_anything() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let out = Command::new(BIN)
+        .args(["image", "history", "--format", "json", "no-such-image"])
+        .env("PODBAG_DATA_DIR", tmp.path().join("data"))
+        .env("PODBAG_RUNTIME_DIR", tmp.path().join("run"))
+        .env("PODBAG_CONFIG_DIR", tmp.path().join("config"))
+        .output()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.starts_with("podbag: "), "{err}");
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
 }
 
 #[test]

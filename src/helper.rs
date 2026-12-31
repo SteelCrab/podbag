@@ -152,6 +152,11 @@ impl Io {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub systemd_run: PathBuf,
+    /// Pass `--expand-environment=no` (systemd 254 and later): without it,
+    /// systemd-run expands `${VAR}` in its arguments with the host user's
+    /// environment, so an exec or health-check command holding `${FOO}`
+    /// reaches the container already rewritten.
+    pub no_expand_environment: bool,
     /// The slice that holds the scope, such as `podbag.slice`.
     pub slice: String,
     /// The scope's unit name; systemd picks one when `None`.
@@ -160,12 +165,76 @@ pub struct Scope {
     pub delegate: bool,
 }
 
+impl Scope {
+    /// A scope run through `systemd_run`, probing it once for
+    /// `--expand-environment=no` support (see [`Scope::no_expand_environment`]).
+    pub fn new(systemd_run: PathBuf, slice: String, unit: Option<String>, delegate: bool) -> Self {
+        let no_expand_environment = systemd_run_no_expand(&systemd_run);
+        Scope {
+            systemd_run,
+            no_expand_environment,
+            slice,
+            unit,
+            delegate,
+        }
+    }
+}
+
+/// Whether `systemd_run --version` reports systemd 254 or later, the first
+/// release whose systemd-run accepts `--expand-environment=no`. Probed once
+/// per program path; a probe that fails answers `false`, keeping the old
+/// command line.
+fn systemd_run_no_expand(systemd_run: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(&known) = cache.get(systemd_run) {
+            return known;
+        }
+    }
+    let supported = Command::new(systemd_run)
+        .arg("--version")
+        // SYSTEMD_COLORS=256 would prefix the banner with ANSI bytes and
+        // break the version parse; keep the probe monochrome. Probe only:
+        // the launched helper's environment is unchanged.
+        .env("SYSTEMD_COLORS", "off")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
+        .is_some_and(|major| major >= 254);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(systemd_run.to_path_buf(), supported);
+    }
+    supported
+}
+
+/// The major version in `systemd-run --version` output, whose first line
+/// reads like `systemd 259 (259.5-0ubuntu3)`.
+fn systemd_major_version(version_output: &str) -> Option<u32> {
+    let mut words = version_output.split_whitespace();
+    if words.next()? != "systemd" {
+        return None;
+    }
+    let digits: String = words
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
 /// The program and arguments that run `<helper> <args...>` in `scope`.
 pub fn scope_command(scope: &Scope, helper: &Path, args: &[&str]) -> (PathBuf, Vec<String>) {
     let mut argv: Vec<String> = ["--user", "--scope", "--quiet", "--collect"]
         .into_iter()
         .map(String::from)
         .collect();
+    if scope.no_expand_environment {
+        argv.push("--expand-environment=no".to_string());
+    }
     if scope.delegate {
         argv.extend(["-p".to_string(), "Delegate=yes".to_string()]);
     }
@@ -1074,6 +1143,7 @@ mod done_tests {
     fn scope_command_line() {
         let s = Scope {
             systemd_run: "/usr/bin/systemd-run".into(),
+            no_expand_environment: true,
             slice: "podbag.slice".into(),
             unit: Some("podbag-abc".into()),
             delegate: true,
@@ -1087,6 +1157,7 @@ mod done_tests {
                 "--scope",
                 "--quiet",
                 "--collect",
+                "--expand-environment=no",
                 "-p",
                 "Delegate=yes",
                 "--slice=podbag.slice",
@@ -1098,6 +1169,7 @@ mod done_tests {
             ]
         );
         let plain = Scope {
+            no_expand_environment: false,
             unit: None,
             delegate: false,
             ..s
@@ -1116,6 +1188,18 @@ mod done_tests {
                 "__exec"
             ]
         );
+    }
+
+    #[test]
+    fn systemd_version_parsing() {
+        assert_eq!(
+            systemd_major_version("systemd 259 (259.5-0ubuntu3)\n+PAM +AUDIT"),
+            Some(259)
+        );
+        assert_eq!(systemd_major_version("systemd 254 (254.1)"), Some(254));
+        assert_eq!(systemd_major_version("systemd 253 (253.5)"), Some(253));
+        assert_eq!(systemd_major_version(""), None);
+        assert_eq!(systemd_major_version("not systemd at all"), None);
     }
 
     #[test]

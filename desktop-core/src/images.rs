@@ -2,6 +2,7 @@
 //! in there, Docker Hub search, pulls with a login, and copies from one engine to
 //! another. Tested against fake engines.
 
+pub use podbag::client::registries::host_port_error;
 use podbag::client::registries::{config_dir, registry_host};
 use podbag::client::{Client, ImageSummary, Location, logins};
 use serde::Serialize;

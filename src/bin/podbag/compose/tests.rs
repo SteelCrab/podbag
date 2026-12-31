@@ -208,3 +208,45 @@ volumes: {cache: {}, data: {}}
     assert_eq!(project.volumes, ["data".to_owned()].into());
     Ok(())
 }
+
+#[test]
+fn ps_json_writes_container_details() -> Result<()> {
+    let id = "a".repeat(64);
+    let container_id = id.clone();
+
+    let engine = FakeEngine::start(move |method, path| match (method, path) {
+        ("GET", "/containers/test-web-1/json") => json(
+            200,
+            json!({
+                "Id": container_id,
+                "Name": "/test-web-1",
+                "State": {"Running": true, "Status": "running"},
+                "Config": {
+                    "Image": "alpine",
+                    "Labels": {
+                        "io.podbag.compose.project": "test",
+                        "io.podbag.compose.service": "web"
+                    }
+                }
+            }),
+        ),
+        _ => json(400, json!({"message": "unexpected request"})),
+    });
+
+    let mut output = Vec::new();
+    project()?.ps(&engine.client, false, Some("json"), &mut output)?;
+
+    let row: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(
+        row,
+        json!({
+            "ID": id,
+            "Name": "test-web-1",
+            "Service": "web",
+            "Image": "alpine",
+            "State": "running"
+        })
+    );
+
+    Ok(())
+}

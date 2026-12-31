@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "podbag", version, about)]
@@ -97,7 +97,11 @@ pub enum Cmd {
         no_trunc: bool,
     },
     /// List stored images
-    Images,
+    Images {
+        /// Print only the full digest of each image, once per image
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Find programs in an image that cannot run (wrong C library or CPU)
     CheckImage { image: String },
     /// Show information about the podbag engine and its containers and images
@@ -181,6 +185,9 @@ pub enum Cmd {
         /// Keep printing new output until the container ends
         #[arg(short, long)]
         follow: bool,
+        /// Show only the last N saved lines before following new output
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
         container: String,
     },
     /// Remove containers
@@ -266,6 +273,8 @@ pub enum Cmd {
         )]
         ps_args: Vec<String>,
     },
+    /// Save a running container: its processes, its memory and its changed files
+    Checkpoint(CheckpointArgs),
     /// Freeze every process of containers
     Pause {
         #[arg(required = true)]
@@ -405,6 +414,15 @@ pub enum Cmd {
     },
 }
 
+/// How `image history` prints its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HistoryFormat {
+    /// The aligned table the command has always printed
+    Table,
+    /// One JSON array of the rows, with full IDs and commands
+    Json,
+}
+
 #[derive(Subcommand)]
 pub enum ImageCmd {
     /// Import a root filesystem tar from a file, URL, or stdin (-)
@@ -424,6 +442,9 @@ pub enum ImageCmd {
         /// Print full image IDs and commands
         #[arg(long)]
         no_trunc: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = HistoryFormat::Table)]
+        format: HistoryFormat,
         image: String,
     },
 }
@@ -500,6 +521,8 @@ pub enum LabCmd {
     /// Open a shell in a new temporary practice store
     Start {
         module: Option<String>,
+        /// Select the lesson language (for example, ko). Defaults to LANG.
+        /// Lessons without a matching translation use English.
         #[arg(long)]
         lang: Option<String>,
         #[arg(long, hide = true)]
@@ -785,6 +808,50 @@ pub enum DockerCmd {
     Use,
     /// Go back to the context in use before `podbag system docker use`
     Restore,
+}
+
+/// `podbag checkpoint CONTAINER` saves a container; the commands are for the checkpoints that
+/// are there. A container whose name is one of a command comes after `--`.
+#[derive(Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true
+)]
+pub struct CheckpointArgs {
+    #[command(subcommand)]
+    pub cmd: Option<CheckpointCmd>,
+    /// Seconds that the save may take before it is given up
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub timeout: u32,
+    /// The container to save (after `--` when its name is also a command)
+    #[arg(required = true)]
+    pub container: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum CheckpointCmd {
+    /// Check that this system can save containers, and one container if you name it
+    Check { container: Option<String> },
+    /// List the checkpoints of the containers, newest first
+    Ls {
+        /// Show only the names of the containers
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Remove the checkpoints of containers
+    Rm {
+        /// Also when a container is not running: its memory is lost then
+        #[arg(short, long)]
+        force: bool,
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -1125,6 +1192,9 @@ pub struct RunArgs {
     /// Set an environment variable (NAME=VALUE, or NAME to copy it from this shell)
     #[arg(short = 'e', long = "env")]
     pub env: Vec<String>,
+    /// Read UTF-8 KEY=VALUE entries from a file (repeatable, overridden by --env)
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<std::path::PathBuf>,
     /// Working directory inside the container
     #[arg(short = 'w', long = "workdir")]
     pub workdir: Option<String>,
@@ -1184,6 +1254,49 @@ mod tests {
         assert_eq!(parse_signal("9"), Some(9));
         assert_eq!(parse_signal("NOPE"), None);
         assert_eq!(parse_signal("0"), None);
+    }
+
+    #[test]
+    fn checkpoint_takes_a_container_or_a_command() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let args = ["podbag", "checkpoint"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|cli| cli.cmd) {
+                Ok(Cmd::Checkpoint(a)) => Some((a.cmd, a.container, a.timeout)),
+                Ok(_) => panic!("another command"),
+                Err(_) => None,
+            }
+        };
+        let saves = |args: &[&str], name: &str, seconds: u32| {
+            let (cmd, container, timeout) = parse(args).unwrap();
+            assert!(cmd.is_none(), "{args:?}");
+            assert_eq!((container.as_deref(), timeout), (Some(name), seconds));
+        };
+        saves(&["web"], "web", 120);
+        saves(&["--timeout", "5", "web"], "web", 5);
+        // Containers with the name of a command.
+        saves(&["--", "ls"], "ls", 120);
+        saves(&["--timeout", "5", "--", "rm"], "rm", 5);
+        assert!(matches!(
+            parse(&["ls", "-q"]),
+            Some((Some(CheckpointCmd::Ls { quiet: true }), None, _))
+        ));
+        let Some((Some(CheckpointCmd::Rm { force, containers }), None, _)) =
+            parse(&["rm", "-f", "a", "b"])
+        else {
+            panic!("not a removal");
+        };
+        assert!(force);
+        assert_eq!(containers, ["a", "b"]);
+        for wrong in [
+            &[][..],
+            &["rm"],
+            &["web", "db"],
+            &["web", "ls"],
+            &["web", "rm"],
+        ] {
+            assert!(parse(wrong).is_none(), "{wrong:?}");
+        }
     }
 
     #[test]

@@ -99,6 +99,7 @@ Linux CLI 静态链接了 musl。x86-64 用户请下载 `podbag-x86_64-linux`，
 
 ### 其他安装方式
 
+- **macOS（Apple 芯片）和 Linux 上的 Homebrew。** 运行 `brew install steelcrab/tap/podbag` 可安装 CLI，运行 `brew upgrade podbag` 可更新。在 Mac 上，运行 `brew install --cask steelcrab/tap/podbag-desktop` 可安装 Podbag Desktop。
 - **Linux 上的 Cargo 安装。** 运行 `cargo install --locked podbag` 可安装已发布的 CLI。
 - **从源码构建。** 使用 Rust 构建 CLI 和 Podbag Desktop。 [构建指南](docs/build.md)
 

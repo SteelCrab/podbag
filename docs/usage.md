@@ -24,6 +24,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 - [Registries](#registries)
   - [Log in and out](#log-in-and-out)
   - [Pull and push](#pull-and-push)
+  - [Partial pulls](#partial-pulls)
   - [How a push works](#how-a-push-works)
   - [Registry proxies](#registry-proxies)
 - [Builds](#builds)
@@ -54,6 +55,12 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [pause and unpause](#pause-and-unpause)
   - [rename](#rename)
   - [update](#update)
+- [Checkpoints and restore of containers](#checkpoints-and-restore-of-containers)
+  - [Save a container](#save-a-container)
+  - [Check the system](#check-the-system)
+  - [What a checkpoint holds](#what-a-checkpoint-holds)
+  - [What cannot be saved](#what-cannot-be-saved)
+  - [List and remove checkpoints](#list-and-remove-checkpoints)
 - [Networks](#networks)
   - [Options](#options-1)
   - [Names and addresses](#names-and-addresses)
@@ -128,6 +135,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 ```sh
 podbag run alpine echo hello                 # pull the image if needed; the container stays
 podbag run --rm -it alpine sh                # an interactive shell, removed when it ends
+podbag run --env-file app.env -e MODE=test alpine env
 podbag run -d --name web nginx:alpine        # in the background
 podbag run -d --restart on-failure:3 myjob   # start again when it fails
 podbag run -m 512m --cpus 1.5 --pids-limit 200 alpine sh                  # limits
@@ -138,15 +146,19 @@ podbag run -d --name db --network app alpine sleep 1d
 podbag run -d --name api --network app -p 8080:80 nginx:alpine
 podbag exec api ping -c1 db                  # containers find each other by name
 podbag ps -a
-podbag logs -f web
+podbag logs --tail 20 -f web                 # last 20 lines, then new output
 podbag exec -it web sh
 podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes
 podbag pause web && podbag unpause web       # freeze and continue
+sudo podbag checkpoint web                   # save the running container with its memory
+sudo podbag checkpoint check                 # can this system save containers? (exit code 1 if not)
+sudo podbag checkpoint ls                    # the checkpoints and their sizes
 podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
 podbag pull alpine | podbag images | podbag rmi alpine
+podbag images -q                             # only the full digests, one per image
 podbag save -o app.tar myapp:1 && podbag load -i app.tar   # image archives
 podbag login ghcr.io                         # log in to a registry (shared with docker login)
 podbag tag myapp:1 ghcr.io/me/myapp:1 && podbag push ghcr.io/me/myapp:1
@@ -175,6 +187,12 @@ podbag tutorial status                       # the volume and HTTP tutorial
 podbag system docker use                     # point the docker command at podbag
 podbag upgrade                               # update the CLI and installed Desktop
 ```
+
+Both `run` and `create` accept `--env-file FILE` before the image. The caller
+reads UTF-8 `KEY=VALUE` lines, skipping blank lines and lines that start with
+`#`. The value keeps its spaces and any additional `=` characters. When you
+pass more than one file, the last value for each key wins. An explicit
+`--env` value takes precedence over any file value.
 
 ## Coding task sandboxes
 
@@ -509,7 +527,8 @@ podbag system decompress myapp:1      # decompress now: the next container start
 - Images that are not compressed start as fast as with the feature off (alpine: the
   same time within 1 ms).
 - `podbag system df` has a `Compressed` row: the count of compressed files, and
-  `<compressed size> (<size before>)`.
+  `<compressed size> (<size before>)`. Its `Checkpoints` row is for the
+  [checkpoints of containers](#list-and-remove-checkpoints).
 - All sizes (`store_limit`, `system df`, freed bytes of a prune) are bytes on disk, so a
   compressed image counts less.
 - `save`, `push` and `podbag system verify` work on compressed images. They read the
@@ -585,6 +604,30 @@ podbag search --limit 5 nginx
   others use HTTPS.
 - `search` uses Docker Hub's search. `search localhost:5000/name` asks that registry, if it
   has the same search API.
+
+### Partial pulls
+
+- A pull can download only the files that are not stored yet. It is off by default.
+- It works for layers published as zstd:chunked. Podman, Buildah and Skopeo can write them.
+  Most images on Docker Hub are gzip: their layers are always downloaded whole.
+- Turn it on with `partial_pull = true` in `config.toml`. On Linux and macOS,
+  `PODBAG_PARTIAL_PULL=1` turns it on for one command:
+
+```sh
+$ PODBAG_PARTIAL_PULL=1 podbag pull registry.example.com/python:3.13.18
+Pulling registry.example.com/python:3.13.18 (4 layers)
+  layer 1 04441ed33bfd: done (10.1MB of 32.1MB); 79.7MB of its 101MB of files were stored already (78%)
+```
+
+- podbag still downloads a layer whole when that is better: a layer of at most 128 KiB, or
+  one where a partial pull would skip less than a tenth.
+- It also downloads the layer whole when the partial pull fails, for example when the
+  registry does not support range requests. `podbag pull` then shows why, and downloads the
+  other layers of the image whole too.
+- The stored image is the same either way: podbag checks each file it downloads, and the
+  whole layer against the image's config.
+- A partial pull makes more requests (up to 512 for a layer). With a fast connection to a
+  registry that is far away, a full pull can take less time.
 
 ### How a push works
 
@@ -961,6 +1004,128 @@ image still supplies the application and CUDA runtime it needs.
   converts them.
 - Values are checked like Docker checks them.
 - A container without a cgroup can change its restart policy only.
+
+## Checkpoints and restore of containers
+
+### Save a container
+
+```sh
+sudo podbag run -d --name web nginx:alpine
+sudo podbag checkpoint web                   # prints web
+```
+
+- `podbag checkpoint CONTAINER` saves a running container with its processes and their
+  memory. The container keeps running.
+- It needs root and [CRIU](https://criu.org) 4 on Linux (`apt install criu`).
+  `PODBAG_CRIU` names another CRIU program. podbag's VM on macOS has no CRIU.
+- The container is frozen while podbag saves its memory and files. More memory takes
+  longer: 1 GiB took less than one second in a test. Clients of a published port wait,
+  and their connections stay open.
+- Files in tmpfs mounts (`--tmpfs`) are saved too, and take much longer than memory,
+  because CRIU compresses them: 500 MB took about 20 seconds in a test.
+- CRIU packs these files with GNU `tar` and `gzip`. Both must be installed, also for
+  containers without `--tmpfs`: each container has a tmpfs at `/dev`.
+- A paused container is saved, too, and stays paused.
+- `--timeout SECONDS` limits the save (default: 120). Use more for a container with a lot
+  of memory, changed files or tmpfs files.
+- Each container has one checkpoint. A new one replaces it only when the new one is
+  complete. After an error, a timeout or Ctrl+C the container runs on, and the old
+  checkpoint is still there.
+- When CRIU cannot save the container, its log is in the container's folder
+  (`checkpoint.log`). The error says where.
+- Only one save of a container runs at a time. `pause`, `unpause`, `stop`, `restart`,
+  `network connect` and `network disconnect` wait for it. The time that `stop` gives the
+  container to end starts after the save. `kill` and `rm -f` end the container at once, and
+  the save fails; `kill` with a signal other than `KILL` waits.
+
+### Check the system
+
+```sh
+sudo podbag checkpoint check                 # this system
+sudo podbag checkpoint check web             # this system, and the container web
+```
+
+- Lists what a checkpoint needs, one line each, as [`podbag check`](#podbag-check) does:
+  - podbag runs as root, and cgroup v2,
+  - CRIU, version 4 or later,
+  - GNU `tar` and `gzip`, which CRIU runs. BusyBox `tar` does not work,
+  - the kernel: `CONFIG_CHECKPOINT_RESTORE`, and CRIU's own check (`criu check`),
+  - the kernel's lists of open sockets: `CONFIG_UNIX_DIAG`, `CONFIG_INET_TCP_DIAG`,
+    `CONFIG_INET_UDP_DIAG`, `CONFIG_PACKET_DIAG` and `CONFIG_NETLINK_DIAG`. CRIU's own
+    check passes without them.
+- Each problem comes with its fix.
+- The exit code is 1 when a checkpoint cannot work.
+- With a container, it also names the setting that blocks this container, or says that the
+  container is not running. It does not save or stop the container.
+- Without the lists of sockets, only containers with `--network host` can be saved. A missing
+  `CONFIG_NETLINK_DIAG` is only a warning: the container is saved, but a program that listens
+  to network changes (a netlink socket) can miss them after a restore.
+- `memory tracking` is for information: podbag saves all memory each time.
+- A container with the name `check`: `podbag checkpoint -- check`.
+
+### What a checkpoint holds
+
+- The checkpoint is one file, `checkpoint.tar`, in the container's folder:
+  `/var/lib/podbag/containers/<ID>/`. `podbag rm` removes it with the container.
+- It holds:
+  - the processes with their memory and open files,
+  - the files in tmpfs mounts,
+  - the files that the container changed in its image,
+  - the container's addresses on its networks, and its settings.
+- **The memory can hold passwords, tokens and keys.** Only root can read the file
+  (mode 0600). Keep copies of it as safe as those secrets.
+- Volumes and bind mounts are not in it. Back them up separately.
+- It needs about as much disk space as the container uses memory, and twice that during
+  the save.
+- The layout is CRI-O's, as for the [checkpoints of Kubernetes](#checkpoints):
+  `checkpointctl show` reads it.
+
+### What cannot be saved
+
+podbag refuses these containers and says why:
+
+- rootless containers,
+- containers that are not running, or were started with `--rm`,
+- containers with `-i` and no terminal (`-it` works),
+- containers of a folder (`--rootfs`), and containers with an NFS or driver volume,
+- containers with `--gpus`: CRIU cannot save what is in a GPU without a plugin of its vendor.
+
+`podbag checkpoint check CONTAINER` tells you before you save.
+
+CRIU also cannot save some states. The container runs on, and a later try can work:
+
+- A program outside the container is connected to a Unix socket in it. An open
+  `podbag exec` with `tmux attach` does this: detach first.
+- Alpine's `sh` (BusyBox) on a terminal while it runs a program in the foreground, or
+  inside tmux or screen. `bash` and `zsh` work there.
+- The container was paused at the moment when a process in it started a program. Unpause
+  it first.
+
+Other `podbag exec` sessions stop during the save, like the container, and go on after it.
+
+### List and remove checkpoints
+
+```sh
+sudo podbag checkpoint ls                    # newest first; -q prints only the names
+sudo podbag checkpoint rm web                # remove the checkpoint, not the container
+sudo podbag system df                        # the row Checkpoints: how many, and their size
+```
+
+- `podbag checkpoint ls` shows the container, its image, when it was saved, the size, and
+  the versions of CRIU and the kernel that saved it.
+- A size is the space that the checkpoint takes on the disk. The memory in it is not
+  compressed, so a few checkpoints can fill a disk.
+- `podbag checkpoint rm CONTAINER...` removes checkpoints. It refuses when the container is
+  not running: the checkpoint is then the only copy of its memory. `-f` removes it anyway.
+- While a container is saved, `ls` shows its last checkpoint, and `rm` waits for the save
+  and removes the new one.
+- A save that was killed, or that ended with the host, can leave files that are as big as
+  the memory of the container. `ls` and `system df` do not show them. The next save removes
+  them, and so does `podbag checkpoint rm`, also when it refuses to remove a checkpoint.
+- The list comes from a small file beside each checkpoint, `checkpoint.json`. A checkpoint
+  without it is good, and shows `-` for both versions.
+- For a container that is named `ls`, `rm` or `help`, put `--` before the name:
+  `podbag checkpoint -- ls`.
 
 ## Networks
 
@@ -1600,11 +1765,14 @@ printf '%s\n' \
 ```sh
 podbag lab list                        # refresh, then list the modules
 podbag lab start container-network     # open the practice shell
+podbag lab start container-network --lang ko   # the lesson in Korean
 podbag lab start container-network --tui   # do it in podbag tui
 podbag lab install my-module.podbag    # a local module file
 podbag lab remove container-network
 ```
 
+- `--lang` selects the lesson language. If you omit it, Podbag uses `LANG`.
+  If the module has no translation for the selected language, it uses English.
 - The TUI track (`--tui`, course modules only) opens `podbag tui` on the practice engine.
   `:` opens the training shell for CLI steps. `q` ends the session.
 
@@ -3113,6 +3281,8 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 
 - `install.sh` puts podbag in `/usr/local/bin`. Writing there needs root, so run
   `sudo podbag upgrade`. podbag says so, with the exact command (exit code 77).
+- For a CLI from Homebrew, run `brew upgrade podbag`. `podbag upgrade` replaces the file that
+  Homebrew manages.
 - On Windows, use an administrator terminal when podbag is in a protected folder.
 - On Android ARM64, `podbag upgrade` updates the CLI using the Android release binary.
 - `podbag upgrade` also updates an installed Podbag Desktop release package. A separate

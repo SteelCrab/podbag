@@ -344,7 +344,12 @@ fn an_update_check_shows_the_new_version_and_update_needs_an_administrator() {
     h.click_id(updates::INSTALL);
     wake(&mut h);
     assert!(app(&h).update.upgrade.as_ref().unwrap().needs_admin);
-    assert!(h.hitbox(updates::OPEN_TERMINAL).is_some());
+    if cfg!(windows) {
+        assert!(h.shows("PowerShell as administrator"));
+        assert!(h.hitbox(updates::OPEN_TERMINAL).is_none());
+    } else {
+        assert!(h.hitbox(updates::OPEN_TERMINAL).is_some());
+    }
     h.click_id(updates::APP_NOW);
     wake(&mut h);
     std::thread::sleep(std::time::Duration::from_millis(600));
@@ -392,6 +397,42 @@ fn the_pull_location_list_scrolls_with_the_mouse_wheel() {
 
     h.click_id(pull::LOCATION);
     assert_eq!(h.hitbox(hub).unwrap().y, first.y);
+}
+
+#[test]
+fn invalid_ports_do_not_open_the_registry_login_or_replace_the_host() -> Result<(), &'static str> {
+    let mut h = window();
+    h.click_id(shell::nav_id(Page::Images));
+    h.view_mut().app.open_pull();
+    let panel = h.view_mut().app.pull.as_mut().ok_or("missing pull panel")?;
+    login::start(panel, "custom");
+    h.repaint();
+    assert_eq!(h.focused(), Some(pull::HOST));
+    let saved = app(&h).pull_hosts.clone();
+    type_text(&mut h, "registry.example.com:65536");
+    assert!(h.hitbox(pull::HOST_SAVE).is_none(), "Save is disabled");
+    h.press_key(KeyPress::named(NamedKey::Enter));
+    assert_eq!(
+        app(&h).pull.as_ref().ok_or("missing host form")?.step,
+        pull::Step::Host
+    );
+    assert_eq!(app(&h).pull_hosts, saved);
+    assert!(h.shows("1-65535"));
+    h.click_id(pull::HOST);
+    select_all(&mut h);
+    type_text(&mut h, "registry.example.com:65535");
+    h.click_id(pull::HOST_SAVE);
+    assert_eq!(
+        app(&h).pull.as_ref().ok_or("missing login form")?.step,
+        pull::Step::Login
+    );
+    assert!(
+        app(&h)
+            .pull_hosts
+            .iter()
+            .any(|(id, host)| id == "custom" && host == "registry.example.com:65535")
+    );
+    Ok(())
 }
 
 #[test]

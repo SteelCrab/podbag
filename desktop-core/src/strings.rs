@@ -32,6 +32,7 @@ fn tables() -> &'static HashMap<&'static str, Table> {
 
 /// One of [`LANGUAGES`] for a locale tag (`ko-KR`, `zh_Hans_CN`, `tl`), or None.
 pub fn match_locale(tag: &str) -> Option<&'static str> {
+    let tag = tag.split_once('.').map_or(tag, |(locale, _)| locale);
     let tag = tag.replace('_', "-").to_ascii_lowercase();
     let base = tag.split('-').next().unwrap_or("");
     match base {
@@ -68,9 +69,21 @@ pub fn text(lang: &str, key: &str, n: Option<usize>) -> String {
 
 /// The text for `key`, with each `{name}` replaced by its value.
 pub fn fill(lang: &str, key: &str, vars: &[(&str, &str)]) -> String {
-    vars.iter().fold(text(lang, key, None), |s, (name, value)| {
-        s.replace(&format!("{{{name}}}"), value)
-    })
+    let template = text(lang, key, None);
+    let mut parts = template.split('{');
+    let mut out = String::from(parts.next().unwrap_or_default());
+    for part in parts {
+        if let Some((name, tail)) = part.split_once('}')
+            && let Some((_, value)) = vars.iter().find(|(key, _)| *key == name)
+        {
+            out.push_str(value);
+            out.push_str(tail);
+        } else {
+            out.push('{');
+            out.push_str(part);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -128,6 +141,32 @@ mod tests {
         assert_eq!(resolve("system", Some("ko-KR".into())), "ko");
         assert_eq!(resolve("ja", Some("ko-KR".into())), "ja");
         assert_eq!(resolve("system", Some("ru-RU".into())), "ru");
+        assert_eq!(match_locale("ja.UTF-8"), Some("ja"));
+        assert_eq!(match_locale("ru.UTF-8"), Some("ru"));
+        assert_eq!(match_locale("es.UTF-8"), Some("es"));
+        assert_eq!(match_locale("JA.utf8"), Some("ja"));
+        assert_eq!(match_locale("ja_JP.UTF-8"), Some("ja"));
+        assert_eq!(match_locale("zh_CN.UTF-8"), Some("zh-CN"));
+        assert_eq!(match_locale("de.UTF-8"), None);
+        assert_eq!(match_locale("C.UTF-8"), None);
+        assert_eq!(resolve("system", Some("ja.UTF-8".into())), "ja");
+        assert_eq!(resolve("system", Some("ru.UTF-8".into())), "ru");
+        assert_eq!(resolve("system", Some("de.UTF-8".into())), "en");
+        assert_eq!(resolve("es", Some("ja.UTF-8".into())), "es");
+    }
+
+    #[test]
+    fn install_confirmation_keeps_titles_literal() {
+        for title in ["Practice files", "Practice {file}"] {
+            assert_eq!(
+                fill(
+                    "en",
+                    "tutorial.installConfirm",
+                    &[("title", title), ("file", "lesson.podbag")]
+                ),
+                format!("Install {title} from lesson.podbag?")
+            );
+        }
     }
 
     #[test]

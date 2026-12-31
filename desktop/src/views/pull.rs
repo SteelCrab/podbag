@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use podbag_desktop_core::SearchResult;
-use podbag_desktop_core::images::{LocationInfo, Search};
+use podbag_desktop_core::images::{LocationInfo, Search, host_port_error};
 use podbag_ui::ui::Ui;
 use podbag_ui::widgets::button::{self, Kind as ButtonKind};
 use podbag_ui::widgets::scroll::{ScrollState, scroll_view};
@@ -218,8 +218,8 @@ impl PullPanel {
 
 fn start_pull(d: &Desktop, p: &mut PullPanel, image: String) {
     let loc = p.location();
-    if loc.needs_host && loc.host.is_empty() {
-        p.host.set_content("");
+    if loc.needs_host && (loc.host.is_empty() || host_port_error(&loc.host).is_some()) {
+        p.host.set_content(&loc.host);
         p.step = Step::Host;
         p.focus = Some(HOST);
         return;
@@ -570,6 +570,8 @@ fn host_body(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, body: Rect) {
     let enter = ui.has_focus(HOST) && ui.key_pressed(NamedKey::Enter).is_some();
     let label = d.t("action.save");
     let w = button::width(ui, &label, None, false);
+    let value = p.host.content().trim();
+    let invalid_port = host_port_error(value).is_some();
     let save = button::button(
         ui,
         HOST_SAVE,
@@ -577,10 +579,27 @@ fn host_body(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, body: Rect) {
         &label,
         None,
         ButtonKind::Primary,
-        true,
+        !invalid_port,
     );
+    if invalid_port {
+        ui.paragraph(
+            r.x,
+            r.y + 80.,
+            r.w - w - 12.,
+            &d.t("pull.invalidPort"),
+            ui.style(),
+            ui.theme.red,
+        );
+        return;
+    }
     if save || enter {
-        let v = p.host.content().trim().to_string();
+        let v = match podbag_desktop_core::images::location(loc.id, value) {
+            Ok(location) => location.host(),
+            Err(error) => {
+                d.toasts.push(error, true);
+                return;
+            }
+        };
         if v.is_empty() {
             return;
         }
