@@ -108,7 +108,13 @@ fn name_of(
         "Colima"
     } else if context == "rancher-desktop" || under(".rd") {
         "Rancher Desktop"
-    } else if host.contains("podman") {
+    } else if socket.as_ref().is_some_and(|p| {
+        // Podman uses podman.sock on Linux and podman/<machine>-api.sock on macOS.
+        p.ends_with("podman.sock")
+            || (p.parent().is_some_and(|dir| dir.ends_with("podman"))
+                && host.ends_with("-api.sock"))
+    }) || host.starts_with("npipe:////./pipe/podman-machine-")
+    {
         "Podman"
     } else if host.is_empty() {
         context
@@ -373,7 +379,24 @@ mod tests {
         );
         assert_eq!(name("npipe:////./pipe/docker_engine"), "Docker Desktop");
         assert_eq!(name("unix:///run/user/1000/podman/podman.sock"), "Podman");
+        assert_eq!(
+            name("unix:///tmp/podman/podman-machine-default-api.sock"),
+            "Podman"
+        );
+        assert_eq!(name("npipe:////./pipe/podman-machine-default"), "Podman");
         assert_eq!(name("ssh://me@box"), "ssh://me@box");
+    }
+
+    #[test]
+    fn podman_in_a_directory_or_hostname_does_not_identify_the_engine() {
+        for host in [
+            "unix:///tmp/podmanager/docker.sock",
+            "unix:///tmp/podman/docker.sock",
+            "tcp://podmanager:2375",
+        ] {
+            let target = find(&[("DOCKER_HOST", host)], Path::new("/home/me"));
+            assert_eq!(target.name, host);
+        }
     }
 
     /// A docker CLI with contexts, current one, and the commands it got.
