@@ -2415,6 +2415,16 @@ impl Store {
         self.set_ref(&r.name(), &digest, last_used)?;
         self.read_record(&digest)
     }
+
+    /// Move a stored ref to a new name, as an older podbag might have written it.
+    #[cfg(test)]
+    pub(crate) fn rename_ref_for_test(&self, from: &str, to: &str) -> Result<()> {
+        self.update_refs(|refs| -> Result<()> {
+            let entry = refs.remove(from).ok_or_else(|| not_pulled(from))?;
+            refs.insert(to.to_string(), entry);
+            Ok(())
+        })?
+    }
 }
 
 /// Where a layer comes from, for error messages.

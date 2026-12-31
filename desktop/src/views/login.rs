@@ -98,8 +98,11 @@ pub fn start(p: &mut PullPanel, location: &str) {
     p.login = Login::default();
     let loc = p.current();
     p.after_host = Some(Step::Login);
-    if loc.needs_host && loc.host.is_empty() {
-        p.host.set_content("");
+    if loc.needs_host
+        && (loc.host.is_empty()
+            || podbag_desktop_core::images::host_port_error(&loc.host).is_some())
+    {
+        p.host.set_content(&loc.host);
         p.step = Step::Host;
         p.focus = Some(pull::HOST);
     } else {

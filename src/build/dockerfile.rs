@@ -130,6 +130,8 @@ pub fn parse(text: &str, file: &str) -> Result<Dockerfile> {
             "fix the Dockerfile",
         )
     };
+    // An editor may save the file with a UTF-8 byte order mark; BuildKit drops it too.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
     let (escape, first) = directives(&lines).map_err(|(n, why)| fail(n, why))?;
     let logical = join_lines(&lines, first, escape).map_err(|(n, why)| fail(n, why))?;
@@ -316,40 +318,119 @@ struct Heredoc {
     strip_tabs: bool,
 }
 
+/// A quote or a nested shell expression that changes how delimiters are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellPart {
+    Single,
+    Double,
+    Backtick,
+    Command,
+    Group,
+    Arithmetic,
+    Case,
+}
+
 /// The heredoc markers of a `RUN`, `COPY` or `ADD` line.
 fn heredoc_markers(line: &str) -> Vec<Heredoc> {
-    let keyword = line
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
+    use ShellPart::*;
+
+    if !line.contains("<<") {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(at) = rest.find("<<") {
-        // Only at the start of a word: `$((1<<2))` is no heredoc.
-        let starts_word = rest[..at].chars().last().is_none_or(char::is_whitespace);
-        let after = &rest[at + 2..];
-        rest = after;
-        if !starts_word {
-            continue;
-        }
-        let (strip_tabs, after) = match after.strip_prefix('-') {
-            Some(a) => (true, a),
-            None => (false, after),
+    let Some((keyword, mut args)) = line.trim_start().split_once(char::is_whitespace) else {
+        return Vec::new();
+    };
+    if !["RUN", "COPY", "ADD"]
+        .iter()
+        .any(|k| keyword.eq_ignore_ascii_case(k))
+    {
+        return Vec::new();
+    }
+    args = args.trim_start();
+    while let Some(flag) = args.strip_prefix("--") {
+        let Some((_, rest)) = flag.split_once(char::is_whitespace) else {
+            return Vec::new();
         };
-        let name = after.trim_start_matches(['"', '\'']);
-        let word: String = name
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-            out.push(Heredoc { word, strip_tabs });
+        args = rest.trim_start();
+    }
+    // The JSON form has no shell expansion, even for a string containing `$(...)`.
+    if json_list(args).is_some() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut parts = Vec::new();
+    let bytes = args.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let enclosing = parts.last().copied();
+        i += 1;
+        match (enclosing, c) {
+            (Some(Single), b'\'') | (Some(Double), b'"') | (Some(Backtick), b'`') => {
+                parts.pop();
+            }
+            (Some(Single), _) => {}
+            (_, b'\\') => i += 1,
+            (_, b'`') => parts.push(Backtick),
+            (_, b'$') if bytes.get(i) == Some(&b'(') => {
+                // A substitution has its own quotes. An arithmetic shift is not a heredoc.
+                if bytes.get(i + 1) == Some(&b'(') {
+                    parts.extend([Arithmetic, Arithmetic]);
+                    i += 2;
+                } else {
+                    parts.push(Command);
+                    i += 1;
+                }
+            }
+            (Some(Double), _) => {}
+            (_, b'\'') => parts.push(Single),
+            (_, b'"') => parts.push(Double),
+            (Some(Arithmetic), b'(') => parts.push(Arithmetic),
+            (Some(Arithmetic | Group | Command), b')') => {
+                parts.pop();
+            }
+            (Some(Arithmetic), _) => {}
+            (Some(Command | Group | Case), b'(') => parts.push(Group),
+            // A case arm can end in a bare `)`. Keep the enclosing command until esac.
+            (Some(Command | Group | Case), b'c') if shell_keyword(args, i - 1, "case") => {
+                parts.push(Case);
+            }
+            (Some(Case), b'e') if shell_keyword(args, i - 1, "esac") => {
+                parts.pop();
+            }
+            (_, b'<') if bytes.get(i) == Some(&b'<') => {
+                let starts_word = i == 1 || args[..i - 1].ends_with(char::is_whitespace);
+                i += 1;
+                if !starts_word {
+                    continue;
+                }
+                let after = &args[i..];
+                let strip_tabs = after.starts_with('-');
+                let name = after[usize::from(strip_tabs)..].trim_start_matches(['"', '\'']);
+                let word: String = name
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    out.push(Heredoc { word, strip_tabs });
+                }
+            }
+            _ => {}
         }
     }
     out
+}
+
+fn shell_keyword(line: &str, at: usize, keyword: &str) -> bool {
+    let Some(rest) = line[at..].strip_prefix(keyword) else {
+        return false;
+    };
+    let before = line[..at].trim_end();
+    (before.is_empty() || before.ends_with(['(', ')', ';', '|', '&', '`']))
+        && (rest.is_empty()
+            || rest.starts_with(char::is_whitespace)
+            || rest.starts_with([')', ';']))
 }
 
 type Parsed = (String, Vec<Flag>, String);
@@ -672,6 +753,30 @@ mod tests {
     }
 
     #[test]
+    fn leading_byte_order_mark() -> Result<()> {
+        let df = parse("\u{feff}FROM scratch\n", "Dockerfile")?;
+        assert_eq!(df.stages.len(), 1);
+        assert_eq!(df.stages[0].base, "scratch");
+        assert_eq!(df.stages[0].line, 1);
+
+        let df = parse(
+            "\u{feff}# syntax=docker/dockerfile:1\n# escape=`\nFROM scratch\n",
+            "Dockerfile",
+        )?;
+        assert_eq!(df.escape, '`');
+        assert_eq!(df.stages[0].base, "scratch");
+        assert_eq!(df.stages[0].line, 3);
+
+        // A mark anywhere else is part of the text.
+        let df = parse("FROM alpine\nRUN echo \"\u{feff}a\"\n", "Dockerfile")?;
+        assert_eq!(
+            df.stages[0].instructions[0].cmd,
+            Cmd::Run(Form::Shell("echo \"\u{feff}a\"".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn exec_and_shell_forms() {
         assert_eq!(
             one("RUN [\"echo\", \"a b\"]").cmd,
@@ -834,6 +939,126 @@ mod tests {
             one("RUN echo $((1<<2)) <<9").cmd,
             Cmd::Run(Form::Shell("echo $((1<<2)) <<9".into()))
         );
+    }
+
+    #[test]
+    fn heredoc_markers_respect_shell_quoting() -> Result<()> {
+        for command in [
+            r#"printf '%s\n' 'write <<EOF here'"#,
+            r#"echo "write <<EOF here""#,
+            r#"echo "write \" <<EOF here""#,
+        ] {
+            let input = format!("FROM scratch\nRUN {command}\n");
+            let df = parse(&input, "Dockerfile")?;
+            assert_eq!(df.stages.len(), 1);
+            assert_eq!(
+                df.stages[0].instructions[0].cmd,
+                Cmd::Run(Form::Shell(command.into()))
+            );
+        }
+        // A quoted literal does not mask a real heredoc on the same line.
+        let input = concat!(
+            "FROM scratch\n",
+            r#"RUN echo "write <<LITERAL here"; cat <<'EOF'"#,
+            "\nactual body\nEOF\nCMD next\n",
+        );
+        let df = parse(input, "Dockerfile")?;
+        let instructions = &df.stages[0].instructions;
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(
+            instructions[0].cmd,
+            Cmd::Run(Form::Shell(
+                concat!(
+                    r#"echo "write <<LITERAL here"; cat <<'EOF'"#,
+                    "\nactual body\nEOF",
+                )
+                .into()
+            ))
+        );
+        assert_eq!(instructions[1].line, 5);
+        // A real heredoc missing its terminator is still an error.
+        assert!(error("FROM scratch\nRUN <<EOF\necho hi\n").contains("the heredoc EOF has no end"));
+        Ok(())
+    }
+
+    #[test]
+    fn heredoc_markers_ignore_quotes_in_command_substitutions() -> Result<()> {
+        // A quote inside `$(...)` belongs to the substitution: the `"`
+        // in the single-quoted argument must not close the outer double quote,
+        // and the heredoc after the substitution must still be found.
+        for command in [
+            r#"echo "$(printf '%s' '"')"; cat <<EOF"#,
+            r#"MESSAGE="$(echo "it's")"; cat <<EOF"#,
+        ] {
+            let input = format!("FROM scratch\nRUN {command}\nHELLO\nEOF\nCMD next\n");
+            let df = parse(&input, "Dockerfile")?;
+            let instructions = &df.stages[0].instructions;
+            assert_eq!(instructions.len(), 2);
+            assert_eq!(
+                instructions[0].cmd,
+                Cmd::Run(Form::Shell(format!("{command}\nHELLO\nEOF")))
+            );
+            assert_eq!(instructions[1].line, 5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_expansions_preserve_the_outer_heredoc() -> Result<()> {
+        for command in [
+            r#"echo "`printf '%s' '"'`"; cat <<EOF"#,
+            r#"echo "$( (echo hi); printf '%s' '"')"; cat <<EOF"#,
+            r#"echo "$(case x in x) echo '"' ;; esac)"; cat <<EOF"#,
+            r#"echo "$(echo case)"; cat <<EOF"#,
+            r#"echo "$(( (2 + 3) <<SHIFT ))"; cat <<EOF"#,
+            r#"echo "$(echo "$((1 <<SHIFT))")"; cat <<EOF"#,
+            r#"echo \`ignored\`; cat <<EOF"#,
+        ] {
+            let input = format!("FROM scratch\nRUN {command}\nHELLO\nEOF\nCMD next\n");
+            let df = parse(&input, "Dockerfile")?;
+            let instructions = &df.stages[0].instructions;
+            assert_eq!(instructions.len(), 2, "{command}");
+            assert_eq!(
+                instructions[0].cmd,
+                Cmd::Run(Form::Shell(format!("{command}\nHELLO\nEOF")))
+            );
+            assert_eq!(instructions[1].line, 5);
+        }
+        for expression in [
+            r#"echo "$((1 <<SHIFT))""#,
+            "echo $((1 <<SHIFT))",
+            "echo '<<NOT_A_MARKER'",
+        ] {
+            let df = parse(&format!("FROM scratch\nRUN {expression}\n"), "Dockerfile")?;
+            assert_eq!(
+                df.stages[0].instructions[0].cmd,
+                Cmd::Run(Form::Shell(expression.into()))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_arguments_are_not_shell_substitutions() -> std::result::Result<(), String> {
+        for line in [
+            r#"RUN ["echo", "$(echo <<EOF)"]"#,
+            r#"RUN --network=none ["echo", "$(echo <<EOF)"]"#,
+            r#"COPY ["$(echo <<EOF)", "/file"]"#,
+            r#"ADD --chown=0 ["$(echo <<EOF)", "/file"]"#,
+        ] {
+            let instruction = parse_line(line, '\\')?;
+            let df = parse(&format!("FROM scratch\n{line}\n"), "Dockerfile")
+                .map_err(|e| e.to_string())?;
+            assert_eq!(df.stages[0].instructions[0].cmd, instruction.cmd);
+            match instruction.cmd {
+                Cmd::Run(Form::Exec(argv)) => assert_eq!(argv, ["echo", "$(echo <<EOF)"]),
+                Cmd::Copy { sources, .. } | Cmd::Add { sources, .. } => {
+                    assert_eq!(sources, ["$(echo <<EOF)"])
+                }
+                _ => return Err(format!("unexpected instruction for {line}")),
+            }
+        }
+        Ok(())
     }
 
     #[test]

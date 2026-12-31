@@ -2,7 +2,8 @@
 
 use crate::args::NetworkCmd;
 use crate::image::report;
-use podbag::network::Network;
+use podbag::network::{Network, docker_id_of};
+use std::io::{self, Write};
 
 pub fn run(cmd: NetworkCmd) -> i32 {
     #[cfg(target_os = "linux")]
@@ -57,7 +58,8 @@ pub fn run(cmd: NetworkCmd) -> i32 {
                     .collect();
                 // The two modes Docker also lists as networks.
                 for (name, driver) in [("host", "host"), ("none", "null")] {
-                    rows.push([pseudo_id(name), name.into(), driver.into(), "local".into()]);
+                    let id = docker_id_of(name);
+                    rows.push([id[..12].into(), name.into(), driver.into(), "local".into()]);
                 }
                 rows.sort_by(|a, b| a[1].cmp(&b[1]));
                 println!("{:<15}{:<20}{:<10}SCOPE", "NETWORK ID", "NAME", "DRIVER");
@@ -108,23 +110,30 @@ pub fn run(cmd: NetworkCmd) -> i32 {
         // Containers need Linux.
         #[cfg(not(unix))]
         NetworkCmd::Connect { .. } | NetworkCmd::Disconnect { .. } => crate::unsupported(),
+        // The Windows CLI forwards these requests to its Linux engine.
+        #[cfg(unix)]
+        NetworkCmd::Inspect { name } if matches!(name.as_str(), "host" | "none") => {
+            print_network(&podbag::api::objects::special_network_json(&name))
+        }
         NetworkCmd::Inspect { name } => match Network::get(&name) {
-            Ok(n) => {
-                println!("{}", serde_json::to_string_pretty(&n).unwrap_or_default());
-                0
-            }
+            Ok(n) => print_network(&n),
             Err(e) => report(&e),
         },
     }
 }
 
-/// A stable ID for the `host` and `none` rows.
-fn pseudo_id(name: &str) -> String {
-    format!(
-        "{:0>12}",
-        name.bytes().map(|b| format!("{b:02x}")).collect::<String>()
-    )
-    .chars()
-    .take(12)
-    .collect()
+fn print_network(network: &impl serde::Serialize) -> i32 {
+    let mut stdout = io::stdout().lock();
+    let result = serde_json::to_writer_pretty(&mut stdout, network)
+        .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io));
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.io_error_kind() == Some(io::ErrorKind::BrokenPipe) => 0,
+        Err(e) => report(&podbag::Error::new(
+            podbag::ErrorKind::Runtime,
+            "cannot write the network details",
+            e.to_string(),
+            "check stdout",
+        )),
+    }
 }

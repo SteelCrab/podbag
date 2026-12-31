@@ -407,6 +407,46 @@ fn logs_timestamps_give_each_run_its_time() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
+fn logs_timestamps_give_each_run_its_time_at_the_record_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    const LIMIT: usize = podbag::shim::logbook::MAX_LINE;
+    let rootfs = rootfs();
+    for size in [LIMIT - 1, LIMIT, LIMIT + 1, 2 * LIMIT, 2 * LIMIT + 1] {
+        let sb = Sandbox::new();
+        // The output of each run is one line without a newline.
+        let print = format!("head -c {size} /dev/zero | tr '\\000' A");
+        ok(&podbag(
+            &sb,
+            &[
+                "run", "--name", "r", "--rootfs", &rootfs, "sh", "-c", &print,
+            ],
+        ));
+        ok(&podbag(&sb, &["start", "-a", "r"]));
+        wait_for_status(&sb, "r", "exited");
+
+        let run = "A".repeat(size);
+        let plain = ok(&podbag(&sb, &["logs", "r"]));
+        assert!(
+            plain == run.repeat(2),
+            "{size} bytes a run: {}",
+            plain.len()
+        );
+        let stamped = ok(&podbag(&sb, &["logs", "-t", "r"]));
+        let times: Vec<&str> = stamped
+            .split_terminator(&run)
+            .map(|time| time.strip_suffix(' ').ok_or("no time before a run"))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("{size} bytes a run: {e}"))?;
+        assert_eq!(times.len(), 2, "a time for each run of {size} bytes");
+        for time in &times {
+            split_time(&format!("{time} A"))?;
+        }
+        assert!(times[0] < times[1], "{size} bytes a run: {times:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn logs_report_write_failures_but_allow_closed_pipes() -> Result<(), Box<dyn std::error::Error>> {
     use std::fs::OpenOptions;
     let sb = Sandbox::new();
@@ -977,6 +1017,44 @@ fn create_then_start_runs_the_container() {
     assert_eq!(ok(&out), "hi");
     let info = wait_for_status(&sb, "c", "exited");
     assert_eq!(info["state"]["exit_code"], 0);
+}
+
+#[test]
+fn run_and_create_apply_env_files_before_explicit_env() -> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new();
+    let first_path = sb.tmp.path().join("first config.env");
+    let second_path = sb.tmp.path().join("second config.env");
+    std::fs::write(
+        &first_path,
+        "# test settings\r\n\r\nMODE=dev\r\nVALUE= say hello=world \r\nEMPTY=\r\nORDER=first\r\n",
+    )?;
+    std::fs::write(&second_path, "MODE=staging\nORDER=second\n")?;
+    let last_file = format!("--env-file={}", second_path.display());
+    let rootfs = rootfs();
+    let script = r#"printf '<%s>\n' "$MODE" "$VALUE" "${EMPTY-unset}" "$ORDER""#;
+    let expected = "<test>\n< say hello=world >\n<>\n<second>";
+
+    let mut options = vec![
+        "--network",
+        "none",
+        "--rootfs",
+        &rootfs,
+        "-e",
+        "MODE=test",
+        "--env-file",
+        first_path.to_str().ok_or("non-UTF-8 test path")?,
+        &last_file,
+        "sh",
+        "-c",
+        script,
+    ];
+    let mut run = vec!["run", "--rm"];
+    run.extend_from_slice(&options);
+    assert_eq!(ok(&podbag(&sb, &run)), expected);
+    options.insert(0, "create");
+    let id = ok(&podbag(&sb, &options));
+    assert_eq!(ok(&podbag(&sb, &["start", "-a", &id])), expected);
+    Ok(())
 }
 
 #[test]

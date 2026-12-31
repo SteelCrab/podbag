@@ -167,24 +167,41 @@ pub fn find_login(logins: &[(String, AuthConfig)], registry: &str) -> Option<Aut
 /// The registry a server address names: `docker.io` for Docker Hub, else the host
 /// (`localhost:5000`, `ghcr.io`). Takes `https://…/v1/`, plain hosts and Hub's aliases.
 pub fn registry_of(server: &str) -> String {
-    let s = server.trim();
-    let lower = s.to_ascii_lowercase();
-    let s = if lower.starts_with("https://") {
-        &s[8..]
-    } else if lower.starts_with("http://") {
-        &s[7..]
-    } else {
-        s
-    };
-    let host = s.split('/').next().unwrap_or("");
-    match host {
-        ""
-        | "docker.io"
-        | "index.docker.io"
-        | "registry-1.docker.io"
-        | "registry.hub.docker.com" => "docker.io".to_string(),
-        h => h.to_ascii_lowercase(),
+    if server.is_empty() {
+        return "docker.io".into();
     }
+    normalized_host(server)
+}
+
+/// Strip the URL components before comparing hosts. A form with no host
+/// must stay empty until the caller explicitly selects a default registry.
+pub(crate) fn normalized_host(server: &str) -> String {
+    let lower = server.trim().to_ascii_lowercase();
+    let address = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    match address.split(['/', '?', '#']).next().unwrap_or_default() {
+        "index.docker.io" | "registry-1.docker.io" | "registry.hub.docker.com" => {
+            "docker.io".into()
+        }
+        host => host.into(),
+    }
+}
+
+/// An omitted server means Docker Hub. Reject a supplied URL with no host
+/// before looking up, storing or removing a login.
+pub fn checked_registry(server: &str) -> Result<String> {
+    let host = registry_of(server);
+    if host.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid registry address",
+            "the address has no host",
+            "give a registry host or omit the address for Docker Hub",
+        ));
+    }
+    Ok(host)
 }
 
 /// The key a registry's credentials have in Docker's config and helpers.
@@ -313,7 +330,7 @@ impl Credentials {
     /// helper): a registry never logged in to costs no helper run.
     pub fn get(&self, registry: &str) -> Result<Option<AuthConfig>> {
         let config = self.read()?;
-        let registry = registry_of(registry);
+        let registry = checked_registry(registry)?;
         let entry = Credentials::auths_entry(&config, &registry);
         let own_helper = config
             .get("credHelpers")
@@ -340,7 +357,7 @@ impl Credentials {
     /// 0600). Other settings in the file stay as they are.
     pub fn store(&self, registry: &str, auth: &AuthConfig) -> Result<Stored> {
         let mut config = self.read()?;
-        let registry = registry_of(registry);
+        let registry = checked_registry(registry)?;
         let key = key_of(&registry);
         let mut entry = serde_json::Map::new();
         let stored = match Credentials::helper_for(&config, &key) {
@@ -386,7 +403,7 @@ impl Credentials {
     /// Remove a login. Returns whether there was one.
     pub fn erase(&self, registry: &str) -> Result<bool> {
         let mut config = self.read()?;
-        let registry = registry_of(registry);
+        let registry = checked_registry(registry)?;
         let key = key_of(&registry);
         let mut found = false;
         if let Some(map) = config.get_mut("auths").and_then(|a| a.as_object_mut()) {
@@ -555,7 +572,7 @@ impl Credentials {
 /// then the user's Docker config. Problems reading them mean no login: a public image
 /// still pulls, and a private one fails with a hint to log in.
 pub fn lookup(registry: &str) -> Option<AuthConfig> {
-    let registry = registry_of(registry);
+    let registry = checked_registry(registry).ok()?;
     if let Some(found) = from_env_var(&registry) {
         return found;
     }
@@ -675,6 +692,35 @@ mod tests {
 
     fn write_config(dir: &Path, json: &str) {
         std::fs::write(dir.join("config.json"), json).unwrap();
+    }
+
+    #[test]
+    fn registry_urls_keep_only_the_host() -> Result<()> {
+        for server in [
+            "HTTPS://Registry.Example.com:5000#stable",
+            "https://registry.example.com:5000/#stable",
+            "http://registry.example.com:5000?tag=a#b",
+            "registry.example.com:5000/v2/",
+        ] {
+            assert_eq!(checked_registry(server)?, "registry.example.com:5000");
+        }
+        assert_eq!(checked_registry("")?, "docker.io");
+        assert_eq!(
+            checked_registry("HTTPS://INDEX.DOCKER.IO#stable")?,
+            "docker.io"
+        );
+        for server in [
+            "https://#stable",
+            "http://?a",
+            "#stable",
+            "https:///path",
+            " ",
+        ] {
+            assert!(
+                matches!(checked_registry(server), Err(e) if e.kind == ErrorKind::InvalidInput)
+            );
+        }
+        Ok(())
     }
 
     #[test]

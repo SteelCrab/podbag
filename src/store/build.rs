@@ -362,14 +362,7 @@ mod tests {
         )?;
         store.name_image(&made.image, &["app:1".to_string()], u64::MAX, &HashMap::new)?;
         let legacy_name = "docker.io/library/qa___one:latest";
-        store.update_refs(|refs| -> Result<()> {
-            let source_name = "docker.io/library/app:1";
-            let entry = refs
-                .remove(source_name)
-                .ok_or_else(|| super::super::not_pulled(source_name))?;
-            refs.insert(legacy_name.to_string(), entry);
-            Ok(())
-        })??;
+        store.rename_ref_for_test("docker.io/library/app:1", legacy_name)?;
 
         let (name, record) = store.find(legacy_name)?;
         assert_eq!(name, legacy_name);

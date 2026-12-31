@@ -135,6 +135,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
 ```sh
 podbag run alpine echo hello                 # pull the image if needed; the container stays
 podbag run --rm -it alpine sh                # an interactive shell, removed when it ends
+podbag run --env-file app.env -e MODE=test alpine env
 podbag run -d --name web nginx:alpine        # in the background
 podbag run -d --restart on-failure:3 myjob   # start again when it fails
 podbag run -m 512m --cpus 1.5 --pids-limit 200 alpine sh                  # limits
@@ -145,7 +146,7 @@ podbag run -d --name db --network app alpine sleep 1d
 podbag run -d --name api --network app -p 8080:80 nginx:alpine
 podbag exec api ping -c1 db                  # containers find each other by name
 podbag ps -a
-podbag logs -f web
+podbag logs --tail 20 -f web                 # last 20 lines, then new output
 podbag logs -t web                           # each line after the time it was written
 podbag exec -it web sh
 podbag stats --no-stream                     # CPU, memory, network and disk use
@@ -158,6 +159,7 @@ podbag rename web front                      # a new name, also while it runs
 podbag update -m 1g --restart always front   # new limits, at once and for later starts
 podbag stop web && podbag rm web
 podbag pull alpine | podbag images | podbag rmi alpine
+podbag images -q                             # only the full digests, one per image
 podbag save -o app.tar myapp:1 && podbag load -i app.tar   # image archives
 podbag login ghcr.io                         # log in to a registry (shared with docker login)
 podbag tag myapp:1 ghcr.io/me/myapp:1 && podbag push ghcr.io/me/myapp:1
@@ -186,6 +188,12 @@ podbag tutorial status                       # the volume and HTTP tutorial
 podbag system docker use                     # point the docker command at podbag
 podbag upgrade                               # update the CLI and installed Desktop
 ```
+
+Both `run` and `create` accept `--env-file FILE` before the image. The caller
+reads UTF-8 `KEY=VALUE` lines, skipping blank lines and lines that start with
+`#`. The value keeps its spaces and any additional `=` characters. When you
+pass more than one file, the last value for each key wins. An explicit
+`--env` value takes precedence over any file value.
 
 ## Coding task sandboxes
 
@@ -1758,11 +1766,14 @@ printf '%s\n' \
 ```sh
 podbag lab list                        # refresh, then list the modules
 podbag lab start container-network     # open the practice shell
+podbag lab start container-network --lang ko   # the lesson in Korean
 podbag lab start container-network --tui   # do it in podbag tui
 podbag lab install my-module.podbag    # a local module file
 podbag lab remove container-network
 ```
 
+- `--lang` selects the lesson language. If you omit it, Podbag uses `LANG`.
+  If the module has no translation for the selected language, it uses English.
 - The TUI track (`--tui`, course modules only) opens `podbag tui` on the practice engine.
   `:` opens the training shell for CLI steps. `q` ends the session.
 
