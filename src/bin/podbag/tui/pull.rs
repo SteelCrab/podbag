@@ -78,9 +78,16 @@ impl PullForm {
 impl App {
     pub(super) fn pull_key(&mut self, key: KeyEvent, mut form: PullForm) -> Effect {
         if matches!(key.code, KeyCode::Enter | KeyCode::F(3) | KeyCode::Down)
-            && podbag::client::registries::host_port_error(&form.host).is_some()
+            && (podbag::client::registries::host_ipv6_error(&form.host).is_some()
+                || podbag::client::registries::host_port_error(&form.host).is_some())
         {
-            form.error = Some(self.appearance.text("pull.invalidPort"));
+            form.error = Some(self.appearance.text(
+                if podbag::client::registries::host_ipv6_error(&form.host).is_some() {
+                    "pull.invalidIpv6"
+                } else {
+                    "pull.invalidPort"
+                },
+            ));
             form.on_host = true;
             self.mode = Mode::Pull(form);
             return Effect::None;

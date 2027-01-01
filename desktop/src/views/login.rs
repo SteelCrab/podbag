@@ -100,7 +100,8 @@ pub fn start(p: &mut PullPanel, location: &str) {
     p.after_host = Some(Step::Login);
     if loc.needs_host
         && (loc.host.is_empty()
-            || podbag_desktop_core::images::host_port_error(&loc.host).is_some())
+            || podbag_desktop_core::images::host_port_error(&loc.host).is_some()
+            || podbag_desktop_core::images::host_ipv6_error(&loc.host).is_some())
     {
         p.host.set_content(&loc.host);
         p.step = Step::Host;

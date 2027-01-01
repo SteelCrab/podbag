@@ -290,6 +290,31 @@ pub fn host_port_error(host: &str) -> Option<String> {
     Some("Enter a registry port in the range 1-65535".into())
 }
 
+/// Report a bracketed host that is not a complete IPv6 address: an unclosed
+/// `[2001:db8::1`, a stray `]`, or brackets around something that is not an
+/// IPv6 address. A host with no brackets passes; the port is checked apart.
+pub fn host_ipv6_error(host: &str) -> Option<String> {
+    let host = normalize(host);
+    if !host.contains(['[', ']']) {
+        return None;
+    }
+    let valid = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(address, rest)| {
+            address.parse::<std::net::Ipv6Addr>().is_ok()
+                && (rest.is_empty()
+                    || rest.strip_prefix(':').is_some_and(|port| {
+                        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                    }))
+        });
+    if valid {
+        None
+    } else {
+        Some("Enter a complete IPv6 address in brackets, like [2001:db8::1]".into())
+    }
+}
+
 /// The docker CLI's config folder for this user (`DOCKER_CONFIG`, else `~/.docker`).
 pub fn config_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -707,6 +732,33 @@ mod tests {
         ] {
             assert!(
                 host_port_error(host).is_some_and(|e| e.contains("1-65535")),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_ipv6_brackets_are_rejected() {
+        for host in [
+            "[2001:db8::1]",
+            "[::1]",
+            "[::1]:5000",
+            "https://[2001:db8::1]:5000/v2/",
+            "registry.example.com",
+            "2001:db8::1",
+        ] {
+            assert_eq!(host_ipv6_error(host), None, "{host}");
+        }
+        for host in [
+            "[2001:db8::1",
+            "[::1",
+            "2001:db8::1]",
+            "[not-an-ip]",
+            "[::1]x",
+            "[]",
+        ] {
+            assert!(
+                host_ipv6_error(host).is_some_and(|e| e.contains("IPv6")),
                 "{host}"
             );
         }

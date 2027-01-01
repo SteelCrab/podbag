@@ -794,6 +794,7 @@
   "pull.loggedIn": "Đã đăng nhập vào {name}",
   "pull.host": "Địa chỉ registry {name}",
   "pull.invalidPort": "Nhập cổng registry trong khoảng 1-65535.",
+  "pull.invalidIpv6": "Nhập địa chỉ IPv6 đầy đủ trong dấu ngoặc vuông, như [2001:db8::1].",
   "pull.searchPlaceholder": "Tìm trên Docker Hub hoặc dán tham chiếu image",
   "pull.refPlaceholder": "Tên image trên {name}, ví dụ team/app:1.0",
   "pull.hint": "Gõ để tìm trên Docker Hub. Hoặc dán tham chiếu đầy đủ để kéo đúng image đó.",

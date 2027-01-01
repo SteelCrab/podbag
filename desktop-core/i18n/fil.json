@@ -794,6 +794,7 @@
   "pull.loggedIn": "Naka-log in sa {name}",
   "pull.host": "Address ng {name} registry",
   "pull.invalidPort": "Maglagay ng registry port mula 1-65535.",
+  "pull.invalidIpv6": "Maglagay ng kumpletong IPv6 address sa loob ng brackets, tulad ng [2001:db8::1].",
   "pull.searchPlaceholder": "Maghanap sa Docker Hub o mag-paste ng image reference",
   "pull.refPlaceholder": "Pangalan ng image sa {name}, halimbawa team/app:1.0",
   "pull.hint": "Mag-type para maghanap sa Docker Hub. O mag-paste ng buong reference para kunin iyon mismo.",

@@ -366,6 +366,9 @@ impl Desktop {
         if loc.needs_host() && loc.host().is_empty() {
             return Err("the registry needs a host".into());
         }
+        if let Some(error) = podbag::client::registries::host_ipv6_error(&loc.host()) {
+            return Err(error);
+        }
         if let Some(error) = podbag::client::registries::host_port_error(&loc.host()) {
             return Err(error);
         }

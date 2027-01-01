@@ -794,6 +794,7 @@
   "pull.loggedIn": "Logged in to {name}",
   "pull.host": "Address of the {name} registry",
   "pull.invalidPort": "Enter a registry port in the range 1-65535.",
+  "pull.invalidIpv6": "Enter a complete IPv6 address in brackets, like [2001:db8::1].",
   "pull.searchPlaceholder": "Search Docker Hub or paste an image reference",
   "pull.refPlaceholder": "Image name at {name}, for example team/app:1.0",
   "pull.hint": "Type to search Docker Hub. Or paste a full reference to pull exactly that.",

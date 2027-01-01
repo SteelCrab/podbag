@@ -794,6 +794,7 @@
   "pull.loggedIn": "{name}에 로그인했어요",
   "pull.host": "{name} 레지스트리 주소",
   "pull.invalidPort": "레지스트리 포트는 1-65535 범위로 입력하세요.",
+  "pull.invalidIpv6": "[2001:db8::1]처럼 대괄호로 감싼 완전한 IPv6 주소를 입력하세요.",
   "pull.searchPlaceholder": "Docker Hub를 검색하거나 이미지 참조를 붙여 넣으세요",
   "pull.refPlaceholder": "{name}의 이미지 이름, 예: team/app:1.0",
   "pull.hint": "입력하면 Docker Hub를 검색해요. 전체 참조를 붙여 넣으면 정확히 그것을 가져와요.",

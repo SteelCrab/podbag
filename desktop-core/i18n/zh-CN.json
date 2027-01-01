@@ -794,6 +794,7 @@
   "pull.loggedIn": "已登录 {name}",
   "pull.host": "{name} 仓库地址",
   "pull.invalidPort": "请输入 1-65535 范围内的仓库端口。",
+  "pull.invalidIpv6": "请输入方括号中的完整 IPv6 地址，例如 [2001:db8::1]。",
   "pull.searchPlaceholder": "搜索 Docker Hub，或粘贴镜像引用",
   "pull.refPlaceholder": "{name} 上的镜像名，例如 team/app:1.0",
   "pull.hint": "输入即可搜索 Docker Hub。粘贴完整引用则精确拉取它。",

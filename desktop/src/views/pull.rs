@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use podbag_desktop_core::SearchResult;
-use podbag_desktop_core::images::{LocationInfo, Search, host_port_error};
+use podbag_desktop_core::images::{LocationInfo, Search, host_ipv6_error, host_port_error};
 use podbag_ui::ui::Ui;
 use podbag_ui::widgets::button::{self, Kind as ButtonKind};
 use podbag_ui::widgets::scroll::{ScrollState, scroll_view};
@@ -218,7 +218,11 @@ impl PullPanel {
 
 fn start_pull(d: &Desktop, p: &mut PullPanel, image: String) {
     let loc = p.location();
-    if loc.needs_host && (loc.host.is_empty() || host_port_error(&loc.host).is_some()) {
+    if loc.needs_host
+        && (loc.host.is_empty()
+            || host_port_error(&loc.host).is_some()
+            || host_ipv6_error(&loc.host).is_some())
+    {
         p.host.set_content(&loc.host);
         p.step = Step::Host;
         p.focus = Some(HOST);
@@ -571,7 +575,8 @@ fn host_body(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, body: Rect) {
     let label = d.t("action.save");
     let w = button::width(ui, &label, None, false);
     let value = p.host.content().trim();
-    let invalid_port = host_port_error(value).is_some();
+    let invalid_ipv6 = host_ipv6_error(value).is_some();
+    let invalid_port = invalid_ipv6 || host_port_error(value).is_some();
     let save = button::button(
         ui,
         HOST_SAVE,
@@ -586,7 +591,11 @@ fn host_body(d: &mut Desktop, ui: &mut Ui, p: &mut PullPanel, body: Rect) {
             r.x,
             r.y + 80.,
             r.w - w - 12.,
-            &d.t("pull.invalidPort"),
+            &d.t(if invalid_ipv6 {
+                "pull.invalidIpv6"
+            } else {
+                "pull.invalidPort"
+            }),
             ui.style(),
             ui.theme.red,
         );
