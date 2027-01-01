@@ -33,7 +33,7 @@ jobs:
     name: govulncheck (swarmkit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run govulncheck
         uses: golang/govulncheck-action@v1
         with:
@@ -45,7 +45,7 @@ jobs:
     name: cargo deny advisories (src-tauri)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check Rust advisories
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
