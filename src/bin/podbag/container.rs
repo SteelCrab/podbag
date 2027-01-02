@@ -3,8 +3,9 @@
 use crate::args::{ExecArgs, parse_env, parse_signal};
 use crate::image::report;
 pub(crate) use podbag::client::time::human_duration;
+use podbag::shim::logbook::LogRecord;
 use podbag::{
-    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, LogLine, Status, Stream,
+    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, Status, Stream,
 };
 use std::io::Write;
 use std::time::Duration;
@@ -49,7 +50,7 @@ pub fn inspect(target: &str) -> i32 {
     0
 }
 
-fn log_batch<'a>(lines: &'a [LogLine], tail: &mut Option<usize>) -> &'a [LogLine] {
+fn log_batch<'a, T>(lines: &'a [T], tail: &mut Option<usize>) -> &'a [T] {
     // Only the first read is history, even if it was empty.
     let skip = tail.take().map_or(0, |n| lines.len().saturating_sub(n));
     &lines[skip..]
@@ -75,14 +76,14 @@ pub fn logs(target: &str, follow: bool, timestamps: bool, mut tail: Option<usize
             && handle
                 .info()
                 .is_ok_and(|i| i.state.status == Status::Running);
-        let lines = match follower.next_lines() {
+        let records = match follower.next_records() {
             Ok(l) => l,
             Err(e) => return report(&e),
         };
         match printer.write(
             &mut output_stream,
             &mut error_stream,
-            log_batch(&lines, &mut tail),
+            log_batch(&records, &mut tail),
         ) {
             Ok(()) => {}
             // The reader is gone (`podbag logs web | head`): nothing more to do.
@@ -118,32 +119,34 @@ fn write_log_failure(error_stream: &mut impl Write, e: &std::io::Error) -> std::
 /// `timestamps` is set.
 struct LogPrinter {
     timestamps: bool,
-    /// For stdout and stderr: whether the next record gets a time. The log splits a line
-    /// longer than [`podbag::shim::logbook::MAX_LINE`] into records marked `partial`, and
-    /// only the first of them gets the time, so the text of the line stays as it was.
-    /// Every other record gets its own, also one without a newline that ended a run.
-    at_line_start: [bool; 2],
+    /// For stdout and stderr: whether a record was written yet. The log splits a line
+    /// longer than [`podbag::shim::logbook::MAX_LINE`] into records, the later ones marked
+    /// `continued`, and only the first gets a time, so the text of the line stays as it
+    /// was. The first record written gets one also when it is a later part, as under
+    /// `--tail`.
+    started: [bool; 2],
 }
 
 impl LogPrinter {
     fn new(timestamps: bool) -> LogPrinter {
         LogPrinter {
             timestamps,
-            at_line_start: [true, true],
+            started: [false, false],
         }
     }
 
-    /// Write `lines` and flush both streams. Records that follow each other on one stream
+    /// Write `records` and flush both streams. Records that follow each other on one stream
     /// are written together; a stream is flushed before the other one is written to, so
     /// the two keep their order on a shared terminal.
     fn write(
         &mut self,
         output_stream: &mut impl Write,
         error_stream: &mut impl Write,
-        lines: &[podbag::LogLine],
+        records: &[LogRecord],
     ) -> std::io::Result<()> {
         let mut previous = None;
-        for line in lines {
+        for record in records {
+            let line = &record.line;
             if previous.is_some_and(|stream| stream != line.stream) {
                 match previous {
                     Some(Stream::Stdout) => output_stream.flush()?,
@@ -156,12 +159,12 @@ impl LogPrinter {
                 Stream::Stdout => (&mut *output_stream, 0),
                 Stream::Stderr => (&mut *error_stream, 1),
             };
-            if self.timestamps && self.at_line_start[index] {
+            if self.timestamps && !(record.continued && self.started[index]) {
                 target.write_all(line.time.as_bytes())?;
                 target.write_all(b" ")?;
             }
             target.write_all(line.log.as_bytes())?;
-            self.at_line_start[index] = !line.partial;
+            self.started[index] = true;
         }
         output_stream.flush()?;
         error_stream.flush()
@@ -448,21 +451,24 @@ pub(crate) fn print_table<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use podbag::LogLine;
     use podbag::state::State;
 
-    fn line(stream: Stream, time: &str, log: &str) -> LogLine {
-        LogLine {
-            log: log.into(),
-            stream,
-            time: time.into(),
-            partial: false,
+    fn line(stream: Stream, time: &str, log: &str) -> LogRecord {
+        LogRecord {
+            line: LogLine {
+                log: log.into(),
+                stream,
+                time: time.into(),
+            },
+            continued: false,
         }
     }
 
-    /// The first records of a line split at the log's record limit.
-    fn split(stream: Stream, time: &str, log: &str) -> LogLine {
-        LogLine {
-            partial: true,
+    /// A later record of a line split at the log's record limit.
+    fn continued(stream: Stream, time: &str, log: &str) -> LogRecord {
+        LogRecord {
+            continued: true,
             ..line(stream, time, log)
         }
     }
@@ -482,7 +488,7 @@ mod tests {
     /// What `printer` writes for each batch, on stdout and on stderr.
     fn written(
         printer: &mut LogPrinter,
-        batches: &[&[LogLine]],
+        batches: &[&[LogRecord]],
     ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
         let (mut output_stream, mut error_stream) = (Vec::new(), Vec::new());
         for batch in batches {
@@ -491,7 +497,7 @@ mod tests {
         Ok((output_stream, error_stream))
     }
 
-    fn sample() -> Vec<LogLine> {
+    fn sample() -> Vec<LogRecord> {
         vec![
             line(Stream::Stdout, "2026-12-11T00:00:00.123456789Z", "ready\n"),
             line(Stream::Stderr, "2026-12-11T00:00:01.5Z", "warn\r\n"),
@@ -524,11 +530,11 @@ mod tests {
         // stderr the line goes on between them, and under --follow across batches.
         let head = "x".repeat(podbag::shim::logbook::MAX_LINE);
         let first = [
-            split(Stream::Stdout, "2026-12-11T00:00:00Z", &head),
+            line(Stream::Stdout, "2026-12-11T00:00:00Z", &head),
             line(Stream::Stderr, "2026-12-11T00:00:01Z", "between\n"),
         ];
         let second = [
-            line(Stream::Stdout, "2026-12-11T00:00:02Z", "tail\n"),
+            continued(Stream::Stdout, "2026-12-11T00:00:02Z", "tail\n"),
             line(Stream::Stdout, "2026-12-11T00:00:03Z", "next\n"),
         ];
         let (output_stream, error_stream) =
@@ -536,6 +542,12 @@ mod tests {
         let expected = format!("2026-12-11T00:00:00Z {head}tail\n2026-12-11T00:00:03Z next\n");
         assert_eq!(output_stream, expected.as_bytes());
         assert_eq!(error_stream, b"2026-12-11T00:00:01Z between\n");
+        // --tail starts with the later part: it gets its own time.
+        let (output_stream, _) = written(&mut LogPrinter::new(true), &[&second])?;
+        assert_eq!(
+            output_stream,
+            b"2026-12-11T00:00:02Z tail\n2026-12-11T00:00:03Z next\n"
+        );
         Ok(())
     }
 

@@ -332,6 +332,10 @@ Podbag's Linux engine keeps a rotating local log. Both `podbag logs` and `docker
 read that copy. Set `--log-driver` on `run` or `create` to forward new lines as well.
 The engine connects to the destination from its own host or VM.
 
+The log stores a line longer than 16 KiB in parts. `podbag logs --timestamps` prints one
+time for such a line. In lines stored by an older podbag the parts are not marked, so each
+part gets its own time.
+
 ```sh
 podbag run --log-driver=syslog --log-opt syslog-address=udp://127.0.0.1:5514 \
   --log-opt syslog-facility=local0 --log-opt syslog-format=rfc5424 \

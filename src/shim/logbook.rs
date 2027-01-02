@@ -33,11 +33,18 @@ pub struct LogLine {
     pub log: String,
     pub stream: Stream,
     pub time: String,
-    /// The line goes on in the next record of its stream: it was split at [`MAX_LINE`].
-    /// A record without a newline that is not split ends the output of a run. Written only
-    /// when set, so other records keep Docker's keys.
+}
+
+/// A stored [`LogLine`], with what the log knows about its place in the output.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    #[serde(flatten)]
+    pub line: LogLine,
+    /// The record goes on with the line of the previous record of its stream, which was
+    /// split at [`MAX_LINE`] in the same run. Written only when set, so other records keep
+    /// Docker's keys. Records of an older podbag never have it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub partial: bool,
+    pub continued: bool,
 }
 
 /// Appends output to `log.json`, a line at a time. When the file passes the limit it
@@ -52,6 +59,8 @@ pub struct LogWriter {
     size: u64,
     limit: u64,
     partial: [Vec<u8>; 2],
+    /// For stdout and stderr: the last record was split, so the next one continues it.
+    split: [bool; 2],
     /// The kubelet's file, and the inode the writer has open.
     cri: Option<(PathBuf, u64)>,
     #[cfg(target_os = "linux")]
@@ -69,6 +78,7 @@ impl LogWriter {
             size,
             limit,
             partial: [Vec::new(), Vec::new()],
+            split: [false, false],
             #[cfg(target_os = "linux")]
             forward: None,
             cri: None,
@@ -89,6 +99,7 @@ impl LogWriter {
             size: 0,
             limit: u64::MAX,
             partial: [Vec::new(), Vec::new()],
+            split: [false, false],
             #[cfg(target_os = "linux")]
             forward: None,
             cri: Some((path.to_path_buf(), ino)),
@@ -115,20 +126,10 @@ impl LogWriter {
         }
     }
 
-    /// Add output. Complete lines are written now; a trailing partial line waits, in the
-    /// JSON log also one of exactly [`MAX_LINE`] bytes: only more output shows that it goes
-    /// on, and not that the run ends with it.
+    /// Add output. Complete lines are written now; a trailing partial line waits.
     /// A line reaches at most [`MAX_LINE`] bytes. JSON splits keep UTF-8 characters intact.
     pub fn write(&mut self, stream: Stream, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
-            // Only JSON decodes each record separately; CRI writes the original bytes, and
-            // never leaves a full line waiting.
-            if self.partial[stream as usize].len() == MAX_LINE {
-                let mut line = std::mem::take(&mut self.partial[stream as usize]);
-                let split = line.len() - incomplete_utf8_suffix_len(&line);
-                self.partial[stream as usize] = line.split_off(split);
-                self.emit(stream, &line)?;
-            }
             let partial = &mut self.partial[stream as usize];
             let room = MAX_LINE - partial.len();
             let chunk = &bytes[..bytes.len().min(room)];
@@ -138,9 +139,13 @@ impl LogWriter {
             };
             partial.extend_from_slice(&chunk[..end]);
             bytes = &bytes[end..];
-            let full = self.cri.is_some() && partial.len() == MAX_LINE;
-            if partial.last() == Some(&b'\n') || full {
-                let line = std::mem::take(partial);
+            if partial.last() == Some(&b'\n') || partial.len() == MAX_LINE {
+                let mut line = std::mem::take(partial);
+                // Only JSON decodes each record separately; CRI writes the original bytes.
+                if self.cri.is_none() && line.len() == MAX_LINE {
+                    let split = line.len() - incomplete_utf8_suffix_len(&line);
+                    *partial = line.split_off(split);
+                }
                 self.emit(stream, &line)?;
             }
         }
@@ -167,6 +172,8 @@ impl LogWriter {
             if !line.is_empty() {
                 self.emit_last(stream, &line)?;
             }
+            // What comes after the end of a run starts a line of its own.
+            self.split[stream as usize] = false;
         }
         #[cfg(target_os = "linux")]
         if let Some(forward) = &mut self.forward {
@@ -176,12 +183,12 @@ impl LogWriter {
     }
 
     fn emit(&mut self, stream: Stream, line: &[u8]) -> Result<()> {
-        // A line that reached the length limit without its end goes on in the next.
-        let full = line.last() == Some(&b'\n');
         if self.cri.is_some() {
+            // A line that reached the length limit without its end goes on in the next.
+            let full = line.last() == Some(&b'\n');
             return self.emit_cri(stream, line, full);
         }
-        self.emit_json(stream, line, !full)
+        self.emit_json(stream, line)
     }
 
     /// The last output of a stream, without its newline: a complete line for the kubelet
@@ -190,7 +197,7 @@ impl LogWriter {
         if self.cri.is_some() {
             return self.emit_cri(stream, line, true);
         }
-        self.emit_json(stream, line, false)
+        self.emit_json(stream, line)
     }
 
     fn emit_cri(&mut self, stream: Stream, line: &[u8], full: bool) -> Result<()> {
@@ -210,13 +217,15 @@ impl LogWriter {
         self.file.write_all(&text).map_err(|e| log_error(&path, e))
     }
 
-    fn emit_json(&mut self, stream: Stream, line: &[u8], partial: bool) -> Result<()> {
+    fn emit_json(&mut self, stream: Stream, line: &[u8]) -> Result<()> {
         let (secs, nanos) = now();
-        let entry = LogLine {
-            log: String::from_utf8_lossy(line).into_owned(),
-            stream,
-            time: rfc3339(secs, nanos),
-            partial,
+        let entry = LogRecord {
+            line: LogLine {
+                log: String::from_utf8_lossy(line).into_owned(),
+                stream,
+                time: rfc3339(secs, nanos),
+            },
+            continued: self.split[stream as usize],
         };
         let mut json = serde_json::to_string(&entry).unwrap_or_default();
         json.push('\n');
@@ -228,9 +237,10 @@ impl LogWriter {
             .write_all(json.as_bytes())
             .map_err(|e| log_error(&path, e))?;
         self.size += json.len() as u64;
+        self.split[stream as usize] = line.last() != Some(&b'\n');
         #[cfg(target_os = "linux")]
         if let Some(forward) = &mut self.forward {
-            forward.send(&entry);
+            forward.send(&entry.line);
         }
         Ok(())
     }
@@ -334,6 +344,12 @@ impl LogFollower {
     }
 
     pub fn next_lines(&mut self) -> Result<Vec<LogLine>> {
+        let records = self.next_records()?;
+        Ok(records.into_iter().map(|record| record.line).collect())
+    }
+
+    /// [`LogFollower::next_lines`], with which records continue a split line.
+    pub fn next_records(&mut self) -> Result<Vec<LogRecord>> {
         let mut out = Vec::new();
         let (current, previous) = (self.dir.join(CURRENT), self.dir.join(PREVIOUS));
         // Use a single open of the current file: rotation can change what the path
@@ -383,7 +399,7 @@ impl LogFollower {
         path: &Path,
         mut file: File,
         ino: u64,
-        out: &mut Vec<LogLine>,
+        out: &mut Vec<LogRecord>,
     ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
         let saved_offset = self
@@ -401,7 +417,7 @@ impl LogFollower {
         self.carry.extend_from_slice(&bytes);
         while let Some(pos) = self.carry.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.carry.drain(..=pos).collect();
-            if let Ok(entry) = serde_json::from_slice::<LogLine>(&line) {
+            if let Ok(entry) = serde_json::from_slice::<LogRecord>(&line) {
                 out.push(entry);
             }
         }
@@ -516,28 +532,66 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_ends_at_the_record_limit_ends_its_line()
+    fn only_the_later_records_of_a_split_line_are_continued()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        for (size, records) in [
+        for (size, run) in [
             (MAX_LINE - 1, vec![false]),
             (MAX_LINE, vec![false]),
-            (MAX_LINE + 1, vec![true, false]),
-            (2 * MAX_LINE, vec![true, false]),
-            (2 * MAX_LINE + 1, vec![true, true, false]),
+            (MAX_LINE + 1, vec![false, true]),
+            (2 * MAX_LINE, vec![false, true]),
+            (2 * MAX_LINE + 1, vec![false, true, true]),
         ] {
-            let tmp = tempfile::tempdir()?;
-            for _run in 0..2 {
+            // Each run has its own writer, or the same one goes on after a flush.
+            for same_writer in [false, true] {
+                let tmp = tempfile::tempdir()?;
                 let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
-                w.write(Stream::Stdout, &vec![b'A'; size])?;
-                w.flush_partial()?;
+                for _run in 0..2 {
+                    if !same_writer {
+                        w = LogWriter::open(tmp.path(), 1 << 20)?;
+                    }
+                    w.write(Stream::Stdout, &vec![b'A'; size])?;
+                    w.flush_partial()?;
+                }
+                let continued: Vec<bool> = LogFollower::new(tmp.path())
+                    .next_records()?
+                    .iter()
+                    .map(|record| record.continued)
+                    .collect();
+                assert_eq!(continued, run.repeat(2), "{size} bytes a run");
             }
-            let partial: Vec<bool> = LogFollower::new(tmp.path())
-                .next_lines()?
-                .iter()
-                .map(|line| line.partial)
-                .collect();
-            assert_eq!(partial, records.repeat(2), "{size} bytes a run");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_record_keeps_its_place_between_the_streams()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
+        w.write(Stream::Stdout, &[b'A'; MAX_LINE])?;
+        // Written at once: nothing shows yet that more follows.
+        assert_eq!(lines(tmp.path()).len(), 1);
+        w.write(Stream::Stderr, b"WARN\n")?;
+        w.write(Stream::Stdout, b"B\n")?;
+        w.flush_partial()?;
+        let records: Vec<(Stream, usize, bool)> = LogFollower::new(tmp.path())
+            .next_records()?
+            .iter()
+            .map(|r| (r.line.stream, r.line.log.len(), r.continued))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                (Stream::Stdout, MAX_LINE, false),
+                (Stream::Stderr, 5, false),
+                (Stream::Stdout, 2, true)
+            ]
+        );
+
+        // Other records keep Docker's keys.
+        let text = std::fs::read_to_string(tmp.path().join(CURRENT))?;
+        let marked: Vec<bool> = text.lines().map(|l| l.contains("continued")).collect();
+        assert_eq!(marked, [false, false, true]);
         Ok(())
     }
 
@@ -599,33 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn only_records_split_at_the_limit_are_partial()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
-        let mut long = vec![b'x'; MAX_LINE + 2];
-        long.push(b'\n');
-        w.write(Stream::Stdout, &long)?;
-        // The last output of a run, without its newline (`printf ready`).
-        w.write(Stream::Stdout, b"ready")?;
-        w.flush_partial()?;
-        let records: Vec<(usize, bool)> = read_logs(tmp.path())?
-            .iter()
-            .map(|l| (l.log.len(), l.partial))
-            .collect();
-        assert_eq!(records, [(MAX_LINE, true), (3, false), (5, false)]);
-
-        // Other records keep Docker's keys.
-        let text = std::fs::read_to_string(tmp.path().join(CURRENT))?;
-        let keys: Vec<usize> = text
-            .lines()
-            .map(|l| l.matches("\"partial\"").count())
-            .collect();
-        assert_eq!(keys, [1, 0, 0], "{text}");
-        Ok(())
-    }
-
-    #[test]
     fn follower_continues_across_rotation() {
         let tmp = tempfile::tempdir().unwrap();
         let mut w = LogWriter::open(tmp.path(), 200).unwrap();
@@ -683,7 +710,6 @@ mod tests {
             log: "two\n".into(),
             stream: Stream::Stdout,
             time: "2024-11-17T13:26:40Z".into(),
-            partial: false,
         })?;
         let (start, end) = second.split_at(second.len() / 2);
         let mut file = append(&current)?;

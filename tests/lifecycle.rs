@@ -447,6 +447,43 @@ fn logs_timestamps_give_each_run_its_time_at_the_record_limit()
 }
 
 #[test]
+fn logs_keep_a_full_record_before_later_output_of_the_other_stream()
+-> Result<(), Box<dyn std::error::Error>> {
+    const LIMIT: usize = podbag::shim::logbook::MAX_LINE;
+    let sb = Sandbox::new();
+    let rootfs = rootfs();
+    let print =
+        format!("head -c {LIMIT} /dev/zero | tr '\\000' A; sleep 0.3; echo WARN >&2; sleep 0.2");
+    ok(&podbag(
+        &sb,
+        &[
+            "run", "--name", "o", "--rootfs", &rootfs, "sh", "-c", &print,
+        ],
+    ));
+    wait_for_status(&sb, "o", "exited");
+
+    let last = podbag(&sb, &["logs", "--tail", "1", "o"]);
+    assert_eq!(stderr(&last), "WARN\n");
+    assert_eq!(ok(&last).len(), 0, "stdout came before");
+
+    // Both streams in one pipe, as `logs 2>&1`.
+    let (mut reader, writer) = std::io::pipe()?;
+    let mut child = {
+        let mut command = sb.podbag();
+        command
+            .args(["logs", "o"])
+            .stdout(writer.try_clone()?)
+            .stderr(writer);
+        command.spawn()?
+    };
+    let mut both = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut both)?;
+    assert!(child.wait()?.success());
+    assert!(both == format!("{}WARN\n", "A".repeat(LIMIT)), "order");
+    Ok(())
+}
+
+#[test]
 fn logs_report_write_failures_but_allow_closed_pipes() -> Result<(), Box<dyn std::error::Error>> {
     use std::fs::OpenOptions;
     let sb = Sandbox::new();
