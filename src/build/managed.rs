@@ -2,7 +2,10 @@
 
 use super::managed_worker::{Workspace, read_tail};
 use super::{BuildOptions, Built};
-use crate::image::{Image, reference::Reference};
+use crate::image::{
+    Image,
+    reference::{Reference, legacy_name},
+};
 use crate::{Error, ErrorKind, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -258,6 +261,13 @@ pub fn run(
                 if !names.contains(&name) {
                     Image::tag(&id, &name)?;
                     names.push(name);
+                }
+            }
+            // The archive has the `docker.io` name; what an earlier podbag stored for the
+            // name as written moves as well.
+            for name in &build.tags {
+                if legacy_name(name).is_some() {
+                    Image::tag(&id, name)?;
                 }
             }
             ResultOutput::Image(Built { id, names })

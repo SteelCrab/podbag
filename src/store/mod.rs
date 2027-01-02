@@ -24,7 +24,7 @@ pub mod zstd;
 
 use crate::config::{DEFAULT_COMPRESS_IDLE_AFTER, ImageCompression, ImageMount};
 use crate::image::manifest::{self, Compression};
-use crate::image::reference::Reference;
+use crate::image::reference::{Reference, legacy_name, stored_names};
 use crate::image::registry::{Registry, digest_mismatch};
 use crate::image::{DiskUsage, HistoryItem, ImageConfig, PruneReport, VerifyReport};
 use crate::paths::Dirs;
@@ -886,10 +886,9 @@ impl Store {
                 }
             }
         }
-        let found = match Reference::parse(name_or_digest) {
-            // A Docker Hub image an earlier podbag stored under `index.docker.io/…`.
-            Ok(reference) => std::iter::once(reference.name())
-                .chain(reference.legacy_names())
+        let found = match stored_names(name_or_digest) {
+            Ok(names) => names
+                .into_iter()
                 .find_map(|name| refs.get(&name).map(|entry| (name, entry))),
             Err(_) => refs
                 .get(name_or_digest)
@@ -968,6 +967,7 @@ impl Store {
             self.store_image(&r, registry, &resolved, progress)
                 .and_then(|leftovers| {
                     self.update_refs(|refs| {
+                        drop_legacy_name(refs, name);
                         refs.insert(
                             full_name.clone(),
                             RefEntry {
@@ -1355,6 +1355,7 @@ impl Store {
         let name = reference.name();
         let digest = record.digest;
         let replaced = self.update_refs(|refs| {
+            let legacy = drop_legacy_name(refs, target);
             let old = refs.insert(
                 name.clone(),
                 RefEntry {
@@ -1362,10 +1363,15 @@ impl Store {
                     last_used: now(),
                 },
             );
-            old.map(|o| o.digest)
+            let mut replaced: Vec<String> = legacy
+                .into_iter()
+                .chain(old.map(|o| o.digest))
                 .filter(|d| *d != digest && !refs.values().any(|r| r.digest == *d))
+                .collect();
+            replaced.dedup();
+            replaced
         })?;
-        if let Some(unnamed) = replaced {
+        for unnamed in replaced {
             if !in_use().contains_key(&unnamed) {
                 self.delete_image(&unnamed)?;
                 self.collect_garbage()?;
@@ -2347,6 +2353,7 @@ impl Store {
         write_json(&self.root.join("refs.json"), refs)
     }
 
+    #[cfg(test)]
     fn set_ref(&self, name: &str, digest: &str, last_used: u64) -> Result<()> {
         self.update_refs(|refs| {
             refs.insert(
@@ -2680,6 +2687,14 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A name written with `index.docker.io/` now goes to its `docker.io` name. Drop what an
+/// earlier podbag stored for it, or it would keep finding the old image. Returns that
+/// image's digest.
+fn drop_legacy_name(refs: &mut Refs, written: &str) -> Option<String> {
+    let old = refs.remove(&legacy_name(written)?)?;
+    Some(old.digest)
 }
 
 fn not_pulled(name: &str) -> Error {
@@ -3388,6 +3403,69 @@ mod tests {
             assert_eq!(name, "index.docker.io/alpine:old", "{spelling}");
             assert_eq!(found.digest, rec.digest, "{spelling}");
         }
+        Ok(())
+    }
+
+    /// A store of an earlier podbag with different images under both names of `alpine:old`:
+    /// the digests for `docker.io/library/` and for `index.docker.io/`.
+    fn with_both_names(s: &Store) -> Result<(String, String)> {
+        let hub = s.import_for_test("alpine:old", vec![file_layer(&[("x", b"1")])], 1)?;
+        let legacy = s.import_for_test("seed", vec![file_layer(&[("y", b"2")])], 2)?;
+        s.rename_ref_for_test(
+            "docker.io/library/seed:latest",
+            "index.docker.io/alpine:old",
+        )?;
+        Ok((hub.digest, legacy.digest))
+    }
+
+    #[test]
+    fn removing_one_of_two_docker_hub_names_keeps_the_other_image() -> Result<()> {
+        for (removed, kept, hub_goes) in [
+            ("index.docker.io/alpine:old", "alpine:old", false),
+            ("alpine:old", "index.docker.io/alpine:old", true),
+        ] {
+            let tmp = tempfile::tempdir().map_err(|e| io_error(Path::new("tempdir"), e))?;
+            let s = open(&tmp);
+            let (hub, legacy) = with_both_names(&s)?;
+            let (gone, stays) = if hub_goes {
+                (hub, legacy)
+            } else {
+                (legacy, hub)
+            };
+            assert_eq!(s.find(removed)?.1.digest, gone);
+            assert_eq!(s.find(kept)?.1.digest, stays);
+            s.remove_image(removed, &HashMap::new)?;
+            assert!(!s.image_dir(&gone).exists(), "{removed}");
+            assert_eq!(s.find(kept)?.1.digest, stays, "{removed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn naming_an_image_moves_the_name_an_earlier_podbag_stored() -> Result<()> {
+        let written = "index.docker.io/alpine:old";
+        for by_digest in [false, true] {
+            let tmp = tempfile::tempdir().map_err(|e| io_error(Path::new("tempdir"), e))?;
+            let s = open(&tmp);
+            let (_, legacy) = with_both_names(&s)?;
+            let new = s.import_for_test("new", vec![file_layer(&[("z", b"3")])], 3)?;
+            if by_digest {
+                s.name_image(&new.digest, &[written.to_string()], u64::MAX, &HashMap::new)?;
+            } else {
+                s.tag("new", written, &HashMap::new)?;
+            }
+            // Not the old image, which has no name left.
+            let (name, found) = s.find(written)?;
+            assert_eq!(name, "docker.io/library/alpine:old");
+            assert_eq!(found.digest, new.digest);
+            assert!(!s.image_dir(&legacy).exists());
+        }
+        // Without `index.docker.io/`, the other name stays.
+        let tmp = tempfile::tempdir().map_err(|e| io_error(Path::new("tempdir"), e))?;
+        let s = open(&tmp);
+        let (_, legacy) = with_both_names(&s)?;
+        s.tag("alpine:old", "alpine:old", &HashMap::new)?;
+        assert_eq!(s.find(written)?.1.digest, legacy);
         Ok(())
     }
 

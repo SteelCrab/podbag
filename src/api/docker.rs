@@ -4,11 +4,7 @@ use crate::state::{State, Status};
 
 /// The name the docker CLI shows: the default registry and `library/` left out.
 pub fn docker_image_name(full: &str) -> String {
-    let short = full
-        .strip_prefix("docker.io/library/")
-        .or_else(|| full.strip_prefix("docker.io/"))
-        .unwrap_or(full);
-    short.to_string()
+    crate::image::reference::familiar(full).to_string()
 }
 
 /// The repository part of a name, without its tag: `docker.io/library/alpine:3.22` → `alpine`.

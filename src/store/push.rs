@@ -50,7 +50,7 @@ impl Store {
         }
         // Shared: removals wait, so no layer or object goes during the push.
         let _shared = self.lock(false)?;
-        let (full, record) = self.find(&r.name())?;
+        let (full, record) = self.find(name)?;
         let scratch = self.scratch_dir(&format!("push.{}", std::process::id()));
         let result = self.push_locked(&r, &full, &record, registry, &scratch, progress);
         let _ = super::remove_tree(&scratch);

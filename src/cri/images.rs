@@ -3,7 +3,7 @@
 
 use super::pb;
 use crate::image::Image;
-use crate::image::reference::{Reference, is_digest};
+use crate::image::reference::{Reference, is_digest, stored_names};
 
 /// CRI images for the store's names, in the order of their first name.
 pub fn group(names: &[Image]) -> Vec<pb::Image> {
@@ -49,8 +49,8 @@ pub fn find<'a>(images: &'a [pb::Image], wanted: &str) -> Option<&'a pb::Image> 
     if is_digest(wanted) || (wanted.starts_with("sha256:") && wanted.len() >= 12) {
         return images.iter().find(|i| i.id.starts_with(wanted));
     }
-    if let Some(full) = full_tag(wanted) {
-        return images.iter().find(|i| i.repo_tags.contains(&full));
+    if let Some(tag) = stored_tag(images, wanted) {
+        return images.iter().find(|i| i.repo_tags.contains(&tag));
     }
     let reference = Reference::parse(wanted).ok()?;
     let digest = reference.digest.as_ref()?;
@@ -60,18 +60,17 @@ pub fn find<'a>(images: &'a [pb::Image], wanted: &str) -> Option<&'a pb::Image> 
         .find(|i| i.repo_digests.contains(&format!("{repo}@{digest}")) || &i.id == digest)
 }
 
-/// The full tagged name for a name without a digest (`nginx` →
-/// `docker.io/library/nginx:latest`); `None` for IDs and names with a digest.
-pub fn full_tag(wanted: &str) -> Option<String> {
-    if wanted.starts_with("sha256:") {
+/// The stored tag a kubelet means by a name without a digest (`nginx` →
+/// `docker.io/library/nginx:latest`, or the `index.docker.io` name of an earlier podbag);
+/// `None` for IDs, names with a digest and names that are not stored.
+pub fn stored_tag(images: &[pb::Image], wanted: &str) -> Option<String> {
+    if wanted.starts_with("sha256:") || wanted.contains('@') {
         return None;
     }
-    let reference = Reference::parse(wanted).ok()?;
-    match (&reference.digest, &reference.tag) {
-        (Some(_), _) => None,
-        (None, Some(_)) => Some(reference.name()),
-        (None, None) => Some(format!("{}:latest", reference.name())),
-    }
+    stored_names(wanted)
+        .ok()?
+        .into_iter()
+        .find(|name| images.iter().any(|i| i.repo_tags.contains(name)))
 }
 
 /// The name without its tag: `docker.io/library/nginx:1.25` → `docker.io/library/nginx`.
@@ -175,16 +174,38 @@ mod tests {
 
     #[test]
     fn names_a_tag_only_for_names_without_a_digest() {
+        let images = group(&[
+            image("docker.io/library/nginx:latest", A, None),
+            image("localhost:5000/app:v1", B, None),
+        ]);
+        let tag = |w: &str| stored_tag(&images, w);
         assert_eq!(
-            full_tag("nginx").as_deref(),
+            tag("nginx").as_deref(),
             Some("docker.io/library/nginx:latest")
         );
         assert_eq!(
-            full_tag("localhost:5000/app:v1").as_deref(),
+            tag("localhost:5000/app:v1").as_deref(),
             Some("localhost:5000/app:v1")
         );
-        assert_eq!(full_tag(A), None);
-        assert_eq!(full_tag(&format!("nginx@{A}")), None);
+        assert_eq!(tag("nginx:1.25"), None);
+        assert_eq!(tag(A), None);
+        assert_eq!(tag(&format!("nginx@{A}")), None);
+    }
+
+    #[test]
+    fn finds_names_an_earlier_podbag_stored_for_index_docker_io() {
+        let old = image("index.docker.io/nginx:1", A, None);
+        let images = group(std::slice::from_ref(&old));
+        for wanted in ["index.docker.io/nginx:1", "docker.io/library/nginx:1"] {
+            assert_eq!(find(&images, wanted).map(|i| i.id.as_str()), Some(A));
+            assert_eq!(stored_tag(&images, wanted), Some(old.name.clone()));
+        }
+        // Next to another image under the `docker.io` name, each name finds its own.
+        let images = group(&[image("docker.io/library/nginx:1", B, None), old]);
+        let id = |w: &str| find(&images, w).map(|i| i.id.as_str());
+        assert_eq!(id("index.docker.io/nginx:1"), Some(A));
+        assert_eq!(id("docker.io/library/nginx:1"), Some(B));
+        assert_eq!(id("nginx:1"), Some(B));
     }
 
     #[test]

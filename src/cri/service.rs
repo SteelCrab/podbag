@@ -473,7 +473,7 @@ pub fn find_image(wanted: &str) -> Result<Image, Status> {
         )
     })?;
     // The name asked for when it is one of the image's; any of its names otherwise.
-    let tag = images::full_tag(wanted).filter(|t| found.repo_tags.contains(t));
+    let tag = images::stored_tag(&grouped, wanted);
     all.into_iter()
         .filter(|i| i.digest == found.id)
         .find(|i| tag.as_ref().is_none_or(|t| &i.name == t))
@@ -560,7 +560,7 @@ fn remove_image(r: pb::RemoveImageRequest) -> Result<pb::RemoveImageResponse, St
     };
     // By name, that name; by ID or digest, every stored name of the image (names with a
     // digest are not among its tags).
-    let names = match images::full_tag(&wanted) {
+    let names = match images::stored_tag(&all, &wanted) {
         Some(tag) => vec![tag],
         None => Image::list()
             .map_err(|e| status_of(&e))?
