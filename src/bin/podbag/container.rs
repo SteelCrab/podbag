@@ -2,8 +2,9 @@
 
 use crate::args::{ExecArgs, parse_env, parse_signal};
 use crate::image::report;
+pub(crate) use podbag::client::time::human_duration;
 use podbag::{
-    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, Status, Stream,
+    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, LogLine, Status, Stream,
 };
 use std::io::Write;
 use std::time::Duration;
@@ -18,23 +19,7 @@ pub fn ps(all: bool, quiet: bool) -> i32 {
         return 0;
     }
     let now = podbag::state::now();
-    let rows: Vec<[String; 7]> = list
-        .iter()
-        .map(|c| {
-            [
-                c.id[..12].to_string(),
-                short_image(&c.image),
-                command(c),
-                format!(
-                    "{} ago",
-                    human_duration(now.saturating_sub(c.state.created))
-                ),
-                status(c, now),
-                ports(c),
-                c.name.clone(),
-            ]
-        })
-        .collect();
+    let rows: Vec<[String; 7]> = list.iter().map(|c| row(c, now)).collect();
     print_table(
         &[
             "CONTAINER ID",
@@ -64,7 +49,13 @@ pub fn inspect(target: &str) -> i32 {
     0
 }
 
-pub fn logs(target: &str, follow: bool) -> i32 {
+fn log_batch<'a>(lines: &'a [LogLine], tail: &mut Option<usize>) -> &'a [LogLine] {
+    // Only the first read is history, even if it was empty.
+    let skip = tail.take().map_or(0, |n| lines.len().saturating_sub(n));
+    &lines[skip..]
+}
+
+pub fn logs(target: &str, follow: bool, mut tail: Option<usize>) -> i32 {
     let handle = match ContainerHandle::get(target) {
         Ok(h) => h,
         Err(e) => return report(&e),
@@ -83,7 +74,7 @@ pub fn logs(target: &str, follow: bool) -> i32 {
             Ok(l) => l,
             Err(e) => return report(&e),
         };
-        for line in &lines {
+        for line in log_batch(&lines, &mut tail) {
             let _ = match line.stream {
                 Stream::Stdout => std::io::stdout().write_all(line.log.as_bytes()),
                 Stream::Stderr => std::io::stderr().write_all(line.log.as_bytes()),
@@ -295,8 +286,8 @@ pub(crate) fn short_image(image: &str) -> String {
         .to_string()
 }
 
-fn command(c: &ContainerInfo) -> String {
-    let full = c.command.join(" ");
+fn command(args: &[String]) -> String {
+    let full = args.join(" ").replace('\r', "\\r").replace('\n', "\\n");
     let short: String = full.chars().take(20).collect();
     if full.chars().count() > 20 {
         format!("\"{short}…\"")
@@ -327,6 +318,22 @@ fn ports(c: &ContainerInfo) -> String {
         .join(", ")
 }
 
+/// One ps table row: id, image, command, created age, status, ports, name.
+fn row(c: &ContainerInfo, now: u64) -> [String; 7] {
+    [
+        c.id[..12].to_string(),
+        short_image(&c.image),
+        command(&c.command),
+        format!(
+            "{} ago",
+            human_duration(now.saturating_sub(c.state.created))
+        ),
+        status(c, now),
+        ports(c),
+        c.name.clone(),
+    ]
+}
+
 fn status(c: &ContainerInfo, now: u64) -> String {
     match c.state.status {
         Status::Created => "Created".to_string(),
@@ -350,24 +357,151 @@ fn status(c: &ContainerInfo, now: u64) -> String {
     }
 }
 
-/// Docker's wording for a duration in seconds.
-pub(crate) fn human_duration(secs: u64) -> String {
-    match secs {
-        0 => "Less than a second".to_string(),
-        1 => "1 second".to_string(),
-        2..60 => format!("{secs} seconds"),
-        60..120 => "About a minute".to_string(),
-        120..3600 => format!("{} minutes", secs / 60),
-        3600..7200 => "About an hour".to_string(),
-        7200..172_800 => format!("{} hours", secs / 3600),
-        _ => format!("{} days", secs / 86_400),
-    }
-}
-
 /// The container tables: cells separated by three spaces.
 pub(crate) fn print_table<const N: usize>(
     header: &[&str; N],
     rows: &[[String; N]],
 ) -> podbag::Result<()> {
     crate::table::print_table(header, rows, "   ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use podbag::state::State;
+
+    #[test]
+    fn command_preview_keeps_multiline_arguments_on_one_row() {
+        let args = vec!["echo".to_string(), "one\ntwo".to_string()];
+        assert_eq!(command(&args), r#""echo one\ntwo""#);
+        assert_eq!(args[1], "one\ntwo");
+
+        let args = vec!["echo".to_string(), "one\r\ntwo".to_string()];
+        assert_eq!(command(&args), r#""echo one\r\ntwo""#);
+        assert_eq!(args[1], "one\r\ntwo");
+
+        let args = vec!["echo".to_string(), "one two".to_string()];
+        assert_eq!(command(&args), r#""echo one two""#);
+    }
+
+    #[test]
+    fn command_preview_shortens_after_escaping_line_breaks() {
+        let args = vec!["echo".to_string(), "1234567890\nabcdef".to_string()];
+        assert_eq!(command(&args), r#""echo 1234567890\nabc…""#);
+        assert_eq!(args[1], "1234567890\nabcdef");
+    }
+
+    fn state(status: Status, created: u64, started: Option<u64>) -> State {
+        State {
+            status,
+            pid: None,
+            pid_start: None,
+            shim_pid: None,
+            exit_code: None,
+            created,
+            started,
+            finished: None,
+            cgroup: None,
+            oom: None,
+            ip: None,
+            network_inode: None,
+            ports: vec![],
+            paused: false,
+        }
+    }
+
+    fn info(state: State) -> ContainerInfo {
+        ContainerInfo {
+            id: "0123456789abcdef".to_string(),
+            name: "c".to_string(),
+            image: "docker.io/library/alpine".to_string(),
+            command: vec!["sh".to_string()],
+            state,
+            mounts: vec![],
+            restart_count: 0,
+            health: None,
+        }
+    }
+
+    #[test]
+    fn ps_row_uses_shared_duration_at_90_minutes() {
+        // 90 minutes: the shared formatter reports "2 hours".
+        let now = 10_000_000;
+        let mut c = info(state(Status::Created, now - 90 * 60, None));
+        c.command = vec!["echo".into(), "a\nb".into()];
+        assert_eq!(row(&c, now)[2], r#""echo a\nb""#);
+        assert_eq!(row(&c, now)[3], "2 hours ago");
+        assert_eq!(row(&c, now)[4], "Created");
+    }
+
+    #[test]
+    fn status_of_running_90_minutes_uses_shared_duration() {
+        let now = 10_000_000;
+        let c = info(state(Status::Running, now, Some(now - 90 * 60)));
+        assert_eq!(row(&c, now)[4], "Up 2 hours");
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use podbag::LogFollower;
+    use podbag::shim::logbook::{LOG_FILE_LIMIT, LogWriter};
+
+    #[test]
+    fn tail_limits_only_the_saved_log_lines() -> Result<(), Box<dyn std::error::Error>> {
+        for (mut tail, expected) in [
+            (None, "one\ntwo\nthree\n"),
+            (Some(5), "one\ntwo\nthree\n"),
+            (Some(2), "two\nthree\n"),
+            (Some(0), ""),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+            writer.write(Stream::Stdout, b"one\n")?;
+            writer.write(Stream::Stderr, b"two\n")?;
+            writer.write(Stream::Stdout, b"three\n")?;
+            let mut follower = LogFollower::new(tmp.path());
+            let mut read = || -> podbag::Result<String> {
+                Ok(log_batch(&follower.next_lines()?, &mut tail)
+                    .iter()
+                    .map(|line| line.log.as_str())
+                    .collect())
+            };
+            assert_eq!(read()?, expected);
+            writer.write(Stream::Stdout, b"four\n")?;
+            assert_eq!(read()?, "four\n");
+            assert_eq!(read()?, "");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_does_not_replay_history_during_rotation() -> Result<(), Box<dyn std::error::Error>> {
+        for (mut tail, expected) in [(Some(0), ""), (Some(1), "two\n")] {
+            let tmp = tempfile::tempdir()?;
+            let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+            writer.write(Stream::Stdout, b"one\n")?;
+            writer.write(Stream::Stderr, b"two\n")?;
+            drop(writer);
+            // Poll between the writer's rename and the creation of the new log.
+            std::fs::rename(tmp.path().join("log.json"), tmp.path().join("log.json.1"))?;
+
+            let mut follower = LogFollower::new(tmp.path());
+            let mut read = || -> podbag::Result<String> {
+                Ok(log_batch(&follower.next_lines()?, &mut tail)
+                    .iter()
+                    .map(|line| line.log.as_str())
+                    .collect())
+            };
+            assert_eq!(read()?, expected);
+            assert_eq!(read()?, "");
+
+            let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+            writer.write(Stream::Stdout, b"three\n")?;
+            assert_eq!(read()?, "three\n");
+            assert_eq!(read()?, "");
+        }
+        Ok(())
+    }
 }

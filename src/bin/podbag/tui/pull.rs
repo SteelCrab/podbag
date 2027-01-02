@@ -77,6 +77,14 @@ impl PullForm {
 
 impl App {
     pub(super) fn pull_key(&mut self, key: KeyEvent, mut form: PullForm) -> Effect {
+        if matches!(key.code, KeyCode::Enter | KeyCode::F(3) | KeyCode::Down)
+            && podbag::client::registries::host_port_error(&form.host).is_some()
+        {
+            form.error = Some(self.appearance.text("pull.invalidPort"));
+            form.on_host = true;
+            self.mode = Mode::Pull(form);
+            return Effect::None;
+        }
         let effect = match key.code {
             KeyCode::F(2) => return Effect::ChooseRegistry,
             KeyCode::F(3) => return Effect::RegistryLogin(form.place()),
@@ -156,6 +164,7 @@ impl App {
                     return Effect::None;
                 }
                 if form.on_host {
+                    form.error = None;
                     Effect::None
                 } else {
                     form.chosen = None;
@@ -296,6 +305,25 @@ mod tests {
         assert_eq!(
             app.on_key(code(KeyCode::Tab)),
             Effect::Login(Location::DockerHub)
+        );
+    }
+
+    #[test]
+    fn an_invalid_registry_port_keeps_the_host_editable() {
+        let mut app = open();
+        app.on_key(code(KeyCode::BackTab));
+        type_text(&mut app, "registry.example.com:65536");
+        for key in [KeyCode::Enter, KeyCode::F(3), KeyCode::Down] {
+            assert_eq!(app.on_key(code(key)), Effect::None);
+            assert!(matches!(&app.mode, Mode::Pull(form) if form.on_host));
+            assert!(screen(&mut app).contains("1-65535"));
+        }
+        app.on_key(code(KeyCode::Backspace));
+        type_text(&mut app, "5");
+        assert!(!screen(&mut app).contains("1-65535"));
+        assert_eq!(
+            app.on_key(code(KeyCode::Enter)),
+            Effect::Login(Location::Custom("registry.example.com:65535".into()))
         );
     }
 

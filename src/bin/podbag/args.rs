@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "podbag", version, about)]
@@ -97,7 +97,11 @@ pub enum Cmd {
         no_trunc: bool,
     },
     /// List stored images
-    Images,
+    Images {
+        /// Print only the full digest of each image, once per image
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Find programs in an image that cannot run (wrong C library or CPU)
     CheckImage { image: String },
     /// Show information about the podbag engine and its containers and images
@@ -181,6 +185,9 @@ pub enum Cmd {
         /// Keep printing new output until the container ends
         #[arg(short, long)]
         follow: bool,
+        /// Show only the last N saved lines before following new output
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
         container: String,
     },
     /// Remove containers
@@ -407,6 +414,15 @@ pub enum Cmd {
     },
 }
 
+/// How `image history` prints its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HistoryFormat {
+    /// The aligned table the command has always printed
+    Table,
+    /// One JSON array of the rows, with full IDs and commands
+    Json,
+}
+
 #[derive(Subcommand)]
 pub enum ImageCmd {
     /// Import a root filesystem tar from a file, URL, or stdin (-)
@@ -426,6 +442,9 @@ pub enum ImageCmd {
         /// Print full image IDs and commands
         #[arg(long)]
         no_trunc: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = HistoryFormat::Table)]
+        format: HistoryFormat,
         image: String,
     },
 }
@@ -502,6 +521,8 @@ pub enum LabCmd {
     /// Open a shell in a new temporary practice store
     Start {
         module: Option<String>,
+        /// Select the lesson language (for example, ko). Defaults to LANG.
+        /// Lessons without a matching translation use English.
         #[arg(long)]
         lang: Option<String>,
         #[arg(long, hide = true)]
@@ -1171,6 +1192,9 @@ pub struct RunArgs {
     /// Set an environment variable (NAME=VALUE, or NAME to copy it from this shell)
     #[arg(short = 'e', long = "env")]
     pub env: Vec<String>,
+    /// Read UTF-8 KEY=VALUE entries from a file (repeatable, overridden by --env)
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<std::path::PathBuf>,
     /// Working directory inside the container
     #[arg(short = 'w', long = "workdir")]
     pub workdir: Option<String>,

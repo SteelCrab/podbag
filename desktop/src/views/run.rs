@@ -161,17 +161,6 @@ pub fn port_number(text: &str) -> Option<u16> {
     text.parse::<u16>().ok().filter(|n| *n >= 1)
 }
 
-/// `/…`, `\\…` or `C:\…`.
-fn is_host_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.starts_with('/')
-        || s.starts_with("\\\\")
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
-}
-
 /// A letter or digit, then letters, digits, `_`, `.` or `-`.
 fn plain_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -365,17 +354,18 @@ impl RunForm {
             if source.is_empty() && target.is_empty() {
                 continue;
             }
-            if !is_host_path(source) && !plain_name(source) {
+            let mount = VolumeMount {
+                source: source.into(),
+                target: target.into(),
+                read_only: row.read_only,
+            };
+            if !mount.is_host_path() && (source.len() < 2 || !plain_name(source)) {
                 return Err(bad(row.source.id, "run.error.volumeSource"));
             }
             if !target.starts_with('/') || target == "/" {
                 return Err(bad(row.target.id, "run.error.volumeTarget"));
             }
-            spec.volumes.push(VolumeMount {
-                source: source.into(),
-                target: target.into(),
-                read_only: row.read_only,
-            });
+            spec.volumes.push(mount);
         }
         spec.command = split_command(self.command.content())
             .ok_or_else(|| bad(COMMAND, "run.error.command"))?;
@@ -1132,10 +1122,22 @@ mod tests {
         for bad in ["", "0", "70000", "8o", "-1", " 80"] {
             assert_eq!(port_number(bad), None, "{bad}");
         }
-        assert!(
-            is_host_path("/Users/me") && is_host_path("C:\\site") && is_host_path("\\\\host\\x")
-        );
-        assert!(!is_host_path("./site") && !is_host_path("site"));
+        for (source, host) in [
+            ("/Users/me", true),
+            (r"C:\site", true),
+            ("p:/Sample Files/site", true),
+            (r"\\host\x", true),
+            ("C:site", false),
+            ("1:/site", false),
+            ("./site", false),
+            ("site", false),
+        ] {
+            let mount = VolumeMount {
+                source: source.into(),
+                ..VolumeMount::default()
+            };
+            assert_eq!(mount.is_host_path(), host, "{source}");
+        }
         assert!(plain_name("site") && !plain_name("./site") && !plain_name("-x"));
     }
 }

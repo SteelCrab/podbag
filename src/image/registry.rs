@@ -125,7 +125,7 @@ impl Registry {
     /// answering its challenge. Returns the identity token the registry gave, if any, to
     /// keep instead of the password.
     pub fn login(&mut self, registry: &str) -> Result<Option<String>> {
-        let registry = super::auth::registry_of(registry);
+        let registry = super::auth::checked_registry(registry)?;
         let host = reference::api_host(&registry).to_string();
         let url = format!("{}://{host}/v2/", scheme(&registry));
         self.offline = true;

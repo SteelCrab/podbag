@@ -54,7 +54,7 @@ impl Ignore {
             };
             patterns.push(Pattern {
                 exclusion,
-                tokens: compile(&cleaned),
+                tokens: compile(&cleaned, true),
             });
         }
         Ignore { patterns }
@@ -97,7 +97,7 @@ impl Ignore {
 
 /// Go's filepath.Match for one path (`*` and `?` stop at `/`), as `COPY` sources use it.
 pub fn glob(pattern: &str, path: &str) -> bool {
-    matches(&compile(pattern), &path.chars().collect::<Vec<_>>())
+    matches(&compile(pattern, false), &path.chars().collect::<Vec<_>>())
 }
 
 /// True when a `COPY` source has wildcards.
@@ -130,7 +130,7 @@ pub fn clean(path: &str) -> String {
     }
 }
 
-fn compile(pattern: &str) -> Vec<Token> {
+fn compile(pattern: &str, globstar: bool) -> Vec<Token> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -138,7 +138,7 @@ fn compile(pattern: &str) -> Vec<Token> {
         let c = chars[i];
         i += 1;
         match c {
-            '*' if chars.get(i) == Some(&'*') => {
+            '*' if globstar && chars.get(i) == Some(&'*') => {
                 i += 1;
                 if chars.get(i) == Some(&'/') {
                     i += 1;
@@ -149,7 +149,14 @@ fn compile(pattern: &str) -> Vec<Token> {
                     Token::Dirs
                 });
             }
-            '*' => tokens.push(Token::Star),
+            '*' => {
+                if !globstar {
+                    while chars.get(i) == Some(&'*') {
+                        i += 1;
+                    }
+                }
+                tokens.push(Token::Star);
+            }
             '?' => tokens.push(Token::One),
             '\\' if i < chars.len() => {
                 tokens.push(Token::Char(chars[i]));
@@ -181,38 +188,57 @@ fn compile(pattern: &str) -> Vec<Token> {
     tokens
 }
 
-fn matches(tokens: &[Token], text: &[char]) -> bool {
-    let Some((first, rest)) = tokens.split_first() else {
-        return text.is_empty();
-    };
-    match first {
-        Token::Char(c) => text.first() == Some(c) && matches(rest, &text[1..]),
-        Token::One => text.first().is_some_and(|c| *c != '/') && matches(rest, &text[1..]),
-        Token::Class { negated, ranges } => {
-            text.first().is_some_and(|c| {
-                *c != '/' && ranges.iter().any(|(lo, hi)| lo <= c && c <= hi) != *negated
-            }) && matches(rest, &text[1..])
-        }
-        Token::Star => {
-            let mut n = 0;
-            loop {
-                if matches(rest, &text[n..]) {
+fn matches(mut tokens: &[Token], mut text: &[char]) -> bool {
+    // Once a second star matches, it can absorb any extra characters in this
+    // component. Retry only the latest star instead of every earlier split.
+    let mut star = None;
+    loop {
+        match tokens.split_first() {
+            None if text.is_empty() => return true,
+            Some((Token::All, _)) => return true,
+            Some((Token::Star, rest)) => {
+                star = Some((rest, text));
+                tokens = rest;
+                continue;
+            }
+            // Only .dockerignore has this token. Try zero or more directories.
+            Some((Token::Dirs, rest)) => {
+                if matches(rest, text)
+                    || text
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &c)| c == '/' && matches(rest, &text[i + 1..]))
+                {
                     return true;
                 }
-                if n >= text.len() || text[n] == '/' {
-                    return false;
+            }
+            Some((token, rest)) if !text.is_empty() => {
+                let c = text[0];
+                let hit = match token {
+                    Token::Char(expected) => c == *expected,
+                    Token::One => c != '/',
+                    Token::Class { negated, ranges } => {
+                        c != '/' && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
+                    }
+                    _ => unreachable!("wildcards handled above"),
+                };
+                if hit {
+                    tokens = rest;
+                    text = &text[1..];
+                    continue;
                 }
-                n += 1;
             }
+            _ => {}
         }
-        // `(.*/)?`: nothing, or anything that ends with `/`.
-        Token::Dirs => {
-            if matches(rest, text) {
-                return true;
-            }
-            (0..text.len()).any(|i| text[i] == '/' && matches(rest, &text[i + 1..]))
+        let Some((rest, [first, more @ ..])) = star else {
+            return false;
+        };
+        if *first == '/' {
+            return false;
         }
-        Token::All => true,
+        tokens = rest;
+        text = more;
+        star = Some((rest, more));
     }
 }
 
@@ -298,6 +324,20 @@ mod tests {
         for (pattern, path, want) in cases {
             assert_eq!(one(pattern, path), *want, "{pattern:?} against {path:?}");
         }
+    }
+
+    #[test]
+    fn copy_stars_retry_only_within_their_component() {
+        let pattern = format!("src/{}**b", "**a".repeat(32));
+        let stem = "a".repeat(80);
+        assert!(!glob(&pattern, &format!("src/{stem}")));
+        assert!(glob(&pattern, &format!("src/{stem}b")));
+        assert!(!glob(&pattern, &format!("src/{stem}/b")));
+        assert!(glob("s**c/**[a-z]?.txt", "src/guide日.txt"));
+        assert!(!glob("s**c/**[a-z]?.txt", "src/sub/guide日.txt"));
+        assert!(glob("a***b", "ab"));
+        assert!(glob(r"a\**b", "a*bcdb"));
+        assert!(Ignore::parse("src/**/*.txt").excludes("src/a/b/c.txt"));
     }
 
     /// Docker's exclusion cases (TestMatchesWithMalformedPatterns aside).

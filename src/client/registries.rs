@@ -7,6 +7,7 @@ use super::choice::{docker_config_dir, find_tool};
 use super::registry_presets::PRESETS;
 pub use super::registry_presets::RegistryPreset;
 use super::run::{self, Run};
+use crate::image::auth::{key_of, normalized_host as normalize};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -275,25 +276,18 @@ pub fn registry_host(reference: &str) -> String {
     }
 }
 
-/// A server as written in config.json (`https://index.docker.io/v1/`, `ghcr.io`) as a
-/// plain host; Docker Hub's names are all `docker.io`.
-fn normalize(server: &str) -> String {
-    let s = server.trim();
-    let lower = s.to_ascii_lowercase();
-    let s = if lower.starts_with("https://") {
-        &s[8..]
-    } else if lower.starts_with("http://") {
-        &s[7..]
-    } else {
-        s
-    };
-    let host = s.split('/').next().unwrap_or("").to_ascii_lowercase();
-    match host.as_str() {
-        "index.docker.io" | "registry-1.docker.io" | "registry.hub.docker.com" => {
-            "docker.io".into()
-        }
-        _ => host,
+/// Report an invalid explicit port. An unbracketed IPv6 address has no port.
+pub fn host_port_error(host: &str) -> Option<String> {
+    let host = normalize(host);
+    let (_, port) = host.rsplit_once(':')?;
+    if (host.starts_with('[') && host.ends_with(']')) || host.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return None;
     }
+    if port.bytes().all(|b| b.is_ascii_digit()) && matches!(port.parse::<u16>(), Ok(1..)) {
+        return None;
+    }
+    Some("Enter a registry port in the range 1-65535".into())
 }
 
 /// The docker CLI's config folder for this user (`DOCKER_CONFIG`, else `~/.docker`).
@@ -396,7 +390,13 @@ fn logins_with(run: &Run, config_dir: &Path) -> Vec<(String, String)> {
         for (server, entry) in auths {
             // Only the user name is kept.
             if let Some((user, _)) = decode_auth(entry) {
-                found.insert(normalize(server), user);
+                let host = normalize(server);
+                // Match the order used for pulls when several URL spellings coexist.
+                if server == &key_of(&host) {
+                    found.insert(host, user);
+                } else {
+                    found.entry(host).or_insert(user);
+                }
             }
         }
     }
@@ -425,20 +425,21 @@ fn logins_with(run: &Run, config_dir: &Path) -> Vec<(String, String)> {
 fn registry_auth_with(run: &Run, config_dir: &Path, reference: &str) -> Option<String> {
     let config = read_config(config_dir);
     let host = registry_host(reference);
+    if host.is_empty() {
+        return None;
+    }
+    let preferred = key_of(&host);
     let keys_of = |section: &str| -> Vec<String> {
-        config[section]
+        let mut keys: Vec<String> = config[section]
             .as_object()
             .map(|m| m.keys().filter(|k| normalize(k) == host).cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        keys.sort_by_key(|key| key != &preferred);
+        keys
     };
-    // The server as the config writes it; Docker Hub's name in the docker CLI.
     let mut servers = keys_of("credHelpers");
     servers.extend(keys_of("auths"));
-    servers.push(if host == "docker.io" {
-        "https://index.docker.io/v1/".into()
-    } else {
-        host.clone()
-    });
+    servers.push(preferred);
     let mut seen = std::collections::HashSet::new();
     servers.retain(|s| seen.insert(s.clone()));
     let helper_of = |server: &str| {
@@ -680,6 +681,38 @@ mod tests {
     }
 
     #[test]
+    fn ports_are_in_range_and_ipv6_without_a_port_stays_valid() {
+        for host in [
+            "registry.example.com",
+            "registry.example.com:1",
+            "localhost:65535",
+            "https://registry.example.com:5000/v2/",
+            "[::1]:5000",
+            "[::1]",
+            "2001:db8::0",
+            "2001:db8::1234",
+        ] {
+            assert_eq!(host_port_error(host), None, "{host}");
+        }
+        for host in [
+            "registry.example.com:65536",
+            "registry.example.com:0",
+            "[::1]:65536",
+            "https://registry.example.com:99999/",
+            "registry.example.com:65536#stable",
+            "localhost:12345678912345678912345",
+            "registry.example.com:abc",
+            "registry.example.com:65536]",
+            "localhost:",
+        ] {
+            assert!(
+                host_port_error(host).is_some_and(|e| e.contains("1-65535")),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
     fn hints_for_cloud_registries() {
         let ecr = Location::Ecr("1.dkr.ecr.eu-west-1.amazonaws.com".into());
         assert_eq!(
@@ -796,6 +829,47 @@ mod tests {
                 _ => panic!("unexpected {args:?}"),
             }
         }
+    }
+
+    #[test]
+    fn custom_host_discards_the_fragment_before_qualifying_an_image() {
+        let blank = Location::Custom(String::new());
+        for server in [
+            "HTTPS://Registry.Example.com#stable",
+            "https://registry.example.com/#stable",
+            "registry.example.com?tag=a",
+        ] {
+            let location = blank.with_host(server);
+            assert_eq!(location.host(), "registry.example.com");
+            assert_eq!(location.qualify("app:1"), "registry.example.com/app:1");
+        }
+        assert_eq!(blank.with_host("https://#stable").host(), "");
+    }
+
+    #[test]
+    fn exact_registry_login_wins_over_a_url_alias() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let entry = |name: &str| {
+            serde_json::json!({
+                "auth": b64(format!("{name}:{}", secret(1)).as_bytes(), false)
+            })
+        };
+        let json = serde_json::json!({"auths": {
+            "https://registry.example.com#stable": entry("alias"),
+            "registry.example.com": entry("primary"),
+            "registry.example.com?channel=preview": entry("query")
+        }});
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&json)?)?;
+        let run = helpers(vec![], Arc::default());
+        let selected = logins_with(&run, dir.path());
+        assert_eq!(
+            selected,
+            [("registry.example.com".into(), "primary".into())]
+        );
+        let header = registry_auth_with(&run, dir.path(), "registry.example.com/team/app")
+            .ok_or("missing registry login")?;
+        assert_eq!(decode_auth(&header)["username"], "primary");
+        Ok(())
     }
 
     #[test]

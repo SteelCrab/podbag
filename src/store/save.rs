@@ -498,14 +498,7 @@ mod tests {
         source.import_for_test("app:1", vec![payload], 1)?;
 
         let legacy_name = "docker.io/library/qa___one:latest";
-        source.update_refs(|refs| -> Result<()> {
-            let name = "docker.io/library/app:1";
-            let entry = refs
-                .remove(name)
-                .ok_or_else(|| super::super::not_pulled(name))?;
-            refs.insert(legacy_name.to_string(), entry);
-            Ok(())
-        })??;
+        source.rename_ref_for_test("docker.io/library/app:1", legacy_name)?;
 
         let mut archive = Vec::new();
         source.save(&[legacy_name.to_string()], &mut archive)?;

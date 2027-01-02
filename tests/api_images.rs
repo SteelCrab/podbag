@@ -400,6 +400,55 @@ fn import_and_history_through_the_cli_and_docker_api() {
 }
 
 #[test]
+fn cli_history_json_preserves_layers_and_reports_output_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new();
+    let dir = tempfile::tempdir()?;
+    let long = "COPY second /a-name-longer-than-the-default-command-column-width";
+    std::fs::write(dir.path().join("first"), b"1234")?;
+    std::fs::write(dir.path().join("second"), b"123456789")?;
+    std::fs::write(
+        dir.path().join("Dockerfile"),
+        format!("FROM scratch\nCOPY first /first\n{long}\n"),
+    )?;
+    let name = "local/json-history:1";
+    ok(&sb
+        .podbag()
+        .args(["build", "-t", name])
+        .arg(dir.path())
+        .output()?);
+    let history = || {
+        let mut command = sb.podbag();
+        command.args(["image", "history", "--format", "json", name]);
+        command
+    };
+    let output = history().output()?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        rows.as_array().ok_or("expected two history entries")?.len(),
+        2
+    );
+    assert_eq!(rows[0]["CreatedBy"], long);
+    assert_eq!(rows[0]["Size"], 9);
+    assert_eq!(rows[1]["CreatedBy"], "COPY first /first");
+    assert_eq!(rows[1]["Size"], 4);
+
+    let full = || std::fs::OpenOptions::new().write(true).open("/dev/full");
+    let failure = history().stdout(full()?).output()?;
+    assert_eq!(failure.status.code(), Some(125));
+    assert!(stderr(&failure).contains("cannot write the image history"));
+    let both = history().stdout(full()?).stderr(full()?).output()?;
+    assert_eq!(both.status.code(), Some(125));
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let pipe = history().stdout(writer).output()?;
+    assert!(pipe.status.success(), "{}", stderr(&pipe));
+    assert!(pipe.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
 fn build_history_survives_a_cache_hit_and_save_load() {
     use std::os::unix::fs::PermissionsExt;
 

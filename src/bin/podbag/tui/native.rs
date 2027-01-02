@@ -287,10 +287,10 @@ pub fn updates_at(ui: &mut Screen, exe: &Path, mut focus: Option<&str>) -> Resul
                         Ok(cli::upgrade_to(&path, pin))
                     })?;
                     if !r.ok {
-                        let cmd = r.command.map(|c| {
-                            pin.map_or_else(|| c.clone(), |v| format!("{c} --version {v}"))
-                        });
-                        let error = [Some(r.output.as_str()), cmd.as_deref()]
+                        let cmd = r.command.as_deref();
+                        let powershell = (cfg!(windows) && r.needs_admin)
+                            .then(|| ui.t("update.needsAdminWindows"));
+                        let error = [Some(r.output.as_str()), powershell.as_deref(), cmd]
                             .into_iter()
                             .flatten()
                             .collect::<Vec<_>>()
@@ -298,7 +298,7 @@ pub fn updates_at(ui: &mut Screen, exe: &Path, mut focus: Option<&str>) -> Resul
                         ui.message_with_copy(
                             &ui.t("update.failed"),
                             &error,
-                            cmd.as_deref().unwrap_or(&error),
+                            cmd.unwrap_or(&error),
                         )?;
                         #[cfg(unix)]
                         if r.needs_admin {

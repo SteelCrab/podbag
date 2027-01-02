@@ -141,6 +141,7 @@ mod tests {
         assert_eq!(up(90), "Up About a minute");
         assert_eq!(up(600), "Up 10 minutes");
         assert_eq!(up(3600), "Up About an hour");
+        assert_eq!(up(90 * 60), "Up 2 hours");
         assert_eq!(up(5 * 3600), "Up 5 hours");
         assert_eq!(up(3 * 86400), "Up 3 days");
         let exited = status_text(
@@ -187,5 +188,14 @@ mod tests {
         assert_eq!(epoch_of("2024-02-29T12:00:00+02:30"), Some(1_709_199_000.0));
         assert_eq!(epoch_of("900000000000000000-01-01T00:00:00Z"), None);
         assert_eq!(epoch_of("nonsense"), None);
+    }
+
+    #[test]
+    fn calendar_dates_need_a_day_the_month_has() {
+        assert_eq!(epoch_of("2024-04-31T00:00:00Z"), None);
+        assert_eq!(epoch_of("2023-02-29T00:00:00Z"), None);
+        assert_eq!(epoch_of("2024-02-29T00:00:00Z"), Some(1_709_164_800.0));
+        assert_eq!(epoch_of("1900-02-29T00:00:00Z"), None);
+        assert_eq!(epoch_of("2000-02-29T00:00:00Z"), Some(951_782_400.0));
     }
 }

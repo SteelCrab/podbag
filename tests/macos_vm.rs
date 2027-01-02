@@ -1006,9 +1006,9 @@ fn input_stays_for_who_reads_it() {
 }
 
 #[test]
-fn a_bare_env_name_takes_the_macs_value() {
+fn a_bare_env_name_takes_the_macs_value() -> Result<(), Box<dyn std::error::Error>> {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let mac = Mac::new(60);
     let token = mac
@@ -1032,14 +1032,58 @@ fn a_bare_env_name_takes_the_macs_value() {
         .env("OPM_THIRD", "f")
         .env_remove("OPM_UNSET")
         .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .output()?;
     assert_eq!(
         String::from_utf8_lossy(&token.stdout).trim(),
         "abc/d=e/f/none -e OPM_TOKEN",
         "{}",
         String::from_utf8_lossy(&token.stderr)
     );
+
+    // This working directory is outside the VM's shared /Users. The Mac reads the file.
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let filename = "app config.env";
+    // One large environment string would fail to start the guest process.
+    let mut contents = format!("MODE={}\n", "x".repeat(80)).repeat(2_000);
+    contents.push_str("# test settings\n\nMODE=dev\nVALUE= say hello=world \nEMPTY=\n");
+    std::fs::write(dir.path().join(filename), contents)?;
+    let script = r#"printf '<%s>\n' "$MODE" "$VALUE" "${EMPTY-unset}""#;
+    let expected = "<test>\n< say hello=world >\n<>";
+    for verb in ["run", "create"] {
+        let mut args = vec![verb];
+        if verb == "run" {
+            args.push("--rm");
+        }
+        args.extend([
+            "-e",
+            "MODE=test",
+            "--env-file",
+            filename,
+            "alpine:3.22",
+            "sh",
+            "-c",
+            script,
+        ]);
+        let out = mac
+            .cmd(&args)
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{verb}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = std::str::from_utf8(&out.stdout)?.trim_end();
+        if verb == "create" {
+            std::fs::remove_file(dir.path().join(filename))?;
+            assert_eq!(mac.ok(&["start", "-a", output]), expected);
+            mac.ok(&["rm", output]);
+        } else {
+            assert_eq!(output, expected);
+        }
+    }
+    Ok(())
 }
 
 #[test]
