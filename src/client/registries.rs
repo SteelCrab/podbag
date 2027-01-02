@@ -246,7 +246,8 @@ fn ecr_region(host: &str) -> Option<&str> {
     let (_, rest) = [".dkr.ecr.", ".dkr.ecr-fips.", ".dkr-ecr.", ".dkr-ecr-fips."]
         .iter()
         .find_map(|service| host.split_once(service))?;
-    rest.split('.').next().filter(|region| !region.is_empty())
+    // Every Region has a `-`. Without one this is the domain: `<account>.dkr.ecr.amazonaws.com`.
+    rest.split('.').next().filter(|region| region.contains('-'))
 }
 
 /// Azure CLI takes the resource name. A protected login server adds a DNS hash.
@@ -740,12 +741,18 @@ mod tests {
                 ))
             );
         }
-        // A host that names no Region.
-        assert!(
-            Location::Ecr("registry.example.com".into())
-                .login_hint()
-                .is_some_and(|hint| hint.contains("--region <region> "))
-        );
+        for host in [
+            "registry.example.com",
+            "1.dkr.ecr.amazonaws.com",
+            "1.dkr-ecr.on.aws",
+        ] {
+            assert!(
+                Location::Ecr(host.into())
+                    .login_hint()
+                    .is_some_and(|hint| hint.contains("--region <region> ")),
+                "{host}"
+            );
+        }
         let gar = Location::Gar("asia-docker.pkg.dev".into());
         assert_eq!(
             gar.login_hint().unwrap(),
