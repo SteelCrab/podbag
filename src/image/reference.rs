@@ -3,6 +3,8 @@
 use crate::{Error, ErrorKind, Result};
 
 const DOCKER_HUB: &str = "docker.io";
+/// Docker Hub's older name, which Docker also accepts for it.
+const LEGACY_DOCKER_HUB: &str = "index.docker.io";
 
 /// A parsed image name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +71,7 @@ impl Reference {
         }
 
         let (registry, repository) = match name.split_once('/') {
+            Some((LEGACY_DOCKER_HUB, remainder)) => (DOCKER_HUB.to_string(), remainder.to_string()),
             Some((first, remainder))
                 if first.contains('.') || first.contains(':') || first == "localhost" =>
             {
@@ -115,6 +118,31 @@ impl Reference {
             .as_deref()
             .or(self.tag.as_deref())
             .unwrap_or("latest")
+    }
+
+    /// The names an earlier podbag stored for this Docker Hub image when it was written with
+    /// `index.docker.io/`, before that host meant `docker.io`: for an official image with and
+    /// without `library/`. `library/org/team` is no official image, and `org/team` another one.
+    /// None for other registries.
+    fn legacy_names(&self) -> Vec<String> {
+        if self.registry != DOCKER_HUB {
+            return Vec::new();
+        }
+        let mut repositories = vec![self.repository.as_str()];
+        repositories.extend(official(&self.repository));
+        repositories
+            .into_iter()
+            .map(|repository| self.legacy_name(repository))
+            .collect()
+    }
+
+    fn legacy_name(&self, repository: &str) -> String {
+        Reference {
+            registry: LEGACY_DOCKER_HUB.to_string(),
+            repository: repository.to_string(),
+            ..self.clone()
+        }
+        .name()
     }
 
     /// The host that serves the registry API.
@@ -200,6 +228,61 @@ fn is_legacy_path_component(component: &str) -> bool {
         && !component.contains("..")
 }
 
+/// `library/alpine` → `alpine`; `None` for a repository that is no official image.
+fn official(repository: &str) -> Option<&str> {
+    repository
+        .strip_prefix("library/")
+        .filter(|name| !name.contains('/'))
+}
+
+/// The name an earlier podbag stored for `written` when it starts with `index.docker.io/`:
+/// that host with the repository as written. `None` for any other name.
+pub(crate) fn legacy_name(written: &str) -> Option<String> {
+    let path = written.strip_prefix(LEGACY_DOCKER_HUB)?.strip_prefix('/')?;
+    // An archive of an earlier podbag may hold names the strict check refuses.
+    let reference = Reference::parse_archive_tag(written).ok()?;
+    let repository = match official(&reference.repository) {
+        Some(name) if !path.starts_with("library/") => name,
+        _ => &reference.repository,
+    };
+    Some(reference.legacy_name(repository))
+}
+
+/// The names the store may hold for `written`, the best one first. A store of an earlier
+/// podbag can have different images under `index.docker.io/alpine:3` and
+/// `docker.io/library/alpine:3`: the name as it was written then comes first, so nobody
+/// gets, or removes, the other one.
+pub(crate) fn stored_names(written: &str) -> Result<Vec<String>> {
+    let reference = Reference::parse(written)?;
+    let mut names: Vec<String> = legacy_name(written).into_iter().collect();
+    names.push(reference.name());
+    for name in reference.legacy_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// The short form of a full name, as Docker shows it: `docker.io/library/alpine:3` →
+/// `alpine:3`. It always means the same image, so `docker.io/library/org/team` keeps its
+/// `library/`, and a Docker Hub repository like `docker.io/my.org/app` its host.
+pub(crate) fn familiar(full: &str) -> &str {
+    let Some(path) = full
+        .strip_prefix(DOCKER_HUB)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return full;
+    };
+    if let Some(name) = official(path) {
+        return name;
+    }
+    match path.split_once('/') {
+        Some((first, _)) if first.contains(['.', ':']) || first == "localhost" => full,
+        _ => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +336,107 @@ mod tests {
         let r = Reference::parse(&format!("alpine@{digest}")).unwrap();
         assert_eq!(r.reference(), digest);
         assert_eq!(Reference::parse("alpine").unwrap().reference(), "latest");
+    }
+
+    #[test]
+    fn index_docker_io_is_docker_hub() -> Result<()> {
+        for input in [
+            "alpine:qa",
+            "docker.io/library/alpine:qa",
+            "index.docker.io/alpine:qa",
+            "index.docker.io/library/alpine:qa",
+        ] {
+            let r = Reference::parse(input)?;
+            assert_eq!(r.name(), "docker.io/library/alpine:qa", "{input}");
+            assert_eq!(r.api_host(), "registry-1.docker.io", "{input}");
+        }
+        assert_eq!(
+            Reference::parse("index.docker.io/bitnami/redis")?.name(),
+            "docker.io/bitnami/redis:latest"
+        );
+        // Other registries keep their name, also one that ends like Docker Hub's.
+        assert_eq!(
+            Reference::parse("mirror.index.docker.io/alpine:qa")?.name(),
+            "mirror.index.docker.io/alpine:qa"
+        );
+        assert_eq!(
+            Reference::parse("index.docker.io:5000/alpine:qa")?.name(),
+            "index.docker.io:5000/alpine:qa"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_names_spell_docker_hub_as_index_docker_io() -> Result<()> {
+        assert_eq!(
+            Reference::parse("alpine:qa")?.legacy_names(),
+            [
+                "index.docker.io/library/alpine:qa",
+                "index.docker.io/alpine:qa"
+            ]
+        );
+        assert_eq!(
+            Reference::parse("bitnami/redis:7")?.legacy_names(),
+            ["index.docker.io/bitnami/redis:7"]
+        );
+        // Not `org/team`, which is another repository.
+        assert_eq!(
+            Reference::parse("library/org/team:old")?.legacy_names(),
+            ["index.docker.io/library/org/team:old"]
+        );
+        // The name as written comes first.
+        assert_eq!(
+            stored_names("index.docker.io/alpine:qa")?,
+            [
+                "index.docker.io/alpine:qa",
+                "docker.io/library/alpine:qa",
+                "index.docker.io/library/alpine:qa"
+            ]
+        );
+        assert_eq!(
+            stored_names("alpine:qa")?.first().map(String::as_str),
+            Some("docker.io/library/alpine:qa")
+        );
+        for (written, stored) in [
+            (
+                "index.docker.io/alpine",
+                Some("index.docker.io/alpine:latest"),
+            ),
+            (
+                "index.docker.io/library/alpine:qa",
+                Some("index.docker.io/library/alpine:qa"),
+            ),
+            (
+                "index.docker.io/org/team:qa",
+                Some("index.docker.io/org/team:qa"),
+            ),
+            ("docker.io/library/alpine:qa", None),
+            ("index.docker.io:5000/alpine:qa", None),
+        ] {
+            assert_eq!(legacy_name(written).as_deref(), stored, "{written}");
+        }
+        assert!(
+            Reference::parse("ghcr.io/owner/app:v1")?
+                .legacy_names()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_short_name_means_the_same_image() -> Result<()> {
+        for (full, short) in [
+            ("docker.io/library/alpine:3", "alpine:3"),
+            ("docker.io/org/team:old", "org/team:old"),
+            ("docker.io/library/org/team:old", "library/org/team:old"),
+            ("docker.io/my.org/app:1", "docker.io/my.org/app:1"),
+            ("docker.io/localhost/app:1", "docker.io/localhost/app:1"),
+            ("ghcr.io/owner/app:v1", "ghcr.io/owner/app:v1"),
+        ] {
+            assert_eq!(familiar(full), short);
+            assert_eq!(Reference::parse(short)?.name(), full);
+        }
+        Ok(())
     }
 
     #[test]

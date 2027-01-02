@@ -4,7 +4,7 @@ use super::docker::{docker_arch, docker_image_name, docker_repo, rfc3339};
 use super::http::Request;
 use super::router::{Ctx, Reply, check_filters, error_text, message, reply_error};
 use crate::image::auth::AuthConfig;
-use crate::image::reference::Reference;
+use crate::image::reference::{Reference, legacy_name};
 use crate::image::{Image, ImageConfig, ImportOptions, PullEvent, PushEvent};
 use crate::store::{ImageRecord, Store};
 use serde_json::{Value, json};
@@ -405,6 +405,39 @@ fn layer_id(status: &str, id: &str) -> Value {
     json!({"status": status, "progressDetail": {}, "id": id})
 }
 
+/// The full repository of `name` without its tag. `index.docker.io/` stays: an earlier
+/// podbag may have stored another image under that name.
+fn repository_as_written(name: &str, parsed: &Reference) -> String {
+    match legacy_name(name) {
+        Some(old) => old
+            .rsplit_once(':')
+            .map_or(old.clone(), |(repository, _)| repository.to_string()),
+        None => format!("{}/{}", parsed.registry, parsed.repository),
+    }
+}
+
+/// `repository` with each tag that `stored` has for it, also under the other names of
+/// Docker Hub.
+fn names_to_push(repository: &str, stored: impl Iterator<Item = String>) -> Vec<String> {
+    let of = |name: &str| {
+        let r = Reference::parse_archive_tag(name).ok()?;
+        r.digest
+            .is_none()
+            .then_some((r.registry, r.repository, r.tag?))
+    };
+    let Some((registry, path, _)) = of(repository) else {
+        return Vec::new();
+    };
+    let tags: std::collections::BTreeSet<String> = stored
+        .filter_map(|name| of(&name))
+        .filter(|(r, p, _)| *r == registry && *p == path)
+        .map(|(_, _, tag)| tag)
+        .collect();
+    tags.iter()
+        .map(|tag| format!("{repository}:{tag}"))
+        .collect()
+}
+
 /// `POST /images/{name}/push?tag=…`: push, streaming progress. Without a tag, every tag
 /// of the repository (`docker push --all-tags`).
 fn push(req: &Request, name: &str) -> Reply {
@@ -414,20 +447,13 @@ fn push(req: &Request, name: &str) -> Reply {
     };
     let tag = req.query.get("tag").unwrap_or("");
     let repository = match Reference::parse(name) {
-        Ok(r) if r.digest.is_none() && !name.contains('@') => {
-            format!("{}/{}", r.registry, r.repository)
-        }
+        Ok(r) if r.digest.is_none() && !name.contains('@') => repository_as_written(name, &r),
         Ok(_) => return message(400, format!("cannot push {name}: give a tag, not a digest")),
         Err(e) => return reply_error(&e),
     };
     let names: Vec<String> = if tag.is_empty() {
-        let prefix = format!("{repository}:");
         match Image::list() {
-            Ok(list) => list
-                .into_iter()
-                .map(|i| i.name)
-                .filter(|n| n.starts_with(&prefix))
-                .collect(),
+            Ok(list) => names_to_push(&repository, list.into_iter().map(|i| i.name)),
             Err(e) => return reply_error(&e),
         }
     } else {
@@ -876,6 +902,32 @@ mod tests {
 
     const DIGEST: &str = "sha256:aaaa000000000000000000000000000000000000000000000000000000000000";
     const LAYER: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn push_finds_names_an_earlier_podbag_stored_for_index_docker_io() -> crate::Result<()> {
+        let stored = [
+            "docker.io/org/app:2",
+            "index.docker.io/org/app:1",
+            "index.docker.io/org/app:2",
+            "docker.io/org/other:3",
+            "docker.io/library/org/app:4",
+        ];
+        for (name, repository) in [
+            ("org/app", "docker.io/org/app"),
+            ("index.docker.io/org/app", "index.docker.io/org/app"),
+            ("index.docker.io/org/app:9", "index.docker.io/org/app"),
+        ] {
+            assert_eq!(
+                repository_as_written(name, &Reference::parse(name)?),
+                repository
+            );
+            assert_eq!(
+                names_to_push(repository, stored.iter().map(|n| n.to_string())),
+                [format!("{repository}:1"), format!("{repository}:2")]
+            );
+        }
+        Ok(())
+    }
 
     fn image() -> Image {
         Image {

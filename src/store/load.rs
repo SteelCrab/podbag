@@ -11,7 +11,7 @@ use super::HashingReader;
 use super::{RefEntry, Source, Store, io_error, now, remove_tree};
 use crate::config::ImageCompression;
 use crate::image::manifest::{self, Compression, Descriptor, Fetched, Platform};
-use crate::image::reference::{Reference, is_digest};
+use crate::image::reference::{Reference, is_digest, legacy_name};
 use crate::image::registry::sha256_hex;
 #[cfg(unix)]
 use crate::image::{ImageConfig, ImportOptions, manifest::HistoryEntry};
@@ -58,6 +58,11 @@ struct Found {
     layers: Vec<Blob>,
     /// Validated, canonical reference names.
     names: Vec<String>,
+    /// Its names written with `index.docker.io/`, until [`settle_legacy_names`]: the
+    /// canonical name, and the one an earlier podbag stored.
+    legacy: Vec<(String, String)>,
+    /// The stored names that `names` takes the place of.
+    superseded: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -156,6 +161,7 @@ impl Store {
                 "provide a complete tar archive",
             )
         };
+        let written = options.name.clone().unwrap_or_default();
         let name = options.name.as_deref().map(Reference::parse).transpose()?;
         if name.as_ref().is_some_and(|name| name.digest.is_some()) {
             return Err(bad_import("the image name must use a tag".to_string()));
@@ -213,11 +219,9 @@ impl Store {
                             digest: digest.clone(),
                             last_used: created,
                         };
-                        if let Some(old) =
-                            refs.insert(name, next).filter(|old| old.digest != digest)
-                        {
-                            replaced.push(old.digest);
-                        }
+                        let legacy = super::drop_legacy_name(refs, &written);
+                        let old = refs.insert(name, next).map(|old| old.digest);
+                        replaced.extend(legacy.into_iter().chain(old).filter(|old| *old != digest));
                     })?;
                 }
                 Ok((digest, replaced))
@@ -299,6 +303,7 @@ impl Store {
         let mut report = LoadReport::default();
         let mut digests = Vec::new();
         let mut names = Vec::new();
+        let mut superseded = Vec::new();
         for image in images {
             let config_bytes = files.read_small(&image.config)?;
             let config_digest = format!("sha256:{}", sha256_hex(&config_bytes));
@@ -367,6 +372,7 @@ impl Store {
                 names.push((name.clone(), digest.clone()));
                 report.names.push(name.clone());
             }
+            superseded.extend(image.superseded.iter().cloned());
             if image.names.is_empty() {
                 report.untagged.push(digest.clone());
             }
@@ -378,7 +384,12 @@ impl Store {
             // Publish all tags in one refs update after validating the entire archive.
             let last_used = now();
             self.update_refs(|refs| {
-                let mut replaced = Vec::new();
+                let mut replaced: Vec<String> = superseded
+                    .iter()
+                    .filter_map(|name| refs.remove(name))
+                    .map(|old| old.digest)
+                    .filter(|old| !digests.contains(old))
+                    .collect();
                 for (name, digest) in names {
                     let old = refs.insert(
                         name,
@@ -409,19 +420,15 @@ fn find_images(files: &Files, archive_names: ArchiveNames) -> Result<Vec<Found>>
         let entries: Vec<DockerEntry> = json(&files.read_small("manifest.json")?, "manifest.json")?;
         for e in entries {
             let config_digest = digest_in_name(&e.config);
-            let names = e
-                .repo_tags
-                .unwrap_or_default()
-                .iter()
-                .map(|name| {
-                    let reference = match archive_names {
+            let (names, legacy) =
+                split_names(
+                    &e.repo_tags.unwrap_or_default(),
+                    |name| match archive_names {
                         ArchiveNames::AllowLegacyDockerTags => Reference::parse_archive_tag(name),
                         #[cfg(target_os = "linux")]
                         ArchiveNames::Strict => Reference::parse(name),
-                    }?;
-                    Ok(reference.name())
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    },
+                )?;
             if let Some(same) = found
                 .iter_mut()
                 .find(|f| config_digest.is_some() && f.config_digest == config_digest)
@@ -431,6 +438,7 @@ fn find_images(files: &Files, archive_names: ArchiveNames) -> Result<Vec<Found>>
                         same.names.push(n);
                     }
                 }
+                same.legacy.extend(legacy);
                 continue;
             }
             found.push(Found {
@@ -448,6 +456,8 @@ fn find_images(files: &Files, archive_names: ArchiveNames) -> Result<Vec<Found>>
                     })
                     .collect(),
                 names,
+                legacy,
+                superseded: Vec::new(),
             });
         }
     }
@@ -456,7 +466,48 @@ fn find_images(files: &Files, archive_names: ArchiveNames) -> Result<Vec<Found>>
             "it has no images: neither manifest.json nor index.json lists one".to_string(),
         ));
     }
+    settle_legacy_names(&mut found);
     Ok(found)
+}
+
+/// Names and, apart, those written with `index.docker.io/` (see [`Found::legacy`]).
+type Names = (Vec<String>, Vec<(String, String)>);
+
+fn split_names(written: &[String], parse: impl Fn(&str) -> Result<Reference>) -> Result<Names> {
+    let (mut names, mut legacy) = (Vec::new(), Vec::new());
+    for name in written {
+        let full = parse(name)?.name();
+        match legacy_name(name) {
+            Some(old) => legacy.push((full, old)),
+            None => names.push(full),
+        }
+    }
+    Ok((names, legacy))
+}
+
+/// Names written with `index.docker.io/` become `docker.io` names. An archive saved from a
+/// store of an earlier podbag may give that name to another image as well: then the image
+/// keeps the old name, so that neither loses its only one.
+fn settle_legacy_names(found: &mut [Found]) {
+    let mut owners: HashMap<String, usize> = HashMap::new();
+    for (i, image) in found.iter().enumerate() {
+        for name in &image.names {
+            owners.insert(name.clone(), i);
+        }
+    }
+    for (i, image) in found.iter_mut().enumerate() {
+        for (full, old) in std::mem::take(&mut image.legacy) {
+            let name = if *owners.entry(full.clone()).or_insert(i) == i {
+                image.superseded.push(old);
+                full
+            } else {
+                old
+            };
+            if !image.names.contains(&name) {
+                image.names.push(name);
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -490,10 +541,7 @@ fn from_index(files: &Files) -> Result<Vec<Found>> {
     let (arch, variant) = manifest::host_platform();
     let mut found = Vec::new();
     for entry in index.manifests {
-        let names = names_of(&entry.annotations)
-            .iter()
-            .map(|name| Reference::parse(name).map(|reference| reference.name()))
-            .collect::<Result<Vec<_>>>()?;
+        let (names, legacy) = split_names(&names_of(&entry.annotations), Reference::parse)?;
         let mut desc = Descriptor {
             media_type: entry.media_type,
             digest: entry.digest,
@@ -527,6 +575,8 @@ fn from_index(files: &Files) -> Result<Vec<Found>> {
             config_digest: Some(config.digest),
             layers,
             names,
+            legacy,
+            superseded: Vec::new(),
         });
     }
     Ok(found)

@@ -196,11 +196,16 @@ impl Store {
                     ));
                 }
                 let full = reference.name();
-                let before = self.read_refs()?.get(&full).map(|r| r.digest.clone());
-                if let Some(old) = before.filter(|old| old != digest) {
-                    replaced.push(old);
-                }
-                self.set_ref(&full, digest, now())?;
+                let before = self.update_refs(|refs| {
+                    let legacy = super::drop_legacy_name(refs, name);
+                    let next = super::RefEntry {
+                        digest: digest.to_string(),
+                        last_used: now(),
+                    };
+                    let old = refs.insert(full.clone(), next).map(|old| old.digest);
+                    legacy.into_iter().chain(old)
+                })?;
+                replaced.extend(before.filter(|old| old != digest));
                 full_names.push(full);
             }
         }

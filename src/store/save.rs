@@ -7,7 +7,7 @@
 //! written with it names the new digests. The same store writes the same archive.
 
 use super::Store;
-use crate::image::manifest;
+use crate::image::{manifest, reference};
 use crate::store::layer::{EntryKind, LayerIndex};
 use crate::{Error, ErrorKind, Result};
 use sha2::{Digest, Sha256};
@@ -75,7 +75,7 @@ impl Store {
             }
             entries.push(serde_json::json!({
                 "Config": config_path,
-                "RepoTags": tags.iter().map(|t| familiar(t)).collect::<Vec<_>>(),
+                "RepoTags": tags.iter().map(|t| reference::familiar(t)).collect::<Vec<_>>(),
                 "Layers": layers,
             }));
         }
@@ -166,14 +166,6 @@ impl Store {
         }
         b.finish().map_err(write_error)
     }
-}
-
-/// `docker.io/library/alpine:3` → `alpine:3`, as `docker save` names images.
-fn familiar(full: &str) -> String {
-    full.strip_prefix("docker.io/library/")
-        .or_else(|| full.strip_prefix("docker.io/"))
-        .unwrap_or(full)
-        .to_string()
 }
 
 fn unhex(hex: &str) -> Vec<u8> {
@@ -512,6 +504,73 @@ mod tests {
         let contents = std::fs::read(&payload_path)
             .map_err(|error| super::super::io_error(&payload_path, error))?;
         assert_eq!(contents, b"legacy image");
+        Ok(())
+    }
+
+    #[test]
+    fn names_that_look_alike_survive_save_and_load() -> Result<()> {
+        // Each pair once had the same name in the archive, or has it after loading.
+        for (first, second) in [
+            ("docker.io/org/team:old", "docker.io/library/org/team:old"),
+            ("docker.io/library/alpine:old", "index.docker.io/alpine:old"),
+            (
+                "index.docker.io/library/alpine:old",
+                "index.docker.io/alpine:old",
+            ),
+        ] {
+            for names in [[first, second], [second, first]] {
+                let temporary = || {
+                    tempfile::tempdir()
+                        .map_err(|e| super::super::io_error(std::path::Path::new("tempdir"), e))
+                };
+                let (source_dir, fresh_dir) = (temporary()?, temporary()?);
+                let source = Store::open_at(source_dir.path().join("store"), false, false)?;
+                for (i, name) in names.iter().enumerate() {
+                    let text = [b'0' + i as u8];
+                    let files = layer(|tar| add(tar, "x", tar::EntryType::Regular, &text));
+                    source.import_for_test(&format!("seed{i}:1"), vec![files], 1)?;
+                    source.rename_ref_for_test(&format!("docker.io/library/seed{i}:1"), name)?;
+                }
+                let mut archive = Vec::new();
+                source.save(&names.map(String::from), &mut archive)?;
+                let fresh = Store::open_at(fresh_dir.path().join("store"), false, false)?;
+                fresh.load(&mut archive.as_slice(), u64::MAX, &HashMap::new)?;
+                for (i, name) in names.iter().enumerate() {
+                    let (_, image) = fresh.find(name)?;
+                    let path = fresh.rootfs_path(&image.digest).join("x");
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| super::super::io_error(&path, e))?;
+                    assert_eq!(text, i.to_string(), "{name} of {names:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loading_an_index_docker_io_name_replaces_the_stored_one() -> Result<()> {
+        let temporary = tempfile::tempdir()
+            .map_err(|e| super::super::io_error(std::path::Path::new("tempdir"), e))?;
+        let name = "index.docker.io/alpine:old";
+        let mut archive = Vec::new();
+        let mut digests = Vec::new();
+        for (store, text) in [("new", b"1"), ("old", b"2")] {
+            let store = Store::open_at(temporary.path().join(store), false, false)?;
+            let files = layer(|tar| add(tar, "x", tar::EntryType::Regular, text));
+            let record = store.import_for_test("seed:1", vec![files], 1)?;
+            store.rename_ref_for_test("docker.io/library/seed:1", name)?;
+            digests.push(record.digest);
+            if archive.is_empty() {
+                store.save(&[name.to_string()], &mut archive)?;
+            } else {
+                store.load(&mut archive.as_slice(), u64::MAX, &HashMap::new)?;
+                let (stored, image) = store.find(name)?;
+                assert_eq!(stored, "docker.io/library/alpine:old");
+                assert!(!digests.contains(&image.digest), "the loaded image");
+                let left: Vec<String> = store.list()?.into_iter().map(|(n, ..)| n).collect();
+                assert_eq!(left, ["docker.io/library/alpine:old"]);
+            }
+        }
         Ok(())
     }
 
