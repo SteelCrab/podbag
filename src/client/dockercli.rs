@@ -3,7 +3,7 @@
 
 use super::choice::{self, context_endpoint, current_context, docker_config_dir};
 use super::run::{self, Run};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The docker context podbag makes for itself.
 pub const PODBAG_CONTEXT: &str = "podbag";
@@ -81,19 +81,35 @@ fn name_of(
     home: Option<&Path>,
     podbag_socket: &Path,
 ) -> (String, bool) {
-    let socket = host.strip_prefix("unix://").map(PathBuf::from);
-    if let Some(path) = &socket {
-        // The default socket is often a link to an engine's own socket.
-        let real = std::fs::read_link(path).unwrap_or_else(|_| path.clone());
-        if same_file(path, podbag_socket) || same_file(&real, podbag_socket) {
-            return ("podbag".into(), true);
+    let socket = host.strip_prefix("unix://").map(Path::new);
+    // Resolve relative links beside the socket, even when the engine is stopped.
+    let linked = socket.and_then(|path| {
+        let target = std::fs::read_link(path).ok()?;
+        // A prefix before .. may point outside the engine's directory.
+        if target.components().any(|c| c == Component::ParentDir) {
+            return None;
         }
+        Some(path.with_file_name(target))
+    });
+    let real = socket.and_then(|path| path.canonicalize().ok());
+    if socket == Some(podbag_socket)
+        || linked.as_deref() == Some(podbag_socket)
+        || real.is_some() && real == podbag_socket.canonicalize().ok()
+    {
+        return ("podbag".into(), true);
     }
+    // Resolve both sides for links with .. or multiple hops. HOME can be a link too.
+    let root = real.as_ref().and_then(|_| home?.canonicalize().ok());
+    let paths = [
+        socket.zip(home),
+        linked.as_deref().zip(home),
+        real.as_deref().zip(root.as_deref()),
+    ];
     let under = |dir: &str| {
-        socket.as_ref().is_some_and(|p| {
-            let real = std::fs::read_link(p).unwrap_or_else(|_| p.clone());
-            home.is_some_and(|h| p.starts_with(h.join(dir)) || real.starts_with(h.join(dir)))
-        })
+        paths
+            .iter()
+            .flatten()
+            .any(|(p, h)| p.starts_with(h.join(dir)))
     };
     let context = context.unwrap_or("");
     let name = if context == "desktop-linux"
@@ -116,15 +132,6 @@ fn name_of(
         host
     };
     (name.to_string(), false)
-}
-
-/// The same path, or the same file once links are followed.
-fn same_file(a: &Path, b: &Path) -> bool {
-    a == b
-        || matches!(
-            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-            (Ok(x), Ok(y)) if x == y
-        )
 }
 
 /// The docker CLI's host when nothing else is set.
@@ -357,6 +364,39 @@ mod tests {
         assert!(!t.from_env);
         current(&home.path().join(".docker"), "default");
         assert_eq!(find(&[], home.path()).host, default_host());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_desktop_through_a_relative_socket_link() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let socket = ".docker/run/docker.sock";
+        std::fs::create_dir_all(home.path().join(".docker/run"))?;
+        std::fs::File::create(home.path().join(socket))?;
+        std::fs::create_dir(home.path().join("links"))?;
+        for (name, dest) in [
+            ("engine.sock", socket),
+            ("links/engine.sock", "../.docker/run/docker.sock"),
+            ("stopped.sock", ".docker/run/missing.sock"),
+        ] {
+            let link = home.path().join(name);
+            std::os::unix::fs::symlink(dest, &link)?;
+            let host = format!("unix://{}", link.display());
+            let target = find(&[("DOCKER_HOST", &host)], home.path());
+            assert_eq!(target.name, "Docker Desktop");
+            assert_eq!(target.host, host);
+            assert!(!target.is_podbag);
+        }
+
+        let link = home.path().join("podbag.sock");
+        std::os::unix::fs::symlink(".podbag/docker.sock", &link)?;
+        let host = format!("unix://{}", link.display());
+        let podbag = home.path().join(".podbag/docker.sock");
+        assert_eq!(
+            name_of(None, &host, Some(home.path()), &podbag),
+            ("podbag".into(), true)
+        );
+        Ok(())
     }
 
     #[test]
