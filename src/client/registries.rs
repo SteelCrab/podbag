@@ -165,7 +165,7 @@ impl Location {
                 } else {
                     h
                 };
-                let region = host.split('.').nth(3).unwrap_or("<region>");
+                let region = ecr_region(host).unwrap_or("<region>");
                 Some(format!(
                     "aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {host}"
                 ))
@@ -238,6 +238,16 @@ impl Location {
             })
             .map(|(_, user)| user.as_str())
     }
+}
+
+/// The AWS Region of an ECR host. It follows the service's label, which is one label at
+/// a dual-stack endpoint: `<account>.dkr-ecr.<region>.on.aws`.
+fn ecr_region(host: &str) -> Option<&str> {
+    let (_, rest) = [".dkr.ecr.", ".dkr.ecr-fips.", ".dkr-ecr.", ".dkr-ecr-fips."]
+        .iter()
+        .find_map(|service| host.split_once(service))?;
+    // Every Region has a `-`. Without one this is the domain: `<account>.dkr.ecr.amazonaws.com`.
+    rest.split('.').next().filter(|region| region.contains('-'))
 }
 
 /// Azure CLI takes the resource name. A protected login server adds a DNS hash.
@@ -719,6 +729,30 @@ mod tests {
             ecr.login_hint().unwrap(),
             "aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin 1.dkr.ecr.eu-west-1.amazonaws.com"
         );
+        for host in [
+            "1.dkr.ecr-fips.us-west-1.amazonaws.com",
+            "1.dkr-ecr.us-west-1.on.aws",
+            "1.dkr-ecr-fips.us-west-1.on.aws",
+        ] {
+            assert_eq!(
+                Location::Ecr(host.into()).login_hint(),
+                Some(format!(
+                    "aws ecr get-login-password --region us-west-1 | docker login --username AWS --password-stdin {host}"
+                ))
+            );
+        }
+        for host in [
+            "registry.example.com",
+            "1.dkr.ecr.amazonaws.com",
+            "1.dkr-ecr.on.aws",
+        ] {
+            assert!(
+                Location::Ecr(host.into())
+                    .login_hint()
+                    .is_some_and(|hint| hint.contains("--region <region> ")),
+                "{host}"
+            );
+        }
         let gar = Location::Gar("asia-docker.pkg.dev".into());
         assert_eq!(
             gar.login_hint().unwrap(),
