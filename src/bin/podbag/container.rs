@@ -3,8 +3,9 @@
 use crate::args::{ExecArgs, parse_env, parse_signal};
 use crate::image::report;
 pub(crate) use podbag::client::time::human_duration;
+use podbag::shim::logbook::LogRecord;
 use podbag::{
-    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, LogLine, Status, Stream,
+    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, Status, Stream,
 };
 use std::io::Write;
 use std::time::Duration;
@@ -49,13 +50,13 @@ pub fn inspect(target: &str) -> i32 {
     0
 }
 
-fn log_batch<'a>(lines: &'a [LogLine], tail: &mut Option<usize>) -> &'a [LogLine] {
+fn log_batch<'a, T>(lines: &'a [T], tail: &mut Option<usize>) -> &'a [T] {
     // Only the first read is history, even if it was empty.
     let skip = tail.take().map_or(0, |n| lines.len().saturating_sub(n));
     &lines[skip..]
 }
 
-pub fn logs(target: &str, follow: bool, mut tail: Option<usize>) -> i32 {
+pub fn logs(target: &str, follow: bool, timestamps: bool, mut tail: Option<usize>) -> i32 {
     let handle = match ContainerHandle::get(target) {
         Ok(h) => h,
         Err(e) => return report(&e),
@@ -64,27 +65,109 @@ pub fn logs(target: &str, follow: bool, mut tail: Option<usize>) -> i32 {
         Ok(f) => f,
         Err(e) => return report(&e),
     };
+    let mut printer = LogPrinter::new(timestamps);
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut output_stream = std::io::BufWriter::new(stdout.lock());
+    let mut error_stream = std::io::BufWriter::new(stderr.lock());
     loop {
         // Check before reading, so output written just before the end is still read.
         let running = follow
             && handle
                 .info()
                 .is_ok_and(|i| i.state.status == Status::Running);
-        let lines = match follower.next_lines() {
+        let records = match follower.next_records() {
             Ok(l) => l,
             Err(e) => return report(&e),
         };
-        for line in log_batch(&lines, &mut tail) {
-            let _ = match line.stream {
-                Stream::Stdout => std::io::stdout().write_all(line.log.as_bytes()),
-                Stream::Stderr => std::io::stderr().write_all(line.log.as_bytes()),
-            };
+        match printer.write(
+            &mut output_stream,
+            &mut error_stream,
+            log_batch(&records, &mut tail),
+        ) {
+            Ok(()) => {}
+            // The reader is gone (`podbag logs web | head`): nothing more to do.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return 0,
+            Err(e) => {
+                // Let go of both streams first, so the message is not held behind their
+                // buffers.
+                drop((output_stream, error_stream));
+                match write_log_failure(&mut std::io::stderr().lock(), &e) {
+                    Ok(()) => {}
+                    // stderr is the stream that failed (`2>/dev/full`): the exit status
+                    // still reports the failure.
+                    Err(_unwritable_stderr) => {}
+                }
+                return 1;
+            }
         }
-        let _ = std::io::stdout().flush();
         if !running {
             return 0;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Say why the logs could not be written. The message goes to stderr, which may be the
+/// stream that failed, so this write can fail too.
+fn write_log_failure(error_stream: &mut impl Write, e: &std::io::Error) -> std::io::Result<()> {
+    writeln!(error_stream, "podbag: cannot write the logs: {e}")?;
+    error_stream.flush()
+}
+
+/// Writes stored log records to the stream each came from, after the record's time when
+/// `timestamps` is set.
+struct LogPrinter {
+    timestamps: bool,
+    /// For stdout and stderr: whether a record was written yet. The log splits a line
+    /// longer than [`podbag::shim::logbook::MAX_LINE`] into records, the later ones marked
+    /// `continued`, and only the first gets a time, so the text of the line stays as it
+    /// was. The first record written gets one also when it is a later part, as under
+    /// `--tail`.
+    started: [bool; 2],
+}
+
+impl LogPrinter {
+    fn new(timestamps: bool) -> LogPrinter {
+        LogPrinter {
+            timestamps,
+            started: [false, false],
+        }
+    }
+
+    /// Write `records` and flush both streams. Records that follow each other on one stream
+    /// are written together; a stream is flushed before the other one is written to, so
+    /// the two keep their order on a shared terminal.
+    fn write(
+        &mut self,
+        output_stream: &mut impl Write,
+        error_stream: &mut impl Write,
+        records: &[LogRecord],
+    ) -> std::io::Result<()> {
+        let mut previous = None;
+        for record in records {
+            let line = &record.line;
+            if previous.is_some_and(|stream| stream != line.stream) {
+                match previous {
+                    Some(Stream::Stdout) => output_stream.flush()?,
+                    Some(Stream::Stderr) => error_stream.flush()?,
+                    None => {}
+                }
+            }
+            previous = Some(line.stream);
+            let (target, index): (&mut dyn Write, usize) = match line.stream {
+                Stream::Stdout => (&mut *output_stream, 0),
+                Stream::Stderr => (&mut *error_stream, 1),
+            };
+            if self.timestamps && !(record.continued && self.started[index]) {
+                target.write_all(line.time.as_bytes())?;
+                target.write_all(b" ")?;
+            }
+            target.write_all(line.log.as_bytes())?;
+            self.started[index] = true;
+        }
+        output_stream.flush()?;
+        error_stream.flush()
     }
 }
 
@@ -368,7 +451,159 @@ pub(crate) fn print_table<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use podbag::LogLine;
     use podbag::state::State;
+
+    fn line(stream: Stream, time: &str, log: &str) -> LogRecord {
+        LogRecord {
+            line: LogLine {
+                log: log.into(),
+                stream,
+                time: time.into(),
+            },
+            continued: false,
+        }
+    }
+
+    /// A later record of a line split at the log's record limit.
+    fn continued(stream: Stream, time: &str, log: &str) -> LogRecord {
+        LogRecord {
+            continued: true,
+            ..line(stream, time, log)
+        }
+    }
+
+    /// A stream that refuses every write, like `/dev/full`.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `printer` writes for each batch, on stdout and on stderr.
+    fn written(
+        printer: &mut LogPrinter,
+        batches: &[&[LogRecord]],
+    ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+        let (mut output_stream, mut error_stream) = (Vec::new(), Vec::new());
+        for batch in batches {
+            printer.write(&mut output_stream, &mut error_stream, batch)?;
+        }
+        Ok((output_stream, error_stream))
+    }
+
+    fn sample() -> Vec<LogRecord> {
+        vec![
+            line(Stream::Stdout, "2026-12-11T00:00:00.123456789Z", "ready\n"),
+            line(Stream::Stderr, "2026-12-11T00:00:01.5Z", "warn\r\n"),
+            line(Stream::Stdout, "2026-12-11T00:00:02Z", "no newline"),
+        ]
+    }
+
+    #[test]
+    fn logs_keep_their_text_by_default() -> std::io::Result<()> {
+        let (output_stream, error_stream) = written(&mut LogPrinter::new(false), &[&sample()])?;
+        assert_eq!(output_stream, b"ready\nno newline");
+        assert_eq!(error_stream, b"warn\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn logs_with_timestamps_start_each_line_with_its_stored_time() -> std::io::Result<()> {
+        let (output_stream, error_stream) = written(&mut LogPrinter::new(true), &[&sample()])?;
+        assert_eq!(
+            output_stream,
+            b"2026-12-11T00:00:00.123456789Z ready\n2026-12-11T00:00:02Z no newline"
+        );
+        assert_eq!(error_stream, b"2026-12-11T00:00:01.5Z warn\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_split_into_records_gets_one_time() -> std::io::Result<()> {
+        // A line longer than the log's record limit is stored as several records; on
+        // stderr the line goes on between them, and under --follow across batches.
+        let head = "x".repeat(podbag::shim::logbook::MAX_LINE);
+        let first = [
+            line(Stream::Stdout, "2026-12-11T00:00:00Z", &head),
+            line(Stream::Stderr, "2026-12-11T00:00:01Z", "between\n"),
+        ];
+        let second = [
+            continued(Stream::Stdout, "2026-12-11T00:00:02Z", "tail\n"),
+            line(Stream::Stdout, "2026-12-11T00:00:03Z", "next\n"),
+        ];
+        let (output_stream, error_stream) =
+            written(&mut LogPrinter::new(true), &[&first, &second])?;
+        let expected = format!("2026-12-11T00:00:00Z {head}tail\n2026-12-11T00:00:03Z next\n");
+        assert_eq!(output_stream, expected.as_bytes());
+        assert_eq!(error_stream, b"2026-12-11T00:00:01Z between\n");
+        // --tail starts with the later part: it gets its own time.
+        let (output_stream, _) = written(&mut LogPrinter::new(true), &[&second])?;
+        assert_eq!(
+            output_stream,
+            b"2026-12-11T00:00:02Z tail\n2026-12-11T00:00:03Z next\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn output_without_a_newline_from_each_run_gets_its_own_time() -> std::io::Result<()> {
+        // `printf ready`, run twice: each run's last output is a record of its own.
+        let runs = [
+            line(Stream::Stdout, "2026-12-11T00:00:00Z", "ready"),
+            line(Stream::Stdout, "2026-12-11T00:00:05Z", "ready"),
+        ];
+        let (output_stream, _) = written(&mut LogPrinter::new(true), &[&runs])?;
+        assert_eq!(
+            output_stream,
+            b"2026-12-11T00:00:00Z ready2026-12-11T00:00:05Z ready"
+        );
+        let (output_stream, _) = written(&mut LogPrinter::new(false), &[&runs])?;
+        assert_eq!(output_stream, b"readyready");
+        Ok(())
+    }
+
+    #[test]
+    fn write_errors_reach_the_caller() {
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let records = [line(stream, "2026-12-11T00:00:00Z", "ready\n")];
+            let (mut output_stream, mut error_stream) = (Vec::new(), Vec::new());
+            let result = match stream {
+                Stream::Stdout => {
+                    LogPrinter::new(true).write(&mut Full, &mut error_stream, &records)
+                }
+                Stream::Stderr => {
+                    LogPrinter::new(true).write(&mut output_stream, &mut Full, &records)
+                }
+            };
+            assert!(
+                matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
+                "{stream:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_failure_message_returns_its_own_write_error() -> std::io::Result<()> {
+        let failure = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let mut error_stream = Vec::new();
+        write_log_failure(&mut error_stream, &failure)?;
+        assert_eq!(
+            String::from_utf8_lossy(&error_stream),
+            format!("podbag: cannot write the logs: {failure}\n")
+        );
+        let result = write_log_failure(&mut Full, &failure);
+        assert!(
+            matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::StorageFull),
+            "{result:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn command_preview_keeps_multiline_arguments_on_one_row() {

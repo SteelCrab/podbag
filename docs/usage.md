@@ -147,6 +147,7 @@ podbag run -d --name api --network app -p 8080:80 nginx:alpine
 podbag exec api ping -c1 db                  # containers find each other by name
 podbag ps -a
 podbag logs --tail 20 -f web                 # last 20 lines, then new output
+podbag logs -t web                           # each line after the time it was written
 podbag exec -it web sh
 podbag stats --no-stream                     # CPU, memory, network and disk use
 podbag top web                               # the container's processes
@@ -330,6 +331,10 @@ before removing it.
 Podbag's Linux engine keeps a rotating local log. Both `podbag logs` and `docker logs`
 read that copy. Set `--log-driver` on `run` or `create` to forward new lines as well.
 The engine connects to the destination from its own host or VM.
+
+The log stores a line longer than 16 KiB in parts. `podbag logs --timestamps` prints one
+time for such a line. In lines stored by an older podbag the parts are not marked, so each
+part gets its own time.
 
 ```sh
 podbag run --log-driver=syslog --log-opt syslog-address=udp://127.0.0.1:5514 \

@@ -1055,9 +1055,10 @@ fn dispatch(cmd: Cmd) -> i32 {
         Cmd::Inspect { container: c } => container::inspect(&c),
         Cmd::Logs {
             follow,
+            timestamps,
             tail,
             container: c,
-        } => container::logs(&c, follow, tail),
+        } => container::logs(&c, follow, timestamps, tail),
         Cmd::Rm {
             force,
             volumes,
